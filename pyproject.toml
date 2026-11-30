@@ -52,6 +52,7 @@ keywords = [
   "flightsql",
   "teradata",
   "hardcharger",
+  "sqlite",
 ]
 # options under https://pypi.org/classifiers/
 classifiers = [

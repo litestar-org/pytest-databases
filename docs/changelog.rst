@@ -165,6 +165,20 @@ Added
   and ``xdist_embedded_postgres_isolation_level`` (default ``template``: xdist workers share one cluster and each gets a
   database cloned from the template). ``provide_embedded_postgres_service(..., password="", init_sql=None)``,
   ``resolve_postgres_binaries`` and ``PostgresBinaries`` (gh-185, gh-193).
+* ``pytest_databases.embedded.sqlite``: ``sqlite_service`` (``SqliteService`` with ``db_path`` and ``dsn``, the path
+  string ``sqlite3`` and ``aiosqlite`` accept) gives each ``pytest-xdist`` worker its own SQLite file under pytest's
+  base temporary directory, shared by that worker's tests (``pytest_databases_<worker>.db``), and
+  ``sqlite_function_service`` gives each test a new file. ``provide_sqlite_service(directory=None, *,
+  name="pytest_databases", cleanup_mode="delete")`` creates a private temporary directory and, with ``"delete"``,
+  removes it on exit together with the ``-wal``, ``-shm`` and ``-journal`` files. No container runtime or extra
+  dependency is needed (gh-195).
+* ``pytest_databases.embedded.duckdb``: ``duckdb_service`` (``DuckDBService`` with ``db_path`` and ``dsn``, the path
+  string ``duckdb.connect`` accepts) gives each ``pytest-xdist`` worker its own DuckDB file under pytest's base
+  temporary directory, shared by that worker's tests (``pytest_databases_<worker>.duckdb``), so workers never contend
+  for DuckDB's file lock, and ``duckdb_function_service`` gives each test a new file.
+  ``provide_duckdb_service(directory=None, *, name="pytest_databases", cleanup_mode="delete")`` creates a private
+  temporary directory and, with ``"delete"``, removes it on exit together with the ``<file>.wal`` file and the
+  ``<file>.tmp`` spill directory. No container runtime or extra dependency is needed (gh-195).
 * ``cloudflare_service`` (``CloudflareService`` with ``api_base_url``, ``r2_s3_endpoint_url``, ``kv_put()``,
   ``kv_get()``, ``r2_put()``, ``r2_get()`` and ``d1_query()``) for Cloudflare KV, R2 and D1, backed by Miniflare's
   Local Explorer API and R2 S3 endpoint in a ``node:22-slim`` container (env ``CLOUDFLARE_IMAGE``, port ``8787``;

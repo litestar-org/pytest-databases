@@ -25,6 +25,11 @@ Relational SQL
      - ``embedded_postgres_service``
      - ``database`` (or ``template``)
      - :doc:`embedded_postgres`
+   * - Embedded SQLite
+     - ``pytest_databases.embedded.sqlite``
+     - ``sqlite_service`` / ``sqlite_function_service``
+     - per-worker / per-test file
+     - :doc:`embedded_sqlite`
    * - PgBouncer
      - ``pytest_databases.docker.pgbouncer``
      - ``pgbouncer_service``
@@ -128,6 +133,11 @@ Distributed and Analytical Engines
      - ``hardcharger_service``
      - ``database``
      - :doc:`hardcharger`
+   * - Embedded DuckDB
+     - ``pytest_databases.embedded.duckdb``
+     - ``duckdb_service`` / ``duckdb_function_service``
+     - per-worker / per-test file
+     - :doc:`embedded_duckdb`
 
 Document, Key-Value, and Search
 -------------------------------
@@ -226,6 +236,8 @@ Object Storage, Messaging, and Cloud Emulators
 
    postgres
    embedded_postgres
+   embedded_sqlite
+   embedded_duckdb
    pgbouncer
    mysql
    mariadb
