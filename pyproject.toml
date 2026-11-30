@@ -423,6 +423,7 @@ markers = [
   "oracle: Oracle Tests",
   "spanner: Google Cloud Spanner Tests",
   "duckdb: DuckDB Tests",
+  "sqlite: SQLite Tests",
   "mssql: Microsoft SQL Server Tests",
   "elasticsearch: Elasticsearch Tests",
   "gizmosql: GizmoSQL Tests",

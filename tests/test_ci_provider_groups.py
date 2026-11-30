@@ -371,9 +371,9 @@ def test_render_summary_dynamic_cost_budgets(
     if use_live:
         manifest = load_manifest()
         expected_budgets = {
-            "shared_runtime_jobs": 32,
+            "shared_runtime_jobs": 33,
             "shared_runtime_pulls": 73,
-            "full_jobs": 160,
+            "full_jobs": 165,
             "full_pulls": 365,
         }
     else:
