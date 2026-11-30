@@ -53,6 +53,7 @@
     "tests/test_dolt.py::test_plugin_imports_without_dolt",
     "tests/test_doltgres.py::test_plugin_imports_without_psycopg",
     "tests/test_elasticsearch.py::test_plugin_imports_without_elasticsearch_clients",
+    "tests/test_embedded_duckdb.py::test_plugin_imports_without_duckdb",
     "tests/test_floci.py::test_plugin_imports_without_cloud_sdks",
     "tests/test_gizmosql.py::test_plugin_imports_without_adbc_driver_flightsql",
     "tests/test_hardcharger.py::test_plugin_imports_without_adbc_driver_hardcharger",
@@ -140,6 +141,13 @@
       "test_paths": ["tests/test_doltgres.py"],
       "images": ["dolthub/doltgresql:latest"],
       "docs_globs": ["docs/supported-databases/doltgres.rst"]
+    },
+    "duckdb": {
+      "source_globs": ["src/pytest_databases/embedded/duckdb.py"],
+      "test_paths": ["tests/test_embedded_duckdb.py"],
+      "images": [],
+      "image_required": false,
+      "docs_globs": ["docs/supported-databases/embedded_duckdb.rst"]
     },
     "elasticsearch": {
       "source_globs": ["src/pytest_databases/docker/elastic_search.py"],
