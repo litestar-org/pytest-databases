@@ -331,6 +331,13 @@
       "images": ["jaschweder/sybase:latest"],
       "docs_globs": ["docs/supported-databases/sqlanywhere.rst"]
     },
+    "sqlite": {
+      "source_globs": ["src/pytest_databases/embedded/sqlite.py"],
+      "test_paths": ["tests/test_embedded_sqlite.py"],
+      "images": [],
+      "image_required": false,
+      "docs_globs": ["docs/supported-databases/embedded_sqlite.rst"]
+    },
     "sybase": {
       "source_globs": ["src/pytest_databases/docker/sybase.py"],
       "test_paths": ["tests/test_sybase.py"],
