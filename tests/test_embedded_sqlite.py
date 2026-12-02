@@ -239,9 +239,14 @@ def test_both(sqlite_service: SqliteService, sqlite_function_service: SqliteServ
     ],
 )
 def test_sqlite_service_live(
-    pytester: pytest.Pytester, args: tuple[str, ...], expected_workers: set[str | None]
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+    expected_workers: set[str | None],
 ) -> None:
     """Verify real SQLite files are isolated per worker and per test, shared within a worker, and removed afterwards."""
+    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
+        monkeypatch.delenv(var, raising=False)
     records = pytester.mkdir("records")
     pytester.makepyfile(SQLITE_LIVE_TESTS.format(records=str(records)))
 

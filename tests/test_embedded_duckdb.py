@@ -23,8 +23,10 @@ from tests.conftest import unwrap_fixture
 requires_duckdb = pytest.mark.skipif(importlib.util.find_spec("duckdb") is None, reason="duckdb is not installed")
 
 
-def test_plugin_imports_without_duckdb(pytester: pytest.Pytester) -> None:
+def test_plugin_imports_without_duckdb(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``pytest_databases.embedded.duckdb`` imports and its fixtures run when ``duckdb`` is absent."""
+    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
+        monkeypatch.delenv(var, raising=False)
     pytester.makepyfile("""
 import builtins
 import sys
@@ -281,13 +283,18 @@ def test_both(duckdb_service: DuckDBService, duckdb_function_service: DuckDBServ
     ],
 )
 def test_duckdb_service_live(
-    pytester: pytest.Pytester, args: tuple[str, ...], expected_workers: set[str | None]
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+    expected_workers: set[str | None],
 ) -> None:
     """Verify real DuckDB files are isolated per worker and per test, shared within a worker, and removed afterwards.
 
     Each worker holds its session file open for its whole session, and DuckDB lets only one process open a file, so
     the run passing (with each session file recorded by a single process) proves workers never contend for a lock.
     """
+    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
+        monkeypatch.delenv(var, raising=False)
     records = pytester.mkdir("records")
     pytester.makepyfile(DUCKDB_LIVE_TESTS.format(records=str(records)))
 
