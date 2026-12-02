@@ -39,6 +39,7 @@ keywords = [
   "flightsql",
   "teradata",
   "hardcharger",
+  "sqlite",
 ]
 # options under https://pypi.org/classifiers/
 classifiers = [
@@ -108,7 +109,7 @@ doc = [
   "sphinx-autodoc-typehints",
   "sphinx-rtd-theme",
 ]
-extra = ["psycopg[binary,pool]"]
+extra = ["duckdb", "psycopg[binary,pool]"]
 lint = [
   "codespell",
   "mypy",
@@ -423,6 +424,7 @@ markers = [
   "oracle: Oracle Tests",
   "spanner: Google Cloud Spanner Tests",
   "duckdb: DuckDB Tests",
+  "sqlite: SQLite Tests",
   "mssql: Microsoft SQL Server Tests",
   "elasticsearch: Elasticsearch Tests",
   "gizmosql: GizmoSQL Tests",

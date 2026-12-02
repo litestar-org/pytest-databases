@@ -8,6 +8,8 @@ This section provides detailed information on the supported databases, including
 
    postgres
    embedded_postgres
+   embedded_sqlite
+   embedded_duckdb
    mysql
    mariadb
    dolt
