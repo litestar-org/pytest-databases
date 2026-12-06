@@ -207,6 +207,8 @@ from unittest.mock import MagicMock
 
 from pytest_databases.types import ServiceContainer
 
+pytest_plugins = ["pytest_databases.docker.minio"]
+
 
 class RecordingDockerService:
     def __init__(self):
@@ -235,8 +237,6 @@ def minio_image():
     return "registry.example.com/custom/minio:1.2.3"
 """)
     pytester.makepyfile("""
-pytest_plugins = ["pytest_databases.docker.minio"]
-
 def test_override(minio_service, docker_service):
     assert docker_service.images == ["registry.example.com/custom/minio:1.2.3"]
 """)

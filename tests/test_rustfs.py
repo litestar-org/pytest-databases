@@ -362,6 +362,8 @@ from unittest.mock import MagicMock
 
 from pytest_databases.types import ServiceContainer
 
+pytest_plugins = ["pytest_databases.docker.rustfs"]
+
 
 class RecordingDockerService:
     def __init__(self):
@@ -390,8 +392,6 @@ def rustfs_image():
     return "registry.example.com/custom/rustfs:1.2.3"
 """)
     pytester.makepyfile("""
-pytest_plugins = ["pytest_databases.docker.rustfs"]
-
 def test_override(rustfs_service, docker_service):
     assert docker_service.images == ["registry.example.com/custom/rustfs:1.2.3"]
 """)
