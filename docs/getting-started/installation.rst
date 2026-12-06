@@ -96,6 +96,9 @@ for a deprecated client fixture.
    * - ``bigquery``
      - ``google-cloud-bigquery``
      - Used by the deprecated ``bigquery_client`` fixture.
+   * - ``duckdb``
+     - ``duckdb``
+     - Optional convenience extra for ``duckdb_service`` / ``duckdb_function_service``.
    * - ``embedded-postgres``
      - ``pgembed`` (Python 3.12+) or ``pgserver`` (Python 3.11)
      - PostgreSQL server binaries for ``embedded_postgres_service``.

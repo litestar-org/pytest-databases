@@ -17,17 +17,14 @@ SQLAlchemy through ``duckdb-engine``, SQLSpec).
 Installation
 ------------
 
-No extra is needed:
+Install the optional ``duckdb`` extra to pull in ``duckdb`` alongside ``pytest-databases``:
 
 .. code-block:: bash
 
-    pip install pytest-databases
+    pip install "pytest-databases[duckdb]"
 
-Install the DuckDB client yourself:
-
-.. code-block:: bash
-
-    pip install duckdb
+The plugin itself imports only the standard library, so if your project already depends on ``duckdb``, the base
+``pytest-databases`` package is enough.
 
 Usage Example
 -------------

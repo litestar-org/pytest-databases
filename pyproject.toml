@@ -83,6 +83,7 @@ azure-storage = ["azure-storage-blob"]
 bigquery = ["google-cloud-bigquery"]
 cockroachdb = []
 dragonfly = ["redis"]
+duckdb = ["duckdb"]
 elasticsearch7 = []
 elasticsearch8 = []
 embedded-postgres = ["pgembed>=0.1.0; python_version >= '3.12'", "pgserver>=0.1.4; python_version < '3.12'"]
@@ -116,7 +117,7 @@ doc = [
   "sphinx-design>=0.5.0",
   "sphinxcontrib-mermaid>=0.9.2",
 ]
-extra = ["duckdb", "psycopg[binary,pool]"]
+extra = ["psycopg[binary,pool]"]
 lint = [
   "codespell",
   "mypy",

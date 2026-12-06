@@ -178,7 +178,8 @@ Added
   for DuckDB's file lock, and ``duckdb_function_service`` gives each test a new file.
   ``provide_duckdb_service(directory=None, *, name="pytest_databases", cleanup_mode="delete")`` creates a private
   temporary directory and, with ``"delete"``, removes it on exit together with the ``<file>.wal`` file and the
-  ``<file>.tmp`` spill directory. No container runtime or extra dependency is needed (gh-195).
+  ``<file>.tmp`` spill directory. No container runtime is needed; an optional ``duckdb`` extra installs ``duckdb``
+  (gh-195).
 * ``cloudflare_service`` (``CloudflareService`` with ``api_base_url``, ``r2_s3_endpoint_url``, ``kv_put()``,
   ``kv_get()``, ``r2_put()``, ``r2_get()`` and ``d1_query()``) for Cloudflare KV, R2 and D1, backed by Miniflare's
   Local Explorer API and R2 S3 endpoint in a ``node:22-slim`` container (env ``CLOUDFLARE_IMAGE``, port ``8787``;
