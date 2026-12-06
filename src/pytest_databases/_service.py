@@ -33,10 +33,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from types import TracebackType
 
+    from docker import DockerClient
     from docker.models.containers import Container
     from docker.types import Ulimit
-
-    from docker import DockerClient
 
 __all__ = (
     "MANAGED_LABEL",

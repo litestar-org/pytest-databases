@@ -11,10 +11,9 @@ from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlparse
 
+from docker import DockerClient
 from docker.context import ContextAPI
 from docker.errors import DockerException
-
-from docker import DockerClient
 
 __all__ = (
     "ContainerRuntimeConfig",

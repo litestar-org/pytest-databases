@@ -318,6 +318,7 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["pytest_databases", "tests", "scripts"]
+known-third-party = ["docker"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
