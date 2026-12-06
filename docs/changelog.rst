@@ -3,7 +3,7 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
-0.20.0 (unreleased)
+0.20.0 (2026-12-06)
 -------------------
 
 Added

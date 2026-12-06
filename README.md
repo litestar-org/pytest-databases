@@ -21,7 +21,7 @@ Ready-made database, cache, broker, storage, and cloud emulator fixtures for pyt
 
 ## Installation
 
-Requires Python 3.11 or later.
+Supports Python 3.11, 3.12, 3.13, 3.14, and 3.15.
 
 ```bash
 uv add --dev pytest-databases
