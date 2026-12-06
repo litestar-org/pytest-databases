@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,6 +26,14 @@ def test_sqlite_service_dsn(tmp_path: Path) -> None:
     service = SqliteService(db_path=tmp_path / "app.db")
 
     assert service.dsn == str(tmp_path / "app.db")
+
+
+def test_sqlite_service_is_frozen(tmp_path: Path) -> None:
+    """Verify session-scoped ``SqliteService`` instances reject attribute reassignment."""
+    service = SqliteService(db_path=tmp_path / "app.db")
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cast("Any", service).db_path = tmp_path / "other.db"
 
 
 def test_provide_sqlite_service_creates_owned_directory_without_database_file(tmp_path: Path) -> None:

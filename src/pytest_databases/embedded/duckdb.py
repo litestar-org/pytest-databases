@@ -29,7 +29,7 @@ __all__ = (
 )
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class DuckDBService:
     """Connection metadata for a DuckDB database file."""
 

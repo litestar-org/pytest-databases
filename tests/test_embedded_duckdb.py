@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -61,6 +62,14 @@ def test_duckdb_service_dsn(tmp_path: Path) -> None:
     service = DuckDBService(db_path=tmp_path / "app.duckdb")
 
     assert service.dsn == str(tmp_path / "app.duckdb")
+
+
+def test_duckdb_service_is_frozen(tmp_path: Path) -> None:
+    """Verify session-scoped ``DuckDBService`` instances reject attribute reassignment."""
+    service = DuckDBService(db_path=tmp_path / "app.duckdb")
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cast("Any", service).db_path = tmp_path / "other.duckdb"
 
 
 def test_provide_duckdb_service_creates_owned_directory_without_database_file(tmp_path: Path) -> None:

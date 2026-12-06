@@ -29,7 +29,7 @@ __all__ = (
 )
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class SqliteService:
     """Connection metadata for a SQLite database file."""
 
