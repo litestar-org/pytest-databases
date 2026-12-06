@@ -92,7 +92,7 @@ for a deprecated client fixture.
      - Notes
    * - ``azure``, ``azure-blob``, ``azure-storage``
      - ``azure-storage-blob``
-     - Same contents. ``azure-storage`` is the v0.19.0 name.
+     - Same contents. ``azure-storage`` is kept as a compatibility alias.
    * - ``bigquery``
      - ``google-cloud-bigquery``
      - Used by the deprecated ``bigquery_client`` fixture.
@@ -113,11 +113,10 @@ for a deprecated client fixture.
      - Used by the deprecated ``spanner_connection`` fixture.
    * - ``cockroachdb``, ``elasticsearch7``, ``elasticsearch8``, ``mongodb``, ``oracle``, ``valkey``
      - nothing
-     - Installed a driver in v0.19.0 (``psycopg``, ``elasticsearch7``, ``elasticsearch8``, ``pymongo``,
-       ``oracledb``, ``valkey``). Install the driver directly if you use the deprecated client fixtures.
+     - Empty compatibility extras. Install the client driver directly when using deprecated client fixtures.
    * - ``mariadb``, ``mssql``, ``mysql``, ``yugabyte``
      - nothing
-     - Empty since v0.19.0.
+     - Empty compatibility extras.
 
 Providers without an extra (Db2, Dolt, Floci, LocalStack, MinIO, Pub/Sub, RabbitMQ, Redpanda, RustFS, Snowflake, and
 the rest) only need the base package.

@@ -370,11 +370,14 @@ def test_render_summary_dynamic_cost_budgets(
     """
     if use_live:
         manifest = load_manifest()
+        provider_count = len(manifest["providers"])
+        image_count = sum(len(provider["images"]) for provider in manifest["providers"].values())
+        python_count = len(manifest["supported_python_versions"])
         expected_budgets = {
-            "shared_runtime_jobs": 32,
-            "shared_runtime_pulls": 73,
-            "full_jobs": 160,
-            "full_pulls": 365,
+            "shared_runtime_jobs": provider_count,
+            "shared_runtime_pulls": image_count,
+            "full_jobs": provider_count * python_count,
+            "full_pulls": image_count * python_count,
         }
     else:
         manifest = _synthetic_budget_manifest()
@@ -416,12 +419,6 @@ def test_render_summary_dynamic_cost_budgets(
         f"| Nightly/manual full target | {expected_budgets['full_jobs']} | "
         f"{expected_budgets['full_pulls']} |" in summary
     )
-    assert "19" not in summary
-    assert "53" not in summary
-    assert "95" not in summary
-    assert "265" not in summary
-    assert "about 540" not in summary
-    assert "Legacy eager PR baseline" not in summary
 
 
 @pytest.mark.parametrize(

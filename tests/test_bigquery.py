@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import sys
 import threading
 import urllib.error
 from contextlib import contextmanager
@@ -296,33 +295,6 @@ def test_xdist(pytester: pytest.Pytester) -> None:
     result.assert_outcomes(passed=2)
 
 
-def test_bigquery_service_deprecated_properties_and_init_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify BigQueryService deprecated credentials arg and properties emit DeprecationWarning."""
-    with pytest.deprecated_call(match="Passing 'credentials' to BigQueryService"):
-        svc = BigQueryService(
-            host="127.0.0.1",
-            port=9050,
-            container=MagicMock(),
-            project="test-proj",
-            dataset="test_ds",
-            credentials="legacy-creds",
-        )
-    assert svc.endpoint == "http://127.0.0.1:9050"
-
-    fake_creds = MagicMock()
-    fake_opts = MagicMock()
-    monkeypatch.setitem(sys.modules, "google.auth.credentials", SimpleNamespace(AnonymousCredentials=fake_creds))
-    monkeypatch.setitem(sys.modules, "google.api_core.client_options", SimpleNamespace(ClientOptions=fake_opts))
-
-    with pytest.deprecated_call(match=r"BigQueryService\.credentials"):
-        _ = svc.credentials
-    fake_creds.assert_called_once_with()
-
-    with pytest.deprecated_call(match=r"BigQueryService\.client_options"):
-        _ = svc.client_options
-    fake_opts.assert_called_once_with(api_endpoint="http://127.0.0.1:9050")
-
-
 @pytest.mark.parametrize(
     ("status_code", "should_raise"),
     [
@@ -419,17 +391,18 @@ def test_query_bigquery_emulator_and_provide_bigquery_service_check_branches(
         (200, {"jobComplete": True, "rows": [{"f": [{"v": "1"}]}]}, True),
         (200, {"jobComplete": True, "rows": []}, False),
         (200, {"jobComplete": False}, False),
+        (200, ["not-a-dict"], False),
         (500, {"error": "boom"}, False),
     ],
 )
 def test_bigquery_service_is_healthy_http_responses(
     status_code: int,
-    payload: dict[str, Any],
+    payload: object,
     expected: bool,
 ) -> None:
     """Verify BigQueryService.is_healthy evaluates emulator SELECT 1 readiness responses."""
 
-    def handle_post(_path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def handle_post(_path: str, _body: dict[str, Any]) -> tuple[int, object]:
         return status_code, payload
 
     with _bigquery_loopback_server(handle_post) as port:
@@ -495,17 +468,16 @@ def test_bigquery_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     @pytest.fixture(autouse=True, scope="session")
     def mock_bq():
         import pytest_databases.docker.bigquery as bq_mod
-        orig = bq_mod._ensure_bigquery_dataset
-        bq_mod._ensure_bigquery_dataset = lambda *a, **kw: None
-        sys.modules["google"] = MagicMock()
-        sys.modules["google.cloud"] = MagicMock()
-        sys.modules["google.cloud.bigquery"] = MagicMock()
-        sys.modules["google.auth"] = MagicMock()
-        sys.modules["google.auth.credentials"] = MagicMock()
-        sys.modules["google.api_core"] = MagicMock()
-        sys.modules["google.api_core.client_options"] = MagicMock()
-        yield
-        bq_mod._ensure_bigquery_dataset = orig
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(bq_mod, "_ensure_bigquery_dataset", lambda *a, **kw: None)
+            mp.setitem(sys.modules, "google", MagicMock())
+            mp.setitem(sys.modules, "google.cloud", MagicMock())
+            mp.setitem(sys.modules, "google.cloud.bigquery", MagicMock())
+            mp.setitem(sys.modules, "google.auth", MagicMock())
+            mp.setitem(sys.modules, "google.auth.credentials", MagicMock())
+            mp.setitem(sys.modules, "google.api_core", MagicMock())
+            mp.setitem(sys.modules, "google.api_core.client_options", MagicMock())
+            yield
 
     @pytest.fixture(scope="session")
     def docker_service():

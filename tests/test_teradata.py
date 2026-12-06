@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -18,7 +17,6 @@ from pytest_databases.docker.teradata import (
     TERADATA_PORT,
     ExternalTeradataService,
     TeradataService,
-    _is_teradata_ready,
     provide_external_teradata_service,
     provide_teradata_service,
     teradata_database,
@@ -35,16 +33,12 @@ from pytest_databases.docker.teradata import (
     teradata_user,
 )
 from pytest_databases.types import ServiceContainer
+from tests.conftest import unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
     from pytest_databases.types import XdistIsolationLevel
-
-
-def _unwrap_fixture(fixture_func: Any) -> Any:
-    """Return the underlying callable wrapped by a ``@pytest.fixture`` decorator."""
-    return getattr(fixture_func, "__wrapped__", fixture_func)
 
 
 def test_plugin_imports_without_teradata_clients(pytester: pytest.Pytester) -> None:
@@ -104,16 +98,18 @@ def test_teradata_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch:
         return MagicMock()
 
     def test_fixtures(request: pytest.FixtureRequest) -> None:
-        mock_container_svc = MagicMock()
-        mock_external_svc = MagicMock()
+        container_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        external_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
         @contextmanager
         def fake_container_provider(*args, **kwargs):
-            yield mock_container_svc
+            container_calls.append((args, kwargs))
+            yield MagicMock()
 
         @contextmanager
         def fake_external_provider(*args, **kwargs):
-            yield mock_external_svc
+            external_calls.append((args, kwargs))
+            yield MagicMock()
 
         assert request.getfixturevalue("xdist_teradata_isolation_level") == "server"
         assert request.getfixturevalue("teradata_image") == "example/teradata:20.00"
@@ -135,8 +131,14 @@ def test_teradata_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch:
             patch("pytest_databases.docker.teradata.provide_teradata_service", side_effect=fake_container_provider),
             patch("pytest_databases.docker.teradata.provide_external_teradata_service", side_effect=fake_external_provider),
         ):
-            assert request.getfixturevalue("teradata_service") is mock_container_svc
-            assert request.getfixturevalue("teradata_external_service") is mock_external_svc
+            request.getfixturevalue("teradata_service")
+            request.getfixturevalue("teradata_external_service")
+        assert len(container_calls) == 1
+        assert container_calls[0][0][1] == "example/teradata:20.00"
+        assert container_calls[0][1]["user"] == "dbc"
+        assert len(external_calls) == 1
+        assert external_calls[0][0][0] == "td-vm.internal"
+        assert external_calls[0][1]["port"] == 1025
     """)
 
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
@@ -314,7 +316,7 @@ def test_teradata_env_fixture_resolution(
     for key, value in env_updates.items():
         monkeypatch.setenv(key, value)
 
-    assert _unwrap_fixture(fixture_func)() == expected
+    assert unwrap_fixture(fixture_func)() == expected
 
 
 @pytest.mark.parametrize(
@@ -332,7 +334,7 @@ def test_teradata_startup_timeout_rejects_invalid_values(
     """Verify invalid ``TERADATA_STARTUP_TIMEOUT`` values raise ValueError."""
     monkeypatch.setenv("TERADATA_STARTUP_TIMEOUT", raw_timeout)
     with pytest.raises(ValueError, match="Invalid TERADATA_STARTUP_TIMEOUT"):
-        _unwrap_fixture(teradata_startup_timeout)()
+        unwrap_fixture(teradata_startup_timeout)()
 
 
 @pytest.mark.parametrize(
@@ -422,19 +424,6 @@ def test_provide_teradata_service_xdist_and_forwarding(
     assert kwargs["check"] is custom_check
     assert kwargs["timeout"] == 181
     assert kwargs["pause"] == pytest.approx(2.5)
-
-
-def test_is_teradata_ready_probes_tcp_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify default readiness check calls ``tcp_port_open`` on the started host and port."""
-    calls: list[tuple[str, int, float]] = []
-
-    def fake_tcp(host: str, port: int, timeout: float = 2.0) -> bool:
-        calls.append((host, port, timeout))
-        return True
-
-    monkeypatch.setattr(teradata_mod, "tcp_port_open", fake_tcp)
-    assert _is_teradata_ready(SimpleNamespace(host="127.0.0.1", port=31025)) is True  # type: ignore[arg-type]
-    assert calls == [("127.0.0.1", 31025, 2.0)]
 
 
 @pytest.mark.parametrize(

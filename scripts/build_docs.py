@@ -5,12 +5,7 @@ from __future__ import annotations
 import argparse
 import shutil
 import subprocess
-from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Generator
 
 REDIRECT_TEMPLATE = """
 <!DOCTYPE HTML>
@@ -29,15 +24,6 @@ REDIRECT_TEMPLATE = """
 
 parser = argparse.ArgumentParser()
 parser.add_argument("output")
-
-
-@contextmanager
-def checkout(branch: str) -> Generator[None, None, None]:
-    subprocess.run(["git", "checkout", branch], check=True)
-    try:
-        yield
-    finally:
-        subprocess.run(["git", "checkout", "-"], check=True)
 
 
 def build(output_dir: str) -> None:

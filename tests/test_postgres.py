@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+from docker.errors import APIError, NotFound
 
 from pytest_databases.docker import postgres as postgres_mod
 from pytest_databases.docker.postgres import (
@@ -26,6 +27,7 @@ from pytest_databases.docker.postgres import (
     make_connection_string,
     provide_external_postgres_service,
     provide_postgres_connection,
+    provide_postgres_logical_service,
     provide_postgres_service,
 )
 from pytest_databases.embedded import postgres as embedded_pg_mod
@@ -671,7 +673,13 @@ def test_provide_postgres_service_template_isolation(
         name
         for name in postgres_mod.__all__
         if name.endswith("_service")
-        and name not in {"provide_postgres_service", "provide_external_postgres_service", "postgres_any_service"}
+        and name
+        not in {
+            "provide_postgres_service",
+            "provide_postgres_logical_service",
+            "provide_external_postgres_service",
+            "postgres_any_service",
+        }
     ],
 )
 def test_family_services_forward_template_options(fixture_name: str) -> None:
@@ -686,9 +694,15 @@ def test_family_services_template_count() -> None:
         name
         for name in postgres_mod.__all__
         if name.endswith("_service")
-        and name not in {"provide_postgres_service", "provide_external_postgres_service", "postgres_any_service"}
+        and name
+        not in {
+            "provide_postgres_service",
+            "provide_postgres_logical_service",
+            "provide_external_postgres_service",
+            "postgres_any_service",
+        }
     ]
-    assert len(service_fixtures) == 27
+    assert len(service_fixtures) == 28
 
 
 def test_xdist_isolate_template(pytester: pytest.Pytester) -> None:
@@ -843,6 +857,7 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     def test_all_fixtures(request):
         with (
             patch.object(postgres_mod, "provide_postgres_service", _fake_provide_service),
+            patch.object(postgres_mod, "provide_postgres_logical_service", _fake_provide_service),
             patch.object(postgres_mod, "provide_external_postgres_service", _fake_provide_external),
             patch.object(postgres_mod, "provide_postgres_connection", _fake_provide_conn),
         ):
@@ -860,12 +875,13 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
                         "postgres_responsive",
                         "provide_default_postgres_session",
                         "provide_external_postgres_service",
+                        "provide_postgres_logical_service",
                         "provide_postgres_service",
                         "provide_postgres_connection",
                     }:
                         continue
                     val = request.getfixturevalue(name)
-                    if name.endswith("_port") or name == "postgres_external_host":
+                    if name.endswith("_port") or name in {"postgres_external_host", "postgres_command"}:
                         assert val is None
             with pytest.raises(pytest.skip.Exception):
                 request.getfixturevalue("postgres_external_service")
@@ -1394,6 +1410,7 @@ def test_family_services_forward_runtime_options_and_init_sql(
         "alloydb_omni_shm_size": "256m",
         "alloydb_omni_command": build_alloydb_omni_command(include_textsearch=True),
         "alloydb_omni_legacy_command": build_alloydb_omni_command(include_textsearch=False),
+        "_alloydb_omni_modern_command": build_alloydb_omni_command(include_textsearch=True),
     }
     call_kwargs = {param: sample_values.get(param) for param in fixture_params}
     gen = fixture_fn(**call_kwargs)
@@ -1516,3 +1533,132 @@ def test_postgres_any_service_docker_plugin_selector(
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", *cli_args)
     result.assert_outcomes(passed=1)
+
+
+def test_exec_psql_handles_docker_api_errors() -> None:
+    """Verify ``exec_psql`` converts Docker ``APIError`` and ``NotFound`` into ``(-1, message)``."""
+    for exc in (APIError("daemon error"), NotFound("container gone")):
+        container = MagicMock()
+        container.exec_run.side_effect = exc
+        code, output = postgres_mod.exec_psql(
+            container,
+            user="postgres",
+            password="pw",
+            database="postgres",
+            sql="SELECT 1",
+        )
+        assert code == -1
+        assert str(exc).encode() == output
+
+
+def test_alloydb_omni_versioned_command_does_not_leak_image_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify AlloyDB Omni 17/18 command fixture does not depend on ``alloydb_omni_image``."""
+    monkeypatch.delenv("ALLOYDB_OMNI_COMMAND", raising=False)
+    for fixture_name in ("alloydb_omni_17_service", "alloydb_omni_18_service"):
+        params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
+        assert "alloydb_omni_image" not in params
+        assert "_alloydb_omni_modern_command" in params
+    modern = unwrap_fixture(postgres_mod._alloydb_omni_modern_command)()
+    assert isinstance(modern, list)
+    assert any("pg_textsearch" in arg for arg in modern)
+    monkeypatch.setenv("ALLOYDB_OMNI_COMMAND", "postgres -c max_connections=123")
+    assert unwrap_fixture(postgres_mod._alloydb_omni_modern_command)() == ["postgres", "-c", "max_connections=123"]
+
+
+def test_provide_postgres_service_env_credential_override_and_tmpfs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``env`` overrides for ``POSTGRES_USER``/``POSTGRES_PASSWORD`` and ``tmpfs`` propagate."""
+    monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(postgres_mod, "tcp_port_open", lambda *_a, **_kw: True)
+    container = RecordingContainer()
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15432, container=container)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    docker_service = MagicMock()
+    docker_service.run.return_value = run_ctx
+
+    with provide_postgres_service(
+        docker_service,
+        image="postgres:18",
+        name="postgres",
+        host="127.0.0.1",
+        user="postgres",
+        password="initial",
+        xdist_postgres_isolate="database",
+        env={"POSTGRES_USER": "override_user", "POSTGRES_PASSWORD": "override_password"},
+        tmpfs={"/var/lib/postgresql/data": "size=256m"},
+    ) as service:
+        assert service.user == "override_user"
+        assert service.password == "override_password"
+        assert service.uri == "postgresql://override_user:override_password@127.0.0.1:15432/pytest_databases"
+        assert (
+            service.url("postgresql+asyncpg", query={"ssl": "disable"})
+            == "postgresql+asyncpg://override_user:override_password@127.0.0.1:15432/pytest_databases?ssl=disable"
+        )
+        check = docker_service.run.call_args.kwargs["check"]
+        assert check(fake_service) is True
+
+    assert docker_service.run.call_args.kwargs["tmpfs"] == {"/var/lib/postgresql/data": "size=256m"}
+
+
+def test_postgres_image_env_precedence_and_command_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``POSTGRES_IMAGE`` and ``POSTGRES_VERSION`` precedence and ``postgres_command`` wiring."""
+    monkeypatch.delenv("POSTGRES_IMAGE", raising=False)
+    monkeypatch.delenv("POSTGRES_VERSION", raising=False)
+    assert unwrap_fixture(postgres_mod.postgres_image)() == "postgres:18"
+
+    monkeypatch.setenv("POSTGRES_VERSION", "17")
+    assert unwrap_fixture(postgres_mod.postgres_image)() == "postgres:17"
+
+    monkeypatch.setenv("POSTGRES_IMAGE", "custom/postgres:16-alpine")
+    assert unwrap_fixture(postgres_mod.postgres_image)() == "custom/postgres:16-alpine"
+
+    assert unwrap_fixture(postgres_mod.postgres_command)() is None
+    for fixture_name in ("postgres_service", "postgres_17_service", "postgres_18_service"):
+        params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
+        assert "postgres_command" in params
+
+
+def test_provide_postgres_logical_service_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``provide_postgres_logical_service`` configures logical WAL flags and checks ``SHOW wal_level``."""
+    monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(postgres_mod, "tcp_port_open", lambda *_a, **_kw: True)
+
+    def _respond(_db: str, sql: str) -> Any:
+        if sql == "SHOW wal_level":
+            return SimpleNamespace(exit_code=0, output=b"logical\n")
+        return SimpleNamespace(exit_code=0, output=b"1\n" if sql == "SELECT 1" else b"")
+
+    container = RecordingContainer(_respond)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15433, container=container)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    docker_service = MagicMock()
+    docker_service.run.return_value = run_ctx
+
+    with provide_postgres_logical_service(
+        docker_service,
+        max_replication_slots=12,
+        max_wal_senders=10,
+    ) as service:
+        assert service.port == 15433
+        check = docker_service.run.call_args.kwargs["check"]
+        assert check(fake_service) is True
+
+    assert docker_service.run.call_args.kwargs["command"] == [
+        "postgres",
+        "-c",
+        "wal_level=logical",
+        "-c",
+        "max_replication_slots=12",
+        "-c",
+        "max_wal_senders=10",
+    ]
+    assert ("postgres", "SHOW wal_level") in container.statements
+
+    with (
+        pytest.raises(ValueError, match="positive integers"),
+        provide_postgres_logical_service(docker_service, max_replication_slots=0),
+    ):
+        pass

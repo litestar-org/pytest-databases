@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 from docker.errors import APIError, NotFound
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
+from pytest_databases.helpers import env_port, exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -226,8 +226,7 @@ def doltgres_database() -> str:
 @pytest.fixture(scope="session")
 def doltgres_port() -> int | None:
     """Return an optional pinned host port for Doltgres from ``DOLTGRES_PORT``."""
-    raw = os.getenv("DOLTGRES_PORT")
-    return int(raw) if raw else None
+    return env_port("DOLTGRES_PORT")
 
 
 @pytest.fixture(autouse=False, scope="session")

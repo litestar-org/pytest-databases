@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 from urllib.error import URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request
 
 import filelock
@@ -45,6 +45,7 @@ __all__ = (
     "PostgresTemplateSupport",
     "SQLRunner",
     "build_bucket_request",
+    "build_service_url",
     "clone_database",
     "compute_fingerprint",
     "create_database_from_template",
@@ -73,6 +74,7 @@ __all__ = (
     "split_template_setup",
     "sweep_databases",
     "tcp_port_open",
+    "unverified_ssl_context",
     "validate_identifier",
 )
 
@@ -93,6 +95,35 @@ _LIBPQ_PLAIN_VALUE = re.compile(r"[^\s'\\]+")
 _LOCK_SCOPE_UNSAFE = re.compile(r"[^A-Za-z0-9]+")
 
 
+def _build_unverified_ssl_context() -> ssl.SSLContext:
+    """Create a TLS context that skips certificate and hostname verification."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+_UNVERIFIED_SSL_CONTEXT = _build_unverified_ssl_context()
+_DIRECT_UNVERIFIED_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=_UNVERIFIED_SSL_CONTEXT),
+)
+
+
+class _BinaryReader(Protocol):
+    """Structural readable binary stream protocol for HTTP request bodies."""
+
+    def read(self, size: int, /) -> bytes: ...
+
+    def readline(self, size: int, /) -> bytes: ...
+
+
+class _ByteHasher(Protocol):
+    """Structural incremental hash protocol accepting byte chunks."""
+
+    def update(self, data: bytes, /) -> object: ...
+
+
 class SQLRunner(Protocol):
     """Execute one SQL statement against ``database`` and return ``(exit_code, output)``."""
 
@@ -100,14 +131,78 @@ class SQLRunner(Protocol):
 
 
 class PostgresTemplateSupport:
-    """Clone, drop, and template methods shared by the PostgreSQL service dataclasses.
+    """Connection string, clone, drop, and template methods shared by the PostgreSQL service dataclasses.
 
-    Subclasses are dataclasses with ``host``, ``port``, and ``database`` fields and implement :meth:`_run_sql`.
+    Subclasses are dataclasses with ``host``, ``port``, ``user``, ``password``, and ``database`` fields and implement
+    :meth:`_run_sql`.
     """
 
     host: str
     port: int
+    user: str
+    password: str
     database: str
+
+    @property
+    def dsn(self) -> str:
+        """Libpq keyword/value connection string for this service.
+
+        Returns:
+            Formatted libpq connection string.
+        """
+        return make_connection_string(
+            host=self.host,
+            port=self.port,
+            user=self.user,
+            password=self.password,
+            database=self.database,
+        )
+
+    @property
+    def connection_config(self) -> dict[str, Any]:
+        """Driver keyword arguments (``host``, ``port``, ``user``, ``database``, and optional ``password``).
+
+        Returns:
+            Dictionary of connection keyword arguments.
+        """
+        config: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "database": self.database,
+        }
+        if self.password:
+            config["password"] = self.password
+        return config
+
+    @property
+    def uri(self) -> str:
+        """Standard ``postgresql://`` connection URI for this service.
+
+        Returns:
+            Formatted PostgreSQL connection URI.
+        """
+        return self.url()
+
+    def url(self, scheme: str = "postgresql", *, query: Mapping[str, str] | None = None) -> str:
+        """Format a connection URL with a customizable driver scheme and optional query parameters.
+
+        Args:
+            scheme: URL scheme (for example ``"postgresql"``, ``"postgresql+psycopg"``, or ``"postgresql+asyncpg"``).
+            query: Optional query string parameters appended to the URL.
+
+        Returns:
+            Formatted connection URL.
+        """
+        return build_service_url(
+            scheme,
+            self.host,
+            self.port,
+            user=self.user,
+            password=self.password or None,
+            path=self.database,
+            query=query,
+        )
 
     def clone_template_database(self, target_db: str, *, source_db: str | None = None) -> str:
         """Clone ``source_db`` (defaults to ``self.database``) into ``target_db``.
@@ -210,13 +305,61 @@ class PostgresTemplateSupport:
         raise NotImplementedError
 
 
-def exec_output_to_bytes(output: bytes | str | Iterator[bytes]) -> bytes:
+def exec_output_to_bytes(output: bytes | str | Iterator[bytes] | None) -> bytes:
     """Normalize Docker ``exec_run`` output payloads into ``bytes``."""
+    if output is None:
+        return b""
     if isinstance(output, bytes):
         return output
     if isinstance(output, str):
         return output.encode()
     return b"".join(output)
+
+
+def unverified_ssl_context() -> ssl.SSLContext:
+    """Return a cached TLS context that skips certificate and hostname verification."""
+    return _UNVERIFIED_SSL_CONTEXT
+
+
+def build_service_url(
+    scheme: str,
+    host: str,
+    port: int | None,
+    *,
+    user: str | None = None,
+    password: str | None = None,
+    path: str | None = None,
+    query: Mapping[str, str] | None = None,
+) -> str:
+    """Build a percent-encoded service URL with IPv6 host bracketing and optional credentials.
+
+    Omits ``:password`` when ``password`` is empty or ``None``. When ``user`` is empty or ``None`` and ``password``
+    is provided, emits ``:<password>@`` for password-only protocols such as Redis.
+
+    Args:
+        scheme: URL scheme without ``://`` (for example ``"postgresql"``, ``"redis"``, or ``"http"``).
+        host: Hostname or IPv4/IPv6 address.
+        port: Optional TCP port number.
+        user: Optional username to percent-encode.
+        password: Optional password to percent-encode.
+        path: Optional path or database name appended after ``/``.
+        query: Optional query string parameter mapping.
+
+    Returns:
+        Formatted service URL string.
+    """
+    formatted_host = f"[{host}]" if ":" in host and not (host.startswith("[") and host.endswith("]")) else host
+    if user:
+        encoded_user = quote(user, safe="")
+        auth = f"{encoded_user}:{quote(password, safe='')}@" if password else f"{encoded_user}@"
+    elif password:
+        auth = f":{quote(password, safe='')}@"
+    else:
+        auth = ""
+    port_part = f":{port}" if port is not None else ""
+    path_part = f"/{quote(path.lstrip('/'), safe='/')}" if path else ""
+    query_part = f"?{urlencode(query, quote_via=quote)}" if query else ""
+    return f"{scheme}://{auth}{formatted_host}{port_part}{path_part}{query_part}"
 
 
 def is_fixture_registered(request: pytest.FixtureRequest, name: str) -> bool:
@@ -381,24 +524,25 @@ def send_http_request(
             msg = "Cannot pass 'data' or 'headers' when 'url_or_request' is already a Request instance."
             raise ValueError(msg)
         target_url = url_or_request.full_url
-        if not target_url.startswith(("http://", "https://")):
+        if urlsplit(target_url).scheme.lower() not in {"http", "https"}:
             msg = f"Only http:// and https:// URLs can be requested, got {target_url!r}"
             raise ValueError(msg)
         request = url_or_request
     else:
-        if not url_or_request.startswith(("http://", "https://")):
+        if urlsplit(url_or_request).scheme.lower() not in {"http", "https"}:
             msg = f"Only http:// and https:// URLs can be requested, got {url_or_request!r}"
             raise ValueError(msg)
         request = urllib.request.Request(url_or_request, data=data, method=method, headers=dict(headers or {}))
 
-    opener = (
-        _DIRECT_OPENER
-        if ssl_context is None
-        else urllib.request.build_opener(
+    if ssl_context is None:
+        opener = _DIRECT_OPENER
+    elif ssl_context is _UNVERIFIED_SSL_CONTEXT:
+        opener = _DIRECT_UNVERIFIED_OPENER
+    else:
+        opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=ssl_context),
         )
-    )
     try:
         with opener.open(request, timeout=timeout) as response:
             resp_headers = dict(response.headers.items()) if response.headers is not None else {}
@@ -453,10 +597,10 @@ def http_request(
 class _HeaderGetter(Protocol):
     """Structural lookup protocol satisfied by ``Mapping`` and ``email.message.Message``."""
 
-    def get(self, key: str, /) -> Any: ...
+    def get(self, key: str, /) -> object: ...
 
 
-def read_http_handler_body(headers: _HeaderGetter, rfile: Any) -> bytes:
+def read_http_handler_body(headers: _HeaderGetter, rfile: _BinaryReader) -> bytes:
     """Read an HTTP/1.x request body from ``rfile`` honoring ``Transfer-Encoding: chunked`` and ``Content-Length``.
 
     Args:
@@ -498,7 +642,8 @@ def env_port(var_name: str) -> int | None:
     Raises:
         ValueError: If the environment variable is non-integer or outside ``1..65535``.
     """
-    value = os.environ.get(var_name)
+    raw_value = os.environ.get(var_name)
+    value = raw_value.strip() if raw_value is not None else ""
     if not value:
         return None
     port = int(value)
@@ -689,7 +834,7 @@ def create_s3_bucket(
     context = (
         ssl_context
         if ssl_context is not None
-        else (_unverified_ssl_context() if request.full_url.startswith("https:") else None)
+        else (unverified_ssl_context() if urlsplit(request.full_url).scheme.lower() == "https" else None)
     )
     deadline = time.monotonic() + timeout
     attempt_timeout = timeout
@@ -705,10 +850,10 @@ def create_s3_bucket(
         if status == 409 and any(code in body for code in BUCKET_EXISTS_CODES):
             return False
         if status == _RETRYABLE_HTTP_STATUS:
-            now = time.monotonic()
-            if now < deadline:
-                time.sleep(_RETRY_INTERVAL_SECONDS)
-                attempt_timeout = max(0.05, deadline - now)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(_RETRY_INTERVAL_SECONDS, remaining))
+                attempt_timeout = max(0.05, deadline - time.monotonic())
                 request = build_bucket_request(
                     "PUT", endpoint_url, bucket_name, access_key=access_key, secret_key=secret_key, region=region
                 )
@@ -891,7 +1036,7 @@ def ensure_template(
         init_sql=init_sql,
         fingerprint_sources=fingerprint_sources,
     )
-    staging = validate_identifier(f"{name}{STAGING_SUFFIX}")
+    staging = _staging_database_name(name)
     if _template_exists(run_sql, name):
         return name
     lock_base = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
@@ -901,6 +1046,7 @@ def ensure_template(
     with filelock.FileLock(str(lock_path), timeout=lock_timeout):
         if _template_exists(run_sql, name):
             return name
+        _clear_template_flag(run_sql, staging)
         drop_database(run_sql, staging)
         _require_success(
             run_sql("postgres", f'CREATE DATABASE "{staging}";'), f"Failed to create staging database {staging!r}"
@@ -962,16 +1108,19 @@ def _http_get(url: str, *, timeout: float) -> bytes | None:
     return body if status == 200 else None
 
 
-def _unverified_ssl_context() -> ssl.SSLContext:
-    """Return a TLS context that skips certificate and hostname verification.
+def _staging_database_name(name: str) -> str:
+    """Derive a valid PostgreSQL staging database identifier within the 63-character limit."""
+    candidate = f"{name}{STAGING_SUFFIX}"
+    if len(candidate) <= MAX_IDENTIFIER_LENGTH:
+        return validate_identifier(candidate)
+    suffix = f"_{simple_string_hash(name)}{STAGING_SUFFIX}"
+    prefix_length = MAX_IDENTIFIER_LENGTH - len(suffix)
+    return validate_identifier(f"{name[:prefix_length]}{suffix}")
 
-    Returns:
-        The TLS context.
-    """
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
+
+def _clear_template_flag(run_sql: SQLRunner, database: str) -> None:
+    """Clear ``is_template`` on ``database`` before dropping it, ignoring failures when it does not exist."""
+    run_sql("postgres", f'ALTER DATABASE "{database}" WITH is_template = false;')
 
 
 def _as_statements(setup_sql: str | Path | Sequence[str | Path] | None) -> tuple[str | Path, ...]:
@@ -1033,6 +1182,7 @@ def _decode_names(lines: Iterable[bytes]) -> list[str]:
 
 def _drop_staging(run_sql: SQLRunner, staging: str) -> None:
     """Drop a half-built staging database, keeping the original error if the drop fails too."""
+    _clear_template_flag(run_sql, staging)
     try:
         drop_database(run_sql, staging)
     except RuntimeError:
@@ -1048,7 +1198,7 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%")
 
 
-def _read_chunked_body(rfile: Any) -> bytes:
+def _read_chunked_body(rfile: _BinaryReader) -> bytes:
     """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` byte stream from ``rfile``."""
     chunks: list[bytes] = []
     while True:
@@ -1089,7 +1239,7 @@ def _resolve_existing_path(source: str | Path) -> Path | None:
         return None
 
 
-def _hash_path(hasher: Any, path: Path) -> None:
+def _hash_path(hasher: _ByteHasher, path: Path) -> None:
     """Feed a file, or every file below a directory in sorted order, into ``hasher``."""
     if path.is_file():
         hasher.update(b"file:")

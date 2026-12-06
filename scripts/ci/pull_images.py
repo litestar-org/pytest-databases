@@ -78,16 +78,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if docker_executable is None:
         sys.stderr.write("docker executable was not found\n")
         return 2
-    try:
-        failures = pull_provider_images(
-            manifest,
-            args.provider,
-            workers=args.workers,
-            docker_executable=docker_executable,
-        )
-    except UnknownProviderError as error:
-        sys.stderr.write(f"{error}\n")
-        return 2
+    failures = pull_provider_images(
+        manifest,
+        args.provider,
+        workers=args.workers,
+        docker_executable=docker_executable,
+    )
     if failures:
         sys.stderr.write(f"failed to pull required images: {', '.join(failures)}\n")
         return 1

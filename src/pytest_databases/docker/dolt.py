@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING
 import pytest
 from docker.errors import APIError, NotFound
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, resolve_legacy_platform
+from pytest_databases.helpers import (
+    exec_output_to_bytes,
+    get_xdist_worker_num,
+    resolve_legacy_platform,
+    tcp_port_open,
+)
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -66,10 +71,11 @@ def provide_dolt_service(
     """
 
     def check(_service: ServiceContainer) -> bool:
-        res = _service.container.exec_run(
-            ["dolt", "sql", "-q", "SELECT 1"],
-        )
-        return res.exit_code == 0
+        try:
+            res = _service.container.exec_run(["dolt", "sql", "-q", "SELECT 1"])
+        except (APIError, NotFound):
+            return False
+        return res.exit_code == 0 and tcp_port_open(_service.host, _service.port)
 
     worker_num = get_xdist_worker_num()
     db_name = "pytest_databases"

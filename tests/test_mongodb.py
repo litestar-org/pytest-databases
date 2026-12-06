@@ -99,88 +99,12 @@ def test_mongodb_deprecated_fixtures_warn_once_and_close_client(
         mock_client.__getitem__.assert_called_once_with("pytest_db")
 
 
-_FAKE_SERVICES = {
-    "mongodb": """
-from pytest_databases.docker.mongodb import MongoDBService
-
-sys.modules["pymongo"] = MagicMock()
-
-@pytest.fixture(scope="session")
-def mongodb_service():
-    return MongoDBService(
-        container=MagicMock(), host="127.0.0.1", port=27017, username="u", password="p", database="d"
-    )
-""",
-    "oracle": """
-from pytest_databases.docker.oracle import OracleService
-
-sys.modules["oracledb"] = MagicMock()
-
-def _oracle():
-    return OracleService(
-        container=MagicMock(),
-        host="127.0.0.1",
-        port=1521,
-        user="app",
-        password="p",
-        system_password="p",
-        service_name="FREEPDB1",
-    )
-
-@pytest.fixture(scope="session")
-def oracle_18c_service():
-    return _oracle()
-
-@pytest.fixture(scope="session")
-def oracle_26ai_service():
-    return _oracle()
-""",
-    "cockroachdb": """
-from pytest_databases.docker.cockroachdb import CockroachDBService
-
-sys.modules["psycopg"] = MagicMock()
-
-@pytest.fixture(scope="session")
-def cockroachdb_service():
-    return CockroachDBService(container=MagicMock(), host="127.0.0.1", port=26257, database="d")
-""",
-    "spanner": """
-from pytest_databases.docker.spanner import SpannerService
-
-for name in ("google.cloud.spanner", "google.auth.credentials", "google.api_core.client_options"):
-    sys.modules[name] = MagicMock()
-
-@pytest.fixture(scope="session")
-def spanner_service():
-    return SpannerService(
-        container=MagicMock(), host="127.0.0.1", port=9010, project="p", database_name="d", instance_name="i"
-    )
-""",
-}
-
-
-@pytest.mark.parametrize(
-    ("provider", "fixture_name"),
-    [
-        ("mongodb", "mongodb_connection"),
-        ("mongodb", "mongodb_database"),
-        ("oracle", "oracle_18c_connection"),
-        ("oracle", "oracle_23ai_connection"),
-        ("oracle", "oracle_23ai_image"),
-        ("oracle", "oracle_23ai_service"),
-        ("oracle", "oracle_23ai_service_name"),
-        ("oracle", "oracle_26ai_connection"),
-        ("oracle", "oracle_startup_connection"),
-        ("cockroachdb", "cockroachdb_connection"),
-        ("spanner", "spanner_connection"),
-    ],
-)
+@pytest.mark.parametrize("fixture_name", ["mongodb_connection", "mongodb_database"])
 def test_deprecated_v019_fixtures_emit_exactly_one_warning(
     pytester: pytest.Pytester,
-    provider: str,
     fixture_name: str,
 ) -> None:
-    """Verify requesting a deprecated v0.19.0 fixture records exactly one DeprecationWarning naming it."""
+    """Verify requesting a deprecated MongoDB v0.19.0 fixture records exactly one DeprecationWarning naming it."""
     recorded = run_recording_deprecations(
         pytester,
         f"""
@@ -189,8 +113,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
-pytest_plugins = ["pytest_databases.docker.{provider}"]
-{_FAKE_SERVICES[provider]}
+from pytest_databases.docker.mongodb import MongoDBService
+
+pytest_plugins = ["pytest_databases.docker.mongodb"]
+
+@pytest.fixture(scope="session")
+def mongodb_service():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "pymongo", MagicMock())
+        yield MongoDBService(
+            container=MagicMock(), host="127.0.0.1", port=27017, username="u", password="p", database="d"
+        )
 
 def test_fixture({fixture_name}):
     assert {fixture_name} is not None
@@ -555,7 +488,7 @@ def test_provide_mongodb_service_replica_set_keyfile_init_js_and_profiling(
         assert "--oplogSize 64" in run_kwargs["command"][0]
         assert "PTDB_MONGO_KEYFILE_SECRET" in run_kwargs["env"]
     else:
-        assert "entrypoint" not in run_kwargs
+        assert run_kwargs.get("entrypoint") is None
         assert run_kwargs["command"] == ["mongod", "--replSet", "rs0", "--bind_ip_all", "--oplogSize", "64"]
         assert "MONGO_INITDB_ROOT_USERNAME" not in run_kwargs["env"]
 

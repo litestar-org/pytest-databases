@@ -14,7 +14,7 @@ import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 import filelock
@@ -33,7 +33,7 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
@@ -243,18 +243,17 @@ def provide_mongodb_service(
         return exit_code == 0 and output.strip().endswith(b"1")
 
     with docker_service.run(
-        **_build_mongodb_run_kwargs(
-            image=image,
-            name=container_name,
-            env=container_env,
-            entrypoint=entrypoint,
-            command=cmd_list,
-            host_port=host_port,
-            check=check,
-            pause=pause,
-            timeout=timeout,
-            transient=isolation_level == "server",
-        )
+        image=image,
+        name=container_name,
+        container_port=27017,
+        env=container_env,
+        entrypoint=entrypoint,
+        command=cmd_list,
+        host_port=host_port,
+        check=check,
+        pause=pause,
+        timeout=timeout,
+        transient=isolation_level == "server",
     ) as service:
         handle = MongoDBService(
             host=service.host,
@@ -489,53 +488,6 @@ def _build_mongodb_startup(
         f"exec docker-entrypoint.sh {quoted_mongod}"
     )
     return ["/bin/sh", "-c"], [script], container_env
-
-
-class _MongoRunKwargs(TypedDict):
-    image: str
-    name: str
-    container_port: int
-    env: dict[str, str]
-    check: Callable[[ServiceContainer], bool]
-    pause: float
-    timeout: int
-    transient: bool
-    entrypoint: NotRequired[list[str]]
-    command: NotRequired[list[str]]
-    host_port: NotRequired[int]
-
-
-def _build_mongodb_run_kwargs(
-    *,
-    image: str,
-    name: str,
-    env: dict[str, str],
-    entrypoint: list[str] | None,
-    command: list[str] | None,
-    host_port: int | None,
-    check: Callable[[ServiceContainer], bool],
-    pause: float,
-    timeout: int,
-    transient: bool,
-) -> _MongoRunKwargs:
-    """Assemble keyword arguments forwarded to :meth:`DockerService.run`."""
-    kwargs: _MongoRunKwargs = {
-        "image": image,
-        "name": name,
-        "container_port": 27017,
-        "env": env,
-        "check": check,
-        "pause": pause,
-        "timeout": timeout,
-        "transient": transient,
-    }
-    if entrypoint is not None:
-        kwargs["entrypoint"] = entrypoint
-    if command is not None:
-        kwargs["command"] = command
-    if host_port is not None:
-        kwargs["host_port"] = host_port
-    return kwargs
 
 
 def _finalize_mongodb_service(

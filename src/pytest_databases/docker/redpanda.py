@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num
+from pytest_databases.helpers import env_port, exec_output_to_bytes, get_xdist_worker_num
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -129,14 +129,10 @@ def provide_redpanda_service(
         else:
             topic_prefix = f"pytest_databases_{worker_num}_"
 
-    ready = False
     configured = False
-    attempts = 0
-    last_output = b"Redpanda readiness was not attempted"
 
     def check(service: ServiceContainer) -> bool:
-        nonlocal attempts, configured, last_output, ready
-        attempts += 1
+        nonlocal configured
 
         if not configured:
             _write_start_arguments(service)
@@ -147,30 +143,14 @@ def provide_redpanda_service(
             "-c",
             f"timeout 5 rpk cluster health --exit-when-healthy -X brokers=127.0.0.1:{REDPANDA_INTERNAL_PORT}",
         ])
-        last_output = exec_output_to_bytes(health.output)
         if health.exit_code != 0:
-            if attempts >= 20:
-                message = f"Redpanda rpk readiness failed: {last_output.decode(errors='replace').strip()}"
-                raise RuntimeError(message)
             return False
 
-        if not ready:
-            try:
-                brokers = fetch_kafka_brokers(service.host, service.port)
-            except (OSError, ValueError) as exc:
-                last_output = str(exc).encode("utf-8", errors="replace")
-                return False
-            if (service.host, service.port) not in brokers:
-                last_output = repr(brokers).encode("utf-8", errors="replace")
-                if attempts >= 20:
-                    message = (
-                        "Redpanda metadata did not advertise the mapped endpoint: "
-                        f"{last_output.decode(errors='replace').strip()}"
-                    )
-                    raise RuntimeError(message)
-                return False
-            ready = True
-        return True
+        try:
+            brokers = fetch_kafka_brokers(service.host, service.port)
+        except (OSError, ValueError):
+            return False
+        return (service.host, service.port) in brokers
 
     with container_service.run(
         image=redpanda_image,
@@ -201,8 +181,7 @@ def redpanda_image() -> str:
 @pytest.fixture(scope="session")
 def redpanda_port() -> int | None:
     """Provide an optional host port override for the external Kafka listener."""
-    value = os.environ.get("REDPANDA_PORT")
-    return int(value) if value else None
+    return env_port("REDPANDA_PORT")
 
 
 @pytest.fixture(scope="session")
@@ -259,10 +238,11 @@ def _write_start_arguments(service: ServiceContainer) -> None:
         RuntimeError: If the arguments file cannot be written.
     """
     arguments = _redpanda_command(service.port, advertised_host=service.host)
-    staging_path = f"{_START_ARGUMENTS_PATH}.tmp"
+    staging_path = f"{_START_ARGUMENTS_PATH}.tmp.$$"
     script = (
         f"[ -f {_START_ARGUMENTS_PATH} ] || {{ printf '%s' '{arguments}' > {staging_path} "
-        f"&& mv {staging_path} {_START_ARGUMENTS_PATH}; }}"
+        f"&& (mv -n {staging_path} {_START_ARGUMENTS_PATH} 2>/dev/null || [ -f {_START_ARGUMENTS_PATH} ]) "
+        f"&& rm -f {staging_path}; }}"
     )
     result = service.container.exec_run(["sh", "-c", script])
     if result.exit_code != 0:

@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.parsers.expat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -63,6 +63,7 @@ __all__ = (
     "ensure_gcs_bucket",
     "ensure_oci_bucket",
     "floci_aws_access_key",
+    "floci_aws_default_bucket_name",
     "floci_aws_image",
     "floci_aws_region",
     "floci_aws_secret_key",
@@ -72,10 +73,12 @@ __all__ = (
     "floci_az_image",
     "floci_az_service",
     "floci_gcp_compat_proxy",
+    "floci_gcp_default_bucket_name",
     "floci_gcp_image",
     "floci_gcp_project",
     "floci_gcp_service",
     "floci_oci_compartment_id",
+    "floci_oci_default_bucket_name",
     "floci_oci_image",
     "floci_oci_namespace",
     "floci_oci_region",
@@ -137,6 +140,24 @@ class FlociGCPService(FlociService):
         """The ``host:port`` value suitable for ``PUBSUB_EMULATOR_HOST``."""
         return f"{self.host}:{self.port}"
 
+    @property
+    def fsspec_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``fsspec`` / ``gcsfs`` filesystem against this emulator."""
+        return {
+            "token": "anon",
+            "endpoint_url": self.endpoint_url,
+        }
+
+    @property
+    def obstore_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``obstore`` GCS store against this emulator."""
+        return {
+            "base_url": self.endpoint_url,
+            "bearer_token": "anon",
+            "skip_signature": True,
+            "client_options": {"allow_http": not self.endpoint_url.startswith("https://")},
+        }
+
     def ensure_bucket(self, bucket_name: str) -> dict[str, Any]:
         """Create a GCS bucket on the running Floci GCP emulator without a host SDK."""
         return ensure_gcs_bucket(self.host, self.port, bucket_name, project=self.project)
@@ -168,6 +189,31 @@ class FlociAWSService(FlociService):
     region: str
     access_key: str
     secret_key: str
+
+    @property
+    def fsspec_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``fsspec`` / ``s3fs`` filesystem against this emulator."""
+        use_ssl = self.endpoint_url.startswith("https://")
+        return {
+            "endpoint_url": self.endpoint_url,
+            "key": self.access_key,
+            "secret": self.secret_key,
+            "use_ssl": use_ssl,
+            "client_kwargs": {"endpoint_url": self.endpoint_url, "region_name": self.region, "verify": False},
+            "config_kwargs": {"s3": {"addressing_style": "path"}},
+        }
+
+    @property
+    def obstore_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``obstore`` S3 store against this emulator."""
+        return {
+            "aws_endpoint": self.endpoint_url,
+            "aws_access_key_id": self.access_key,
+            "aws_secret_access_key": self.secret_key,
+            "aws_region": self.region,
+            "aws_virtual_hosted_style_request": False,
+            "client_options": {"allow_http": not self.endpoint_url.startswith("https://")},
+        }
 
     def ensure_bucket(self, bucket_name: str) -> None:
         """Create ``bucket_name`` idempotently on the running Floci AWS emulator via stdlib SigV4 ``PUT``."""
@@ -379,22 +425,17 @@ def provide_floci_gcp_service(
         health_path=FLOCI_HEALTH_PATHS["gcp"],
         isolation_level=isolation_level,
     ) as service:
-        if compat_proxy:
-            with _start_floci_gcp_compat_proxy(service.host, service.port) as (proxy_host, proxy_port):
-                yield FlociGCPService(
-                    container=service.container,
-                    host=proxy_host,
-                    port=proxy_port,
-                    endpoint_url=f"http://{proxy_host}:{proxy_port}",
-                    resource_prefix=resource_prefix,
-                    project=project,
-                )
-        else:
+        endpoint_cm = (
+            _start_floci_gcp_compat_proxy(service.host, service.port)
+            if compat_proxy
+            else nullcontext((service.host, service.port))
+        )
+        with endpoint_cm as (endpoint_host, endpoint_port):
             yield FlociGCPService(
                 container=service.container,
-                host=service.host,
-                port=service.port,
-                endpoint_url=f"http://{service.host}:{service.port}",
+                host=endpoint_host,
+                port=endpoint_port,
+                endpoint_url=f"http://{endpoint_host}:{endpoint_port}",
                 resource_prefix=resource_prefix,
                 project=project,
             )
@@ -407,6 +448,12 @@ def floci_gcp_compat_proxy() -> bool:
     if raw is None:
         return True
     return raw.strip().lower() in TRUE_VALUES
+
+
+@pytest.fixture(scope="session")
+def floci_gcp_default_bucket_name(floci_resource_prefix: str) -> str:
+    """Provide a worker-isolated default GCS bucket name for Floci GCP tests."""
+    return os.getenv("FLOCI_GCP_DEFAULT_BUCKET_NAME", f"{floci_resource_prefix}gcs")
 
 
 @pytest.fixture(scope="session")
@@ -456,6 +503,12 @@ def floci_oci_region() -> str:
 def floci_oci_compartment_id() -> str:
     """Provide the compartment OCID for Floci OCI resources (the local tenancy root compartment)."""
     return os.getenv("FLOCI_OCI_COMPARTMENT_ID", DEFAULT_FLOCI_OCI_COMPARTMENT_ID)
+
+
+@pytest.fixture(scope="session")
+def floci_oci_default_bucket_name(floci_resource_prefix: str) -> str:
+    """Provide a worker-isolated default Object Storage bucket name for Floci OCI tests."""
+    return os.getenv("FLOCI_OCI_DEFAULT_BUCKET_NAME", f"{floci_resource_prefix}oci")
 
 
 @pytest.fixture(scope="session")
@@ -515,6 +568,12 @@ def floci_aws_access_key() -> str:
 def floci_aws_secret_key() -> str:
     """Provide the test AWS secret access key for the Floci AWS emulator."""
     return os.getenv("FLOCI_AWS_SECRET_KEY", "test")
+
+
+@pytest.fixture(scope="session")
+def floci_aws_default_bucket_name(floci_resource_prefix: str) -> str:
+    """Provide a worker-isolated default S3 bucket name for Floci AWS tests."""
+    return os.getenv("FLOCI_AWS_DEFAULT_BUCKET_NAME", f"{floci_resource_prefix}s3")
 
 
 @pytest.fixture(scope="session")
@@ -630,62 +689,61 @@ def _augment_list_bucket_xml(body: bytes) -> bytes:
     if b"ListBucketResult" not in body:
         return body
 
-    state: dict[str, Any] = {
-        "in_contents": False,
-        "prefix": "",
-        "has_etag": False,
-        "has_last_modified": False,
-        "capture_key": False,
-        "key_parts": [],
-    }
+    in_contents = False
+    current_prefix = ""
+    has_etag = False
+    has_last_modified = False
+    capture_key = False
+    key_parts: list[str] = []
     insertions: list[tuple[int, bytes]] = []
     parser = xml.parsers.expat.ParserCreate()
 
     def start_element(name: str, _attrs: dict[str, str]) -> None:
+        nonlocal capture_key, current_prefix, has_etag, has_last_modified, in_contents, key_parts
         prefix, sep, local = name.rpartition(":")
         elem_prefix = f"{prefix}{sep}"
         if local == "Contents":
-            state["in_contents"] = True
-            state["prefix"] = elem_prefix
-            state["has_etag"] = False
-            state["has_last_modified"] = False
-            state["capture_key"] = False
-            state["key_parts"] = []
+            in_contents = True
+            current_prefix = elem_prefix
+            has_etag = False
+            has_last_modified = False
+            capture_key = False
+            key_parts = []
             return
-        if not state["in_contents"]:
+        if not in_contents:
             return
         if local == "ETag":
-            state["has_etag"] = True
+            has_etag = True
         elif local == "LastModified":
-            state["has_last_modified"] = True
+            has_last_modified = True
         elif local == "Key":
-            state["capture_key"] = True
+            capture_key = True
 
     def char_data(data: str) -> None:
-        if state["in_contents"] and state["capture_key"]:
-            state["key_parts"].append(data)
+        if in_contents and capture_key:
+            key_parts.append(data)
 
     def end_element(name: str) -> None:
+        nonlocal capture_key, in_contents
         _, _, local = name.rpartition(":")
-        if not state["in_contents"]:
+        if not in_contents:
             return
         if local == "Key":
-            state["capture_key"] = False
+            capture_key = False
             return
         if local == "Contents":
             chunks: list[bytes] = []
-            elem_prefix = str(state["prefix"])
-            if not state["has_etag"]:
-                key_bytes = "".join(state["key_parts"]).encode("utf-8")
+            if not has_etag:
+                key_bytes = "".join(key_parts).encode("utf-8")
                 etag_hex = hashlib.md5(key_bytes, usedforsecurity=False).hexdigest()
-                chunks.append(f"<{elem_prefix}ETag>&quot;{etag_hex}&quot;</{elem_prefix}ETag>".encode())
-            if not state["has_last_modified"]:
+                chunks.append(f"<{current_prefix}ETag>&quot;{etag_hex}&quot;</{current_prefix}ETag>".encode())
+            if not has_last_modified:
                 iso_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                chunks.append(f"<{elem_prefix}LastModified>{iso_ts}</{elem_prefix}LastModified>".encode())
+                chunks.append(f"<{current_prefix}LastModified>{iso_ts}</{current_prefix}LastModified>".encode())
             if chunks:
                 insertions.append((parser.CurrentByteIndex, b"".join(chunks)))
-            state["in_contents"] = False
-            state["capture_key"] = False
+            in_contents = False
+            capture_key = False
 
     parser.StartElementHandler = start_element
     parser.CharacterDataHandler = char_data
@@ -706,7 +764,7 @@ def _format_etag_from_body(body: bytes) -> str:
     return f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"'
 
 
-def _normalize_copy_etag(payload: Any, fallback_body: bytes) -> str:
+def _normalize_copy_etag(payload: object, fallback_body: bytes) -> str:
     if isinstance(payload, dict):
         raw_etag = payload.get("etag") or payload.get("md5Hash")
         if isinstance(raw_etag, str) and raw_etag:

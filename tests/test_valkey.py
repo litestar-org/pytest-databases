@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from pytest_databases.docker.valkey import provide_valkey_service, valkey_responsive
+from pytest_databases.docker.valkey import ValkeyService, provide_valkey_service, valkey_responsive
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -211,3 +211,17 @@ def test_valkey_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "db", "expected"),
+    [
+        ("127.0.0.1", 6379, 0, "valkey://127.0.0.1:6379/0"),
+        ("127.0.0.1", 16379, 2, "valkey://127.0.0.1:16379/2"),
+        ("::1", 6379, 1, "valkey://[::1]:6379/1"),
+    ],
+)
+def test_valkey_service_url(host: str, port: int, db: int, expected: str) -> None:
+    """Verify ValkeyService.url formats standard valkey:// URLs including IPv6 hosts and db index."""
+    service = ValkeyService(host=host, port=port, container=MagicMock(), db=db)
+    assert service.url == expected

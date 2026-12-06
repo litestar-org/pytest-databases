@@ -17,6 +17,7 @@ from docker.errors import APIError, NotFound
 
 from pytest_databases._service import DockerService, ServiceContainer
 from pytest_databases.helpers import (
+    build_service_url,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
@@ -46,6 +47,7 @@ __all__ = [
     "mysql_96_service",
     "mysql_97_service",
     "mysql_database",
+    "mysql_image",
     "mysql_password",
     "mysql_platform",
     "mysql_port",
@@ -65,6 +67,47 @@ class MySQLService(ServiceContainer):
     db: str
     user: str
     password: str
+
+    @property
+    def database(self) -> str:
+        """Target database name (alias for ``db``)."""
+        return self.db
+
+    @property
+    def connection_config(self) -> dict[str, Any]:
+        """Driver keyword arguments (``host``, ``port``, ``user``, ``password``, ``database``)."""
+        return {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "password": self.password,
+            "database": self.db,
+        }
+
+    @property
+    def uri(self) -> str:
+        """Standard ``mysql://`` connection URI for this service."""
+        return self.url()
+
+    def url(self, scheme: str = "mysql", *, query: Mapping[str, str] | None = None) -> str:
+        """Format a MySQL connection URL with a customizable driver scheme and optional query parameters.
+
+        Args:
+            scheme: URL scheme (for example ``"mysql"``, ``"mysql+pymysql"``, or ``"mysql+asyncmy"``).
+            query: Optional query string parameters appended to the URL.
+
+        Returns:
+            Formatted connection URL.
+        """
+        return build_service_url(
+            scheme,
+            self.host,
+            self.port,
+            user=self.user,
+            password=self.password or None,
+            path=self.db,
+            query=query,
+        )
 
     def exec_sql(
         self,
@@ -142,11 +185,16 @@ def provide_mysql_service(
     host_port: int | None = None,
     command: str | Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
+    tmpfs: dict[str, str] | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
     timeout: int = 120,
     pause: float = 1.0,
 ) -> Generator[MySQLService, None, None]:
     """Start and manage a MySQL container service with ``performance_schema`` enabled by default.
+
+    Effective root and application credentials are derived from the merged container environment when
+    ``env`` overrides ``MYSQL_ROOT_PASSWORD``, ``MYSQL_USER``, or ``MYSQL_PASSWORD``. When the effective
+    user is ``"root"``, the root password is used for both login verification and the yielded service.
 
     Yields:
         Active :class:`MySQLService` instance bound to ``database`` (or ``<database>_<worker>`` under xdist).
@@ -160,9 +208,24 @@ def provide_mysql_service(
         msg = "MySQL user must be non-empty."
         raise ValueError(msg)
     resolved_name, db_name = _resolve_mysql_targets(name, base_db, isolation_level)
+    container_env = _build_mysql_env(
+        user=user,
+        password=password,
+        root_password=root_password,
+        database=base_db,
+        extra_env=env,
+    )
+    effective_root_password = container_env.get("MYSQL_ROOT_PASSWORD", root_password)
+    effective_user = container_env.get("MYSQL_USER", user)
+    if not effective_user:
+        msg = "MySQL user must be non-empty."
+        raise ValueError(msg)
+    effective_password = (
+        effective_root_password if effective_user == "root" else container_env.get("MYSQL_PASSWORD", password)
+    )
 
     def check(_service: ServiceContainer) -> bool:
-        code, _ = exec_mysql(_service.container, "SELECT 1", user="root", password=root_password)
+        code, _ = exec_mysql(_service.container, "SELECT 1", user="root", password=effective_root_password)
         return code == 0 and tcp_port_open(_service.host, _service.port)
 
     with docker_service.run(
@@ -171,33 +234,28 @@ def provide_mysql_service(
         container_port=3306,
         name=resolved_name,
         command=_build_mysql_command(command),
-        env=_build_mysql_env(
-            user=user,
-            password=password,
-            root_password=root_password,
-            database=base_db,
-            extra_env=env,
-        ),
+        env=container_env,
         timeout=timeout,
         pause=pause,
         transient=isolation_level == "server",
         platform=platform,
         host_port=host_port,
+        tmpfs=tmpfs,
     ) as service:
         lock_path = _resolve_db_init_lock_path(docker_service, service.container)
         _provision_mysql_database(
             service.container,
             fixture_name=resolved_name,
             db_name=db_name,
-            user=user,
-            password=password,
-            root_password=root_password,
+            user=effective_user,
+            password=effective_password,
+            root_password=effective_root_password,
             lock_path=lock_path,
         )
         _apply_mysql_init_sql(
             service.container,
             db_name=db_name,
-            root_password=root_password,
+            root_password=effective_root_password,
             init_sql=init_sql,
             lock_dir=docker_service.temp_dir,
         )
@@ -206,8 +264,8 @@ def provide_mysql_service(
             port=service.port,
             container=service.container,
             db=db_name,
-            user=user,
-            password=password,
+            user=effective_user,
+            password=effective_password,
         )
 
 
@@ -264,15 +322,53 @@ def mysql_database() -> str:
 
 
 @pytest.fixture(scope="session")
+def mysql_image() -> str:
+    """Return the default MySQL container image from ``MYSQL_IMAGE`` or ``MYSQL_VERSION``."""
+    explicit = os.getenv("MYSQL_IMAGE", "").strip()
+    if explicit:
+        return explicit
+    version = os.getenv("MYSQL_VERSION", "").strip()
+    if version:
+        return f"mysql:{version}"
+    return "mysql:8.4"
+
+
+@pytest.fixture(scope="session")
 def mysql_port() -> int | None:
     """Return an optional pinned host port for MySQL containers from ``MYSQL_PORT``."""
     return env_port("MYSQL_PORT")
 
 
 @pytest.fixture(scope="session")
-def mysql_service(mysql_84_service: MySQLService) -> MySQLService:
-    """Provide the default MySQL container service."""
-    return mysql_84_service
+def mysql_service(
+    request: pytest.FixtureRequest,
+    docker_service: DockerService,
+    xdist_mysql_isolation_level: XdistIsolationLevel,
+    mysql_image: str,
+    mysql_user: str,
+    mysql_password: str,
+    mysql_root_password: str,
+    mysql_database: str,
+    mysql_port: int | None,
+) -> Generator[MySQLService, None, None]:
+    """Provide the default MySQL container service.
+
+    Yields:
+        Active :class:`MySQLService` instance.
+    """
+    with provide_mysql_service(
+        image=mysql_image,
+        name="mysql",
+        docker_service=docker_service,
+        isolation_level=xdist_mysql_isolation_level,
+        platform=resolve_legacy_platform(request, None, None),
+        user=mysql_user,
+        password=mysql_password,
+        root_password=mysql_root_password,
+        database=mysql_database,
+        host_port=mysql_port,
+    ) as service:
+        yield service
 
 
 def _make_mysql_legacy_service_fixture(fixture_name: str, image: str, name: str, doc: str) -> Any:

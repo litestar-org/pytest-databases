@@ -29,7 +29,7 @@ from pytest_databases.docker.spanner import (
     spanner_connection,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import run_recording_deprecations, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -361,6 +361,9 @@ def test_spanner_service_emulator_host_property() -> None:
         database_name="test-db",
     )
     assert service.emulator_host == "127.0.0.1:9010"
+    assert service.database_path == "projects/test-proj/instances/test-inst/databases/test-db"
+    assert service.url() == "spanner+spanner:///projects/test-proj/instances/test-inst/databases/test-db"
+    assert service.url("spanner") == "spanner:///projects/test-proj/instances/test-inst/databases/test-db"
 
 
 @pytest.mark.parametrize(
@@ -505,17 +508,16 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     @pytest.fixture(autouse=True, scope="session")
     def mock_spanner():
         import pytest_databases.docker.spanner as sp_mod
-        orig = sp_mod.bootstrap_spanner_emulator
-        sp_mod.bootstrap_spanner_emulator = lambda *a, **kw: None
-        sys.modules["google"] = MagicMock()
-        sys.modules["google.cloud"] = MagicMock()
-        sys.modules["google.cloud.spanner"] = MagicMock()
-        sys.modules["google.auth"] = MagicMock()
-        sys.modules["google.auth.credentials"] = MagicMock()
-        sys.modules["google.api_core"] = MagicMock()
-        sys.modules["google.api_core.client_options"] = MagicMock()
-        yield
-        sp_mod.bootstrap_spanner_emulator = orig
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sp_mod, "bootstrap_spanner_emulator", lambda *a, **kw: None)
+            mp.setitem(sys.modules, "google", MagicMock())
+            mp.setitem(sys.modules, "google.cloud", MagicMock())
+            mp.setitem(sys.modules, "google.cloud.spanner", MagicMock())
+            mp.setitem(sys.modules, "google.auth", MagicMock())
+            mp.setitem(sys.modules, "google.auth.credentials", MagicMock())
+            mp.setitem(sys.modules, "google.api_core", MagicMock())
+            mp.setitem(sys.modules, "google.api_core.client_options", MagicMock())
+            yield
 
     @pytest.fixture(scope="session")
     def docker_service():
@@ -550,3 +552,84 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)
+
+
+def test_spanner_multiplexed_session_log_filter_and_tcp_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify multiplexed-session log suppression, deduplication, and gRPC TCP port readiness check."""
+    session_logger = logging.getLogger("google.cloud.spanner_v1.session")
+    orig_filters = list(session_logger.filters)
+    mux_record = logging.LogRecord(
+        "google.cloud.spanner_v1.session",
+        logging.WARNING,
+        __file__,
+        1,
+        "Created multiplexed session.",
+        (),
+        None,
+    )
+    other_record = logging.LogRecord(
+        "google.cloud.spanner_v1.session",
+        logging.WARNING,
+        __file__,
+        1,
+        "Other warning",
+        (),
+        None,
+    )
+
+    with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=True):
+        assert session_logger.filter(mux_record) is False
+        assert bool(session_logger.filter(other_record)) is True
+        filter_count = len(session_logger.filters)
+        with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=True):
+            assert len(session_logger.filters) == filter_count
+    assert list(session_logger.filters) == orig_filters
+
+    with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=False):
+        assert bool(session_logger.filter(mux_record)) is True
+
+    monkeypatch.setattr("pytest_databases.docker.spanner.bootstrap_spanner_emulator", lambda *_a, **_kw: None)
+    mock_docker = MagicMock()
+    svc_container = ServiceContainer(host="127.0.0.1", port=9010, container=MagicMock())
+    mock_docker.run.return_value.__enter__.return_value = svc_container
+    mock_docker.resolve_port.return_value = 9020
+    with provide_spanner_service(mock_docker, "emulator:latest", "p", "i", "d"):
+        pass
+    check = mock_docker.run.call_args.kwargs["check"]
+    monkeypatch.setattr(
+        "pytest_databases.docker.spanner.tcp_port_open", lambda host, port: (host, port) == ("127.0.0.1", 9010)
+    )
+    assert check(svc_container) is True
+    assert check(ServiceContainer(host="127.0.0.1", port=9999, container=MagicMock())) is False
+
+
+def test_spanner_connection_fixture_emits_single_deprecation_warning(pytester: pytest.Pytester) -> None:
+    """Verify requesting ``spanner_connection`` records exactly one DeprecationWarning."""
+    recorded = run_recording_deprecations(
+        pytester,
+        """
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+
+from pytest_databases.docker.spanner import SpannerService
+
+pytest_plugins = ["pytest_databases.docker.spanner"]
+
+@pytest.fixture(scope="session")
+def spanner_service():
+    with pytest.MonkeyPatch.context() as mp:
+        for name in ("google.cloud.spanner", "google.auth.credentials", "google.api_core.client_options"):
+            mp.setitem(sys.modules, name, MagicMock())
+        yield SpannerService(
+            container=MagicMock(), host="127.0.0.1", port=9010, project="p", database_name="d", instance_name="i"
+        )
+
+def test_fixture(spanner_connection):
+    assert spanner_connection is not None
+""",
+    )
+    assert len(recorded) == 1, recorded
+    assert "'spanner_connection'" in recorded[0]
+    assert "v1.0.0" in recorded[0]

@@ -22,6 +22,9 @@ Containers run on Docker or Podman. In ``auto`` mode Docker is preferred when bo
 Without an explicit endpoint, the runtime is resolved from the current Docker context, the default Docker socket,
 Podman connection files, and the rootless and rootful Podman sockets.
 
+* ``--skip-unavailable-runtime`` / ``skip_unavailable_runtime`` (ini) / ``PYTEST_DATABASES_SKIP_UNAVAILABLE``:
+  skip tests instead of failing setup when no Docker or Podman daemon is reachable (defaults to ``False``).
+
 .. code-block:: toml
 
    [tool.pytest.ini_options]
@@ -90,7 +93,7 @@ tar-archive transfer and command helpers without requiring ``docker cp`` or host
 PostgreSQL Backend Selection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Suites targeting ``postgres_any_service`` (:class:`~pytest_databases.PostgresServiceProtocol`) can switch seamlessly
+Suites targeting ``postgres_any_service`` (:class:`~pytest_databases.PostgresServiceProtocol`) can switch
 between containerized PostgreSQL (``"docker"``) and local embedded binaries (``"embedded"``):
 
 * ``--postgres-backend`` (``docker`` or ``embedded``): CLI option with highest precedence.
@@ -109,8 +112,8 @@ Proxy-Free Readiness Helpers
 ``pytest_databases.helpers``) use Python's standard library with ambient ``HTTP_PROXY``, ``HTTPS_PROXY``, and
 ``ALL_PROXY`` variables bypassed so local container and emulator probes never route through corporate proxies.
 
-Parallel Execution (``pytest-xdist``) Isolation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Parallel Execution and xdist Isolation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Services expose a session-scoped ``xdist_<backend>_isolation_level`` fixture that returns ``"database"`` or
 ``"server"``:

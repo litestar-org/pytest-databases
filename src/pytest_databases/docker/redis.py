@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pytest_databases.helpers import get_xdist_worker_num
+from pytest_databases.helpers import build_service_url, get_xdist_worker_num
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -46,6 +46,11 @@ class RedisService(ServiceContainer):
     """Connection metadata for a running Redis-compatible container service."""
 
     db: int
+
+    @property
+    def url(self) -> str:
+        """Standard ``redis://`` connection URL targeting ``self.db``."""
+        return build_service_url("redis", self.host, self.port, path=str(self.db))
 
 
 def encode_resp_command(*args: str) -> bytes:

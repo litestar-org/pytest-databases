@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, call
 
 import pytest
-from docker.errors import APIError
+from docker.errors import APIError, NotFound
 
 from pytest_databases.docker import rabbitmq
 from pytest_databases.docker.rabbitmq import RabbitMQService
@@ -88,11 +88,18 @@ def test_rabbitmq_service_urls_escape_credentials() -> None:
     assert service.management_url == "http://127.0.0.1:35672"
 
 
-def test_rabbitmq_responsive_runs_both_diagnostics() -> None:
-    """Verify readiness requires both the running check and the AMQP listener check to pass."""
+def test_rabbitmq_responsive_runs_both_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify readiness requires the mapped TCP port, running check, and AMQP listener check to pass."""
     container = MagicMock()
+    service = ServiceContainer(container=container, host="127.0.0.1", port=5672)
+
+    monkeypatch.setattr(rabbitmq, "tcp_port_open", lambda _host, _port: False)
+    assert rabbitmq._rabbitmq_responsive(service) is False
+    container.exec_run.assert_not_called()
+
+    monkeypatch.setattr(rabbitmq, "tcp_port_open", lambda _host, _port: True)
     container.exec_run.side_effect = [MagicMock(exit_code=0, output=b"ok"), MagicMock(exit_code=69, output=b"")]
-    assert rabbitmq._rabbitmq_responsive(ServiceContainer(container=container, host="127.0.0.1", port=5672)) is False
+    assert rabbitmq._rabbitmq_responsive(service) is False
     assert container.exec_run.call_args_list == [
         call(["rabbitmq-diagnostics", "-q", "check_running"]),
         call(["rabbitmq-diagnostics", "-q", "check_port_listener", "5672"]),
@@ -253,8 +260,11 @@ def test_rabbitmq_helpers_and_all_fixtures_inprocess(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify RabbitMQ error branches and in-process fixture execution."""
+    monkeypatch.setattr(rabbitmq, "tcp_port_open", lambda _host, _port: True)
     container = MagicMock()
     container.exec_run.side_effect = APIError("exec failed")
+    assert rabbitmq._rabbitmq_responsive(ServiceContainer(host="127.0.0.1", port=5672, container=container)) is False
+    container.exec_run.side_effect = NotFound("gone")
     assert rabbitmq._rabbitmq_responsive(ServiceContainer(host="127.0.0.1", port=5672, container=container)) is False
 
     container.exec_run.side_effect = [MagicMock(exit_code=1, output=b"list failed")]

@@ -13,12 +13,10 @@ import platform
 import textwrap
 from typing import TYPE_CHECKING, Any
 
-import pytest
-
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
-pytestmark = pytest.mark.anyio
+    import pytest
 
 pytest_plugins = [
     "pytest_databases.docker",
@@ -26,7 +24,58 @@ pytest_plugins = [
 ]
 
 PLATFORM_PROCESSOR = platform.processor()
-PLATFORM_SYSTEM = platform.system()
+_XDIST_ENV_VARS = ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT")
+
+
+def scrub_xdist_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove parent pytest-xdist environment variables before spawning nested subprocesses."""
+    for name in _XDIST_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def assert_plugin_imports_without(
+    pytester: pytest.Pytester,
+    plugin_module: str,
+    blocked_prefixes: Sequence[str],
+    *,
+    expected_attrs: Sequence[str] = (),
+) -> None:
+    """Assert ``plugin_module`` imports cleanly in a subprocess when ``blocked_prefixes`` raise ``ImportError``."""
+    pytester.makepyfile(
+        test_clientless=textwrap.dedent(
+            f"""
+            import builtins
+            import importlib
+            import sys
+
+            BLOCKED = {tuple(blocked_prefixes)!r}
+            ORIGINAL_IMPORT = builtins.__import__
+
+
+            def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+                if any(name == prefix or name.startswith(f"{{prefix}}.") for prefix in BLOCKED):
+                    raise ImportError(f"Blocked optional driver import: {{name}}")
+                return ORIGINAL_IMPORT(name, globals, locals, fromlist, level)
+
+
+            def test_import_without_driver():
+                for key in list(sys.modules):
+                    if key == {plugin_module!r} or any(
+                        key == prefix or key.startswith(f"{{prefix}}.") for prefix in BLOCKED
+                    ):
+                        sys.modules.pop(key, None)
+                builtins.__import__ = guarded_import
+                try:
+                    module = importlib.import_module({plugin_module!r})
+                finally:
+                    builtins.__import__ = ORIGINAL_IMPORT
+                for attr in {tuple(expected_attrs)!r}:
+                    assert hasattr(module, attr), f"Missing attribute {{attr!r}} on {plugin_module}"
+            """
+        )
+    )
+    result = pytester.runpytest_subprocess("-p", "no:sugar", "-p", "pytest_databases", "test_clientless.py")
+    result.assert_outcomes(passed=1)
 
 
 def unwrap_fixture(fixture_def: Any) -> Callable[..., Any]:

@@ -13,11 +13,11 @@ from urllib.parse import quote, urlencode
 import pytest
 from docker.errors import APIError, NotFound
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
+from pytest_databases.helpers import build_service_url, exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
     from docker.models.containers import Container
 
@@ -102,6 +102,36 @@ class CockroachDBService(ServiceContainer):
             "database": self.database,
             **self.driver_opts,
         }
+
+    def url(
+        self,
+        scheme: str = "postgresql",
+        *,
+        include_driver_opts: bool = True,
+        query: Mapping[str, str] | None = None,
+    ) -> str:
+        """Format a CockroachDB connection URL with customizable scheme and optional query parameters.
+
+        Args:
+            scheme: URL scheme (for example ``"postgresql"``, ``"cockroachdb+psycopg"``, or ``"postgresql+asyncpg"``).
+            include_driver_opts: Include ``self.driver_opts`` in the query string before merging ``query``.
+                Pass ``False`` for drivers such as ``asyncpg`` that reject libpq ``sslmode`` parameters.
+            query: Optional query string parameters appended to or overriding ``driver_opts``.
+
+        Returns:
+            Formatted connection URL.
+        """
+        params: dict[str, str] = dict(self.driver_opts) if include_driver_opts else {}
+        if query:
+            params.update(query)
+        return build_service_url(
+            scheme,
+            self.host,
+            self.port,
+            user=self.user,
+            path=self.database,
+            query=params or None,
+        )
 
     def exec_sql(self, sql: str, *, database: str | None = None) -> tuple[int, bytes]:
         """Execute ``sql`` via :func:`exec_cockroach_sql` against ``database`` (or ``self.database``).

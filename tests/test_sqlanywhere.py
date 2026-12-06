@@ -125,6 +125,8 @@ def test_sqlanywhere_exec_dbisql_command_construction() -> None:
     assert "chmod +x /opt/sqlanywhere16/bin64/*" in args[0][2]
     assert "dbisqlc" in args[0][2]
     assert "SELECT 1;" in args[0][2]
+    assert "<<'EOF'" not in args[0][2]
+    assert "printf '%s\\n'" in args[0][2]
 
 
 def _run_provide_sqlanywhere(
@@ -323,18 +325,35 @@ def test_sqlanywhere_client_libs_fixture_restores_environment(
 
 
 @pytest.mark.parametrize("member_name", ["../escape.txt", "../sqlany_client2/escape.txt"])
-def test_extract_container_archive_skips_members_outside_target(tmp_path: Path, member_name: str) -> None:
-    """Verify archive members resolving outside the target, including sibling-prefix paths, are skipped."""
+def test_extract_container_archive_rejects_members_outside_target(tmp_path: Path, member_name: str) -> None:
+    """Verify archive members resolving outside the target, including sibling-prefix paths, are rejected."""
     fake_container = MagicMock()
     fake_container.get_archive.return_value = ([_make_tar_bytes({member_name: b"x", "lib64/ok.so": b"ok"})], {})
     target_dir = tmp_path / "sqlany_client"
     target_dir.mkdir()
 
-    _extract_container_archive(fake_container, "/opt/sqlanywhere16/lib64", target_dir)
+    with pytest.raises(ValueError, match="Unsafe archive"):
+        _extract_container_archive(fake_container, "/opt/sqlanywhere16/lib64", target_dir)
 
-    assert (target_dir / "lib64" / "ok.so").read_bytes() == b"ok"
     assert not (tmp_path / "escape.txt").exists()
     assert not (tmp_path / "sqlany_client2" / "escape.txt").exists()
+
+
+def test_extract_container_archive_rejects_escaping_symlink(tmp_path: Path) -> None:
+    """Verify symlinks targeting paths outside ``target_dir`` are rejected via ``copy_from_container``."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo(name="lib64/evil.so")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tar.addfile(info)
+    fake_container = MagicMock()
+    fake_container.get_archive.return_value = ([buf.getvalue()], {})
+    target_dir = tmp_path / "sqlany_client"
+    target_dir.mkdir()
+
+    with pytest.raises(ValueError, match="Unsafe absolute link target"):
+        _extract_container_archive(fake_container, "/opt/sqlanywhere16/lib64", target_dir)
 
 
 def test_sqlanywhere_service_live(pytester: pytest.Pytester) -> None:

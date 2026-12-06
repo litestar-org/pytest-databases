@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from pytest_databases.docker.redis import (
+    RedisService,
     encode_resp_command,
     provide_redis_service,
     read_resp_reply,
@@ -307,3 +308,17 @@ def test_redis_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "db", "expected"),
+    [
+        ("127.0.0.1", 6379, 0, "redis://127.0.0.1:6379/0"),
+        ("127.0.0.1", 16379, 3, "redis://127.0.0.1:16379/3"),
+        ("::1", 6379, 1, "redis://[::1]:6379/1"),
+    ],
+)
+def test_redis_service_url(host: str, port: int, db: int, expected: str) -> None:
+    """Verify RedisService.url formats standard redis:// URLs including IPv6 hosts and db index."""
+    service = RedisService(host=host, port=port, container=MagicMock(), db=db)
+    assert service.url == expected

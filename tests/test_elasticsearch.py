@@ -27,6 +27,8 @@ from tests.conftest import unwrap_fixture
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from pytest_databases.types import XdistIsolationLevel
+
 
 def test_plugin_imports_without_elasticsearch_clients(pytester: pytest.Pytester) -> None:
     """Verify elastic_search plugin imports cleanly without client packages."""
@@ -52,11 +54,30 @@ def test_plugin_imports_without_elasticsearch_clients(pytester: pytest.Pytester)
     result.assert_outcomes(passed=1)
 
 
-def test_elasticsearch_memory_limit_forwarded_and_images() -> None:
-    """Verify provide_elasticsearch_service forwards memory_limit and removes the container after the session."""
+@pytest.mark.parametrize(
+    ("worker", "isolation_level", "expected_name", "expected_transient"),
+    [
+        (None, "server", "elasticsearch-8", False),
+        ("gw1", "database", "elasticsearch-8", False),
+        ("gw1", "server", "elasticsearch-8_1", True),
+    ],
+)
+def test_elasticsearch_memory_limit_forwarded_and_images(
+    monkeypatch: pytest.MonkeyPatch,
+    worker: str | None,
+    isolation_level: XdistIsolationLevel,
+    expected_name: str,
+    expected_transient: bool,
+) -> None:
+    """Verify provide_elasticsearch_service forwards memory_limit and isolates container names under xdist."""
     assert unwrap_fixture(elasticsearch_7_image)() == "elasticsearch:7.17.19"
     assert unwrap_fixture(elasticsearch_8_image)() == "elasticsearch:8.13.0"
     assert unwrap_fixture(elasticsearch_9_image)() == "elasticsearch:9.5.5"
+
+    if worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
 
     mock_docker = MagicMock()
     mock_container = MagicMock()
@@ -71,13 +92,16 @@ def test_elasticsearch_memory_limit_forwarded_and_images() -> None:
         image="elasticsearch:8.13.0",
         name="elasticsearch-8",
         memory_limit="2g",
+        isolation_level=isolation_level,
     ) as service:
         assert service.port == 19200
 
     run_kwargs = mock_docker.run.call_args.kwargs
     assert run_kwargs["mem_limit"] == "2g"
     assert run_kwargs["image"] == "elasticsearch:8.13.0"
-    assert run_kwargs["transient"] is True
+    assert run_kwargs["name"] == expected_name
+    assert run_kwargs["transient"] is expected_transient
+    assert run_kwargs["check"] is _check_cluster_health
 
 
 @pytest.mark.parametrize(
@@ -240,7 +264,8 @@ def test_elasticsearch_cluster_health_matrix(
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
     server = _start_es_loopback(status_code, payload)
     try:
-        assert _check_cluster_health("127.0.0.1", server.server_address[1]) is expected
+        svc = ServiceContainer(host="127.0.0.1", port=server.server_address[1], container=MagicMock())
+        assert _check_cluster_health(svc) is expected
     finally:
         server.shutdown()
         server.server_close()
@@ -252,7 +277,10 @@ def test_elasticsearch_health_and_ping_error_branches(monkeypatch: pytest.Monkey
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         closed_port = int(sock.getsockname()[1])
-    assert _check_cluster_health("127.0.0.1", closed_port, timeout=1.0) is False
+    assert (
+        _check_cluster_health(ServiceContainer(host="127.0.0.1", port=closed_port, container=MagicMock()), timeout=1.0)
+        is False
+    )
 
     fake_mod = MagicMock()
     fake_mod.Elasticsearch.side_effect = OSError("failed")
@@ -280,6 +308,7 @@ def test_elasticsearch_all_fixtures_inprocess(pytester: pytest.Pytester) -> None
         return mock_ds
 
     def test_fixtures(
+        xdist_elasticsearch_isolation_level,
         elasticsearch_service_memory_limit,
         elasticsearch_7_image,
         elasticsearch_8_image,
@@ -289,6 +318,7 @@ def test_elasticsearch_all_fixtures_inprocess(pytester: pytest.Pytester) -> None
         elasticsearch_9_service,
         elasticsearch_service,
     ):
+        assert xdist_elasticsearch_isolation_level == "server"
         assert elasticsearch_service_memory_limit == "1g"
         assert "7." in elasticsearch_7_image
         assert "8." in elasticsearch_8_image

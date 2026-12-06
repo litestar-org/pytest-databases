@@ -2,6 +2,19 @@
 build-backend = "hatchling.build"
 requires = ["hatchling"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/.agents", "/AGENTS.md", "/CLAUDE.md", "/GEMINI.md", "/uv.toml"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pytest_databases"]
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[tool.uv.exclude-newer-package]
+pytest-databases = false
+ruff = false
+
 ####################
 # Project Metadata #
 ####################
@@ -56,9 +69,11 @@ classifiers = [
 dependencies = ["pytest", "filelock", "docker"]
 
 [project.urls]
-Documentation = "https://github.com/litestar-org/pytest-databases#readme"
+Documentation = "https://litestar-org.github.io/pytest-databases/latest/"
+Changelog = "https://litestar-org.github.io/pytest-databases/latest/changelog.html"
 Issues = "https://github.com/litestar-org/pytest-databases/issues"
 Source = "https://github.com/litestar-org/pytest-databases"
+Discord = "https://discord.gg/litestar"
 
 [project.optional-dependencies]
 azure = ["azure-storage-blob"]
@@ -93,46 +108,29 @@ dev = [
   { include-group = "build" },
 ]
 doc = [
-  "auto-pytabs[sphinx]>=0.5.0",
   "shibuya",
   "sphinx>=8.0.0",
   "sphinx-autobuild>=2021.3.14",
   "sphinx-copybutton>=0.5.2",
-  "sphinx-click>=6.0.0",
   "sphinx-design>=0.5.0",
   "sphinxcontrib-mermaid>=0.9.2",
-  "sphinx-paramlinks>=0.6.0",
-  "sphinx-togglebutton>=0.3.2",
-  "sphinx-toolbox>=3.8.1",
-  "myst-parser",
-  "sphinx-autodoc-typehints",
-  "sphinx-rtd-theme",
 ]
 extra = ["psycopg[binary,pool]"]
 lint = [
   "codespell",
   "mypy",
+  "prek",
   "ruff",
   "pyright",
-  "pre-commit",
-  "types-click",
-  "types-six",
-  "types-decorator",
-  "types-pyyaml",
-  "types-docutils",
-  "types-redis",
-  "types-pymysql",
   "slotscheck",
   "zizmor>=1.23.1",
 ]
 test = [
   "coverage[toml]>=6.2",
-  "google-cloud-spanner",
   "pytest",
   "pytest-cov",
   "pytest-cdist>=0.2",
   "pytest-mock",
-  "pytest-click",
   "pytest-xdist",
   "pytest-sugar",
 ]
@@ -184,7 +182,7 @@ strict-imports = false
 
 [tool.codespell]
 ignore-words-list = "alog"
-skip = 'uv.lock, package-lock.json, docs/_build'
+skip = 'uv.lock,package-lock.json,*/_build/*,_build,docs/_static/syntax-highlighting.css'
 
 [tool.pyright]
 exclude = ["docs"]
@@ -214,24 +212,14 @@ module = "tests.*"
 warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
-disable_error_code = ["arg-type"]
-disallow_untyped_calls = false
-disallow_untyped_decorators = false
-module = ["docutils.nodes.*"]
-
-
-[[tool.mypy.overrides]]
 disable_error_code = ["import-untyped"]
 ignore_missing_imports = true
 module = [
-  "pyodbc",
   "redis",
   "redis.*",
   "google.auth.*",
   "google.cloud.*",
   "google.protobuf.*",
-  "googleapiclient",
-  "googleapiclient.*",
 ]
 
 [tool.ruff]
@@ -262,75 +250,61 @@ include = ["src/**/*.py", "src/**/*.pyi", "tests/**/*.py", "tests/**/*.pyi", "sc
 line-length = 120
 lint.fixable = ["ALL"]
 lint.ignore = [
-  "B027",   # Allow non-abstract empty methods in abstract base classes
-  "FBT003", # Allow boolean positional values in function calls, like `dict.get(... True)`
-  # Ignore checks for possible passwords
-  "S105",
-  "S106",
-  "S107",
-  # Ignore complexity
-  "C901",
-  "PLR0911",
-  "PLR0912",
-  "PLR0913",
-  "PLR0915",
-  "PLC1901", # empty string comparisons
-  "PLW2901", # `for` loop variable overwritten
-  "SIM114",  # Combine `if` branches using logical `or` operator
-  "E203",    # Whitespace before :, needed for black compatibility and also `ruff format`
-  "ISC001",  # causes unexpected behaviour with formatter
-  "E501",    # pycodestyle line too long, handled by black
-  "D100",    # pydocstyle - missing docstring in public module
-  "D101",    # pydocstyle - missing docstring in public class
-  "D102",    # pydocstyle - missing docstring in public method
-  "D103",    # pydocstyle - missing docstring in public function
-  "D104",    # pydocstyle - missing docstring in public package
-  "D105",    # pydocstyle - missing docstring in magic method
-  "D106",    # pydocstyle - missing docstring in public nested class
-  "D107",    # pydocstyle - missing docstring in __init__
-  "D202",    # pydocstyle - no blank lines allowed after function docstring
-  "D205",    # pydocstyle - 1 blank line required between summary line and description
-  "D415",    # pydocstyle - first line should end with a period, question mark, or exclamation point
-  "UP037",   # pyupgrade - removes quotes from type annotation
-  "A003",    # flake8-builtins - class attribute {name} is shadowing a python builtin
-  "B010",    # flake8-bugbear - do not call setattr with a constant attribute value
-  "B008",    #  flake8-bugbear - Do not perform function call `Parameter` in argument defaultsRuff(B008)
-  "RUF012",  # ruff - mutable class attributes should be annotated with `typing.ClassVar`
-  "ANN401",  # ruff - Dynamically typed expressions (typing.Any) are disallowed
-  "PLR0913", # ruff - Too many arguments to function call
-  "PLR2004", # Magic value used in comparison
-  "FBT001",  # Boolean typed positional argument in function definition
-  "FBT002",  # Boolean default positional argument in function definition
-  "FBT003",  # Boolean Boolean default positional argument in function definition
-  "ARG002",  # Unused method argument
+  "A003",    # flake8-builtins - class attribute shadows builtin
+  "A005",    # module shadows builtin
+  "ANN401",  # Dynamically typed expressions (Any)
   "ARG001",  # Unused function argument
-  "TD002",
-  "TD003",
-  "FIX002",
-  "PGH003",
-  "RUF006",
-  "RUF029",  # Ruff - Function is declared `async`, but doesn't `await` or use `async` features. # ignore
-  "SLF001",
-  "PT007",
-  'S603',
-  "E501",    # pycodestyle line too long, handled by black
-  "PLW2901", # pylint - for loop variable overwritten by assignment target
-  "ANN401",
-  "FBT",
-  "PLR0913", # too many arguments
-  "PT",
-  "TD",
-  "PERF203", # ignore for now; investigate
-  "COM812",
-  "PLR0917",
-  "CPY001",  # copywrite check
-  "DOC201",  # `return` is not documented in docstring
+  "ARG002",  # Unused method argument
+  "B008",    # Do not perform function call in argument defaults
+  "B010",    # Do not call setattr with a constant attribute value
+  "B027",    # Non-abstract empty methods in abstract base classes
+  "B901",    # Using yield and return value in a generator function
+  "C901",    # Complexity
+  "COM812",  # Trailing comma missing
+  "CPY001",  # Copyright notice check
+  "D100",    # Missing docstring in public module
+  "D101",    # Missing docstring in public class
+  "D102",    # Missing docstring in public method
+  "D103",    # Missing docstring in public function
+  "D104",    # Missing docstring in public package
+  "D105",    # Missing docstring in magic method
+  "D106",    # Missing docstring in public nested class
+  "D107",    # Missing docstring in __init__
+  "D202",    # No blank lines allowed after function docstring
+  "D205",    # 1 blank line required between summary and description
+  "D415",    # First line should end with punctuation
+  "DOC201",  # Return not documented in docstring
   "DOC501",  # Raised exception missing from docstring
   "DOC502",  # Raised exception missing from docstring
-  "A005",    # module shadows builtin
-  "S608",
-  "RUF067",  # __init__ module should only contain docstrings and re-exports
-  "B901",    # Using `yield` and `return {value}` in a generator function can lead to confusing behavior
+  "E203",    # Whitespace before ':'
+  "E501",    # Line too long, handled by formatter
+  "FBT",     # Boolean trap rules
+  "FIX002",  # Line contains TODO
+  "ISC001",  # Implicit string concatenation conflict with formatter
+  "PERF203", # try-except inside loop
+  "PGH003",  # Use specific rule codes when ignoring type issues
+  "PLC1901", # Empty string comparisons
+  "PLR0911", # Too many return statements
+  "PLR0912", # Too many branches
+  "PLR0913", # Too many arguments
+  "PLR0915", # Too many statements
+  "PLR0917", # Too many positional arguments
+  "PLR2004", # Magic value used in comparison
+  "PLW2901", # Loop variable overwritten
+  "PT",      # flake8-pytest-style
+  "RUF006",  # Store reference to asyncio.create_task
+  "RUF012",  # Mutable class attributes should use ClassVar
+  "RUF029",  # Async function without await
+  "RUF067",  # __init__ module should only contain re-exports
+  "S105",    # Hardcoded password string
+  "S106",    # Hardcoded password argument
+  "S107",    # Hardcoded password default
+  "S603",    # subprocess without shell=True
+  "S608",    # SQL string formatting
+  "SIM114",  # Combine if branches using logical or
+  "SLF001",  # Private member accessed
+  "TD",      # flake8-todos
+  "UP037",   # Remove quotes from type annotation
 ]
 lint.select = ["ALL"]
 # Allow unused variables when underscore-prefixed.
@@ -344,6 +318,7 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["pytest_databases", "tests", "scripts"]
+known-third-party = ["docker"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
@@ -356,7 +331,7 @@ docstring-code-line-length = 60
 # Allow print/pprint
 "__init__.py" = ['F401', 'D104']
 "__main__.py" = ["E402"]
-"docs/*" = ["S404", "INP001"]
+"docs/*" = ["S404", "INP001", "E402"]
 "examples/*" = ["T201"]
 "scripts/**/*" = ["S404", "S607"]
 "src/pytest_databases/helpers.py" = ["S310"]
@@ -377,6 +352,7 @@ docstring-code-line-length = 60
   "PLR6301",
   "FA102",
   "PLC2701",
+  "shared-clock-mock",
 ]
 
 
@@ -385,24 +361,6 @@ max-complexity = 12
 
 [tool.ruff.lint.pep8-naming]
 classmethod-decorators = ["classmethod"]
-
-# configure in-case someone runs this
-[tool.black]
-exclude = '''
-/(
-    \.git
-  | \.mypy_cache
-  | \.tox
-  | venv
-  | \.venv
-  | _build
-  | buck-out
-  | build
-  | dist
-)/
-'''
-include = '\.pyi?$'
-line-length = 120
 
 ## Testing Tools
 

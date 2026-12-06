@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import functools
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -24,7 +25,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import filelock
 import pytest
@@ -37,7 +38,6 @@ from pytest_databases.helpers import (
     get_xdist_worker_id,
     get_xdist_worker_num,
     is_fixture_registered,
-    make_connection_string,
     read_init_scripts,
     split_template_setup,
     tcp_port_open,
@@ -82,6 +82,7 @@ _SYSTEM_BIN_GLOBS = (
 )
 _LOG_TAIL_LINES = 20
 _SHARED_STATE_PREFIX = "embedded_postgres"
+_T = TypeVar("_T")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,38 +128,6 @@ class EmbeddedPostgresService(PostgresTemplateSupport):
     binaries: PostgresBinaries
     process: subprocess.Popen[bytes] | None = None
     password: str = ""
-
-    @property
-    def dsn(self) -> str:
-        """Libpq connection string for this database.
-
-        Returns:
-            The connection string.
-        """
-        return make_connection_string(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            password=self.password,
-            database=self.database,
-        )
-
-    @property
-    def connection_config(self) -> dict[str, Any]:
-        """Driver keyword arguments: ``host``, ``port``, ``user``, ``database``, and optional ``password``.
-
-        Returns:
-            The connection parameters.
-        """
-        config: dict[str, Any] = {
-            "host": self.host,
-            "port": self.port,
-            "user": self.user,
-            "database": self.database,
-        }
-        if self.password:
-            config["password"] = self.password
-        return config
 
     def exec_sql(
         self,
@@ -380,12 +349,13 @@ def provide_embedded_postgres_service(
         The running service.
     """
     resolved = binaries or resolve_postgres_binaries(bin_dir)
-    temporary_dir = None if data_dir is not None else Path(tempfile.mkdtemp(prefix="pytest_databases_pg_"))
-    target_dir = Path(data_dir) if data_dir is not None else temporary_dir
+    if data_dir is not None:
+        temporary_dir: Path | None = None
+        target_dir = Path(data_dir)
+    else:
+        temporary_dir = Path(tempfile.mkdtemp(prefix="pytest_databases_pg_"))
+        target_dir = temporary_dir
     try:
-        if target_dir is None:
-            msg = "data_dir could not be determined"
-            raise RuntimeError(msg)
         init_cluster(resolved, target_dir, user=user)
         process, allocated_port = start_cluster(
             resolved, target_dir, host=host, port=port, user=user, startup_timeout=timeout
@@ -471,6 +441,63 @@ def embedded_postgres_template_lock_dir() -> Path | str | None:
     return None
 
 
+@contextmanager
+def _yield_session_embedded_service(
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    binaries: PostgresBinaries,
+    user: str,
+    database: str,
+    port: int,
+    isolation: PostgresXdistIsolationLevel,
+    template_name: str,
+    template_setup: Callable[[EmbeddedPostgresService], object] | str | Path | Sequence[str | Path] | None,
+    fingerprint_sources: Sequence[str | bytes | Path],
+    lock_dir: Path | str | None,
+    private_data_dir: Path | None = None,
+    private_timeout: float = 15.0,
+    fallback_shared_lock_dir: bool = False,
+) -> Generator[EmbeddedPostgresService, None, None]:
+    """Yield a private or xdist-shared embedded cluster pointed at the prepared worker database."""
+    worker_id = get_xdist_worker_id()
+    worker_num = get_xdist_worker_num()
+    db_name = f"{database}_{worker_num}" if (worker_num is not None and isolation != "server") else database
+    if worker_id is None or isolation == "server":
+        with provide_embedded_postgres_service(
+            data_dir=private_data_dir,
+            binaries=binaries,
+            port=port,
+            user=user,
+            database="postgres",
+            timeout=private_timeout,
+        ) as admin:
+            yield _prepare_database(
+                admin,
+                db_name=db_name,
+                isolation=isolation,
+                template_name=template_name,
+                template_setup=template_setup,
+                fingerprint_sources=fingerprint_sources,
+                lock_dir=lock_dir,
+            )
+        return
+    shared_dir = tmp_path_factory.getbasetemp().parent
+    with _SharedCluster(shared_dir, worker_id=worker_id, binaries=binaries, user=user, port=port) as admin:
+        try:
+            yield _prepare_database(
+                admin,
+                db_name=db_name,
+                isolation=isolation,
+                template_name=template_name,
+                template_setup=template_setup,
+                fingerprint_sources=fingerprint_sources,
+                lock_dir=(lock_dir or shared_dir) if fallback_shared_lock_dir else lock_dir,
+            )
+        finally:
+            with contextlib.suppress(RuntimeError):
+                admin.drop_database_force(db_name)
+
+
 @pytest.fixture(scope="session")
 def embedded_postgres_service(
     tmp_path_factory: pytest.TempPathFactory,
@@ -497,46 +524,26 @@ def embedded_postgres_service(
     Yields:
         The service pointed at this process's database.
     """
-    isolation = xdist_embedded_postgres_isolation_level
-    worker_id = get_xdist_worker_id()
-    worker_num = get_xdist_worker_num()
-    db_name = embedded_postgres_database
-    if worker_num is not None and isolation != "server":
-        db_name = f"{db_name}_{worker_num}"
     binaries = resolve_postgres_binaries(embedded_postgres_bin_dir)
-    prepare = functools.partial(
-        _prepare_database,
-        db_name=db_name,
-        isolation=isolation,
+    with _yield_session_embedded_service(
+        tmp_path_factory,
+        binaries=binaries,
+        user=embedded_postgres_user,
+        database=embedded_postgres_database,
+        port=embedded_postgres_port,
+        isolation=xdist_embedded_postgres_isolation_level,
         template_name=embedded_postgres_template_name or DEFAULT_TEMPLATE_NAME,
         template_setup=embedded_postgres_template_setup,
         fingerprint_sources=embedded_postgres_template_fingerprint_sources,
         lock_dir=embedded_postgres_template_lock_dir,
-    )
-    if worker_id is None or isolation == "server":
-        with provide_embedded_postgres_service(
-            binaries=binaries, port=embedded_postgres_port, user=embedded_postgres_user
-        ) as admin:
-            yield prepare(admin)
-        return
-    with _SharedCluster(
-        tmp_path_factory.getbasetemp().parent,
-        worker_id=worker_id,
-        binaries=binaries,
-        user=embedded_postgres_user,
-        port=embedded_postgres_port,
-    ) as admin:
-        try:
-            yield prepare(admin)
-        finally:
-            with contextlib.suppress(RuntimeError):
-                admin.drop_database_force(db_name)
+    ) as service:
+        yield service
 
 
-def _fixture_or_default(request: pytest.FixtureRequest, name: str, default: Any) -> Any:
+def _fixture_or_default(request: pytest.FixtureRequest, name: str, default: _T) -> _T:
     """Return registered fixture value for ``name`` or ``default`` when absent."""
     if is_fixture_registered(request, name):
-        return request.getfixturevalue(name)
+        return cast("_T", request.getfixturevalue(name))
     return default
 
 
@@ -544,7 +551,7 @@ def _resolve_embedded_fallback_template(
     request: pytest.FixtureRequest,
 ) -> tuple[str, Any, Any, Path | str | None]:
     """Resolve ``(template_name, template_setup, fingerprint_sources, lock_dir)`` across embedded/Docker fixtures."""
-    docker_opts = _fixture_or_default(request, "postgres_template_options", None)
+    docker_opts: Any = _fixture_or_default(request, "postgres_template_options", None)
     name = (
         _fixture_or_default(
             request,
@@ -567,7 +574,7 @@ def _resolve_embedded_fallback_template(
             getattr(docker_opts, "fingerprint_sources", ()),
         ),
     )
-    lock_dir = _fixture_or_default(
+    lock_dir: Path | str | None = _fixture_or_default(
         request,
         "embedded_postgres_template_lock_dir",
         _fixture_or_default(request, "postgres_template_lock_dir", getattr(docker_opts, "lock_dir", None)),
@@ -589,7 +596,8 @@ def provide_default_embedded_postgres_session(
         yield request.getfixturevalue("embedded_postgres_service")
         return
 
-    binaries = resolve_postgres_binaries(_fixture_or_default(request, "embedded_postgres_bin_dir", None))
+    bin_dir: Path | str | None = _fixture_or_default(request, "embedded_postgres_bin_dir", None)
+    binaries = resolve_postgres_binaries(bin_dir)
     user: str = _fixture_or_default(
         request,
         "embedded_postgres_user",
@@ -601,51 +609,33 @@ def provide_default_embedded_postgres_session(
         _fixture_or_default(request, "postgres_database", "pytest_databases"),
     )
     port: int = _fixture_or_default(request, "embedded_postgres_port", 0)
+    default_isolation: PostgresXdistIsolationLevel = "template"
     isolation: PostgresXdistIsolationLevel = _fixture_or_default(
         request,
         "xdist_embedded_postgres_isolation_level",
-        _fixture_or_default(request, "xdist_postgres_isolation_level", "template"),
+        _fixture_or_default(request, "xdist_postgres_isolation_level", default_isolation),
     )
     template_name, template_setup, fingerprint_sources, lock_dir = _resolve_embedded_fallback_template(request)
     worker_id = get_xdist_worker_id()
-    worker_num = get_xdist_worker_num()
-    db_name = f"{database}_{worker_num}" if (worker_num is not None and isolation != "server") else database
-
-    if worker_id is None or isolation == "server":
-        with provide_embedded_postgres_service(
-            data_dir=tmp_path_factory.mktemp("embedded_postgres"),
-            binaries=binaries,
-            port=port,
-            user=user,
-            database="postgres",
-            timeout=30.0,
-        ) as admin:
-            yield _prepare_database(
-                admin,
-                db_name=db_name,
-                isolation=isolation,
-                template_name=template_name,
-                template_setup=template_setup,
-                fingerprint_sources=fingerprint_sources,
-                lock_dir=lock_dir,
-            )
-        return
-
-    shared_dir = tmp_path_factory.getbasetemp().parent
-    with _SharedCluster(shared_dir, worker_id=worker_id, binaries=binaries, user=user, port=port) as admin:
-        try:
-            yield _prepare_database(
-                admin,
-                db_name=db_name,
-                isolation=isolation,
-                template_name=template_name,
-                template_setup=template_setup,
-                fingerprint_sources=fingerprint_sources,
-                lock_dir=lock_dir or shared_dir,
-            )
-        finally:
-            with contextlib.suppress(RuntimeError):
-                admin.drop_database_force(db_name)
+    private_data_dir = (
+        tmp_path_factory.mktemp("embedded_postgres") if (worker_id is None or isolation == "server") else None
+    )
+    with _yield_session_embedded_service(
+        tmp_path_factory,
+        binaries=binaries,
+        user=user,
+        database=database,
+        port=port,
+        isolation=isolation,
+        template_name=template_name,
+        template_setup=template_setup,
+        fingerprint_sources=fingerprint_sources,
+        lock_dir=lock_dir,
+        private_data_dir=private_data_dir,
+        private_timeout=30.0,
+        fallback_shared_lock_dir=True,
+    ) as service:
+        yield service
 
 
 @pytest.fixture(autouse=False, scope="session")
@@ -685,11 +675,10 @@ class _SharedCluster:
         self._state_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.json"
         self._marker = shared_dir / f"{_SHARED_STATE_PREFIX}_worker_{worker_id}.active"
         self._process: subprocess.Popen[bytes] | None = None
-        self._exit_handler = functools.partial(self._release)
 
     def __enter__(self) -> EmbeddedPostgresService:
         self._marker.touch()
-        atexit.register(self._exit_handler)
+        atexit.register(self._release)
         try:
             with filelock.FileLock(str(self._lock_file), timeout=180.0):
                 state = self._read_live_state()
@@ -697,7 +686,7 @@ class _SharedCluster:
                     state = self._provision()
                     self._state_file.write_text(json.dumps(state), encoding="utf-8")
         except BaseException:
-            atexit.unregister(self._exit_handler)
+            atexit.unregister(self._release)
             self._release()
             raise
         return EmbeddedPostgresService(
@@ -710,7 +699,7 @@ class _SharedCluster:
         )
 
     def __exit__(self, *_exc_info: object) -> None:
-        atexit.unregister(self._exit_handler)
+        atexit.unregister(self._release)
         self._release()
 
     def _provision(self) -> dict[str, Any]:
@@ -852,9 +841,16 @@ def _candidate_bin_dirs() -> list[Path]:
             module = importlib.import_module(module_name)
         except ImportError:
             continue
+        except OSError:
+            fallback_dir = _package_install_bin_dir(module_name.split(".", 1)[0])
+            if fallback_dir is not None and fallback_dir not in candidates:
+                candidates.append(fallback_dir)
+            continue
         bin_path = getattr(module, "POSTGRES_BIN_PATH", None)
         if bin_path is not None:
-            candidates.append(Path(bin_path))
+            candidate = Path(bin_path)
+            if candidate not in candidates:
+                candidates.append(candidate)
     which_postgres = shutil.which("postgres")
     if which_postgres is not None:
         candidates.append(Path(which_postgres).parent)
@@ -865,6 +861,28 @@ def _candidate_bin_dirs() -> list[Path]:
             matches = [path for path in root_path.glob(pattern) if path.is_dir()]
             candidates.extend(sorted(matches, key=_version_key, reverse=True))
     return candidates
+
+
+def _package_install_bin_dir(package_name: str) -> Path | None:
+    """Locate a bundled ``pginstall/bin`` directory without executing package import hooks.
+
+    Used when importing ``pgembed`` or ``pgserver`` fails with an ``OSError`` (for example,
+    ``platformdirs`` rejecting an unwritable runtime directory in a sandboxed container).
+
+    Returns:
+        The ``pginstall/bin`` directory if present on disk, otherwise ``None``.
+    """
+    try:
+        spec = importlib.util.find_spec(package_name)
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for location in spec.submodule_search_locations:
+        bin_dir = Path(location) / "pginstall" / "bin"
+        if bin_dir.is_dir():
+            return bin_dir
+    return None
 
 
 def _pg_config_bin_dirs() -> list[Path]:

@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pytest_databases.helpers import http_get_json
-from pytest_databases.types import ServiceContainer
+from pytest_databases.helpers import get_xdist_worker_num, http_get_json
+from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -31,6 +31,7 @@ __all__ = (
     "elasticsearch_service",
     "elasticsearch_service_memory_limit",
     "provide_elasticsearch_service",
+    "xdist_elasticsearch_isolation_level",
 )
 
 
@@ -86,6 +87,7 @@ def provide_elasticsearch_service(
     image: str,
     name: str,
     memory_limit: str,
+    isolation_level: XdistIsolationLevel = "server",
 ) -> Generator[ElasticsearchService, None, None]:
     """Start and manage an Elasticsearch container service.
 
@@ -97,8 +99,10 @@ def provide_elasticsearch_service(
     database = "db"
     scheme = "http"
 
-    def check(_service: ServiceContainer) -> bool:
-        return _check_cluster_health(_service.host, _service.port)
+    worker_num = get_xdist_worker_num()
+    transient = worker_num is not None and isolation_level == "server"
+    if transient:
+        name = f"{name}_{worker_num}"
 
     with docker_service.run(
         image=image,
@@ -110,10 +114,10 @@ def provide_elasticsearch_service(
             "ingest.geoip.downloader.enabled": "false",
             "cluster.routing.allocation.disk.threshold_enabled": "false",
         },
-        check=check,
+        check=_check_cluster_health,
         timeout=120,
         pause=1,
-        transient=True,
+        transient=transient,
         mem_limit=memory_limit,
     ) as service:
         yield ElasticsearchService(
@@ -125,6 +129,12 @@ def provide_elasticsearch_service(
             scheme=scheme,
             database=database,
         )
+
+
+@pytest.fixture(scope="session")
+def xdist_elasticsearch_isolation_level() -> XdistIsolationLevel:
+    """Return the pytest-xdist isolation level for Elasticsearch."""
+    return "server"
 
 
 @pytest.fixture(scope="session")
@@ -156,6 +166,7 @@ def elasticsearch_7_service(
     docker_service: DockerService,
     elasticsearch_7_image: str,
     elasticsearch_service_memory_limit: str,
+    xdist_elasticsearch_isolation_level: XdistIsolationLevel,
 ) -> Generator[ElasticsearchService, None, None]:
     """Provide a running Elasticsearch 7 container service.
 
@@ -167,6 +178,7 @@ def elasticsearch_7_service(
         image=elasticsearch_7_image,
         name="elasticsearch-7",
         memory_limit=elasticsearch_service_memory_limit,
+        isolation_level=xdist_elasticsearch_isolation_level,
     ) as service:
         yield service
 
@@ -176,6 +188,7 @@ def elasticsearch_8_service(
     docker_service: DockerService,
     elasticsearch_8_image: str,
     elasticsearch_service_memory_limit: str,
+    xdist_elasticsearch_isolation_level: XdistIsolationLevel,
 ) -> Generator[ElasticsearchService, None, None]:
     """Provide a running Elasticsearch 8 container service.
 
@@ -187,6 +200,7 @@ def elasticsearch_8_service(
         image=elasticsearch_8_image,
         name="elasticsearch-8",
         memory_limit=elasticsearch_service_memory_limit,
+        isolation_level=xdist_elasticsearch_isolation_level,
     ) as service:
         yield service
 
@@ -196,6 +210,7 @@ def elasticsearch_9_service(
     docker_service: DockerService,
     elasticsearch_9_image: str,
     elasticsearch_service_memory_limit: str,
+    xdist_elasticsearch_isolation_level: XdistIsolationLevel,
 ) -> Generator[ElasticsearchService, None, None]:
     """Provide a running Elasticsearch 9 container service.
 
@@ -207,6 +222,7 @@ def elasticsearch_9_service(
         image=elasticsearch_9_image,
         name="elasticsearch-9",
         memory_limit=elasticsearch_service_memory_limit,
+        isolation_level=xdist_elasticsearch_isolation_level,
     ) as service:
         yield service
 
@@ -217,8 +233,8 @@ def elasticsearch_service(elasticsearch_8_service: ElasticsearchService) -> Elas
     return elasticsearch_8_service
 
 
-def _check_cluster_health(host: str, port: int, *, timeout: float = 2.0) -> bool:
-    payload = http_get_json(f"http://{host}:{port}/_cluster/health", timeout=timeout)
+def _check_cluster_health(service: ServiceContainer, *, timeout: float = 2.0) -> bool:
+    payload = http_get_json(f"http://{service.host}:{service.port}/_cluster/health", timeout=timeout)
     return isinstance(payload, dict) and payload.get("status") in {"yellow", "green"}
 
 

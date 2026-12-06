@@ -44,8 +44,8 @@ Installation
 
    pip install pytest-databases
 
-Google Cloud Platform (``floci_gcp_service``)
----------------------------------------------
+Google Cloud Platform
+---------------------
 
 Emulates Cloud Storage, Pub/Sub, Firestore, Bigtable, Cloud KMS, Secret Manager, and more. By default,
 ``floci_gcp_compat_proxy`` (``FLOCI_GCP_COMPAT_PROXY``, default ``True``) places a stdlib loopback compatibility proxy
@@ -67,8 +67,8 @@ the box. Set ``FLOCI_GCP_COMPAT_PROXY=0`` to target the raw container port direc
        assert bucket["name"].endswith("uploads")
        assert floci_gcp_service.storage_emulator_host == floci_gcp_service.endpoint_url
 
-Oracle Cloud Infrastructure (``floci_oci_service``)
----------------------------------------------------
+Oracle Cloud Infrastructure
+---------------------------
 
 Emulates Object Storage, Queue, Vault, Secrets, Streaming, and more. Floci OCI accepts unsigned requests and attributes
 them to its local tenancy, so ``floci_oci_namespace`` defaults to that tenancy's namespace ``floci-local`` and
@@ -85,8 +85,8 @@ them to its local tenancy, so ``floci_oci_namespace`` defaults to that tenancy's
        bucket = floci_oci_service.ensure_bucket(f"{floci_oci_service.resource_prefix}exports")
        assert bucket["name"].endswith("exports")
 
-Amazon Web Services (``floci_aws_service``)
--------------------------------------------
+Amazon Web Services
+-------------------
 
 Tokenless AWS emulator (S3, SQS, SNS, DynamoDB, Secrets Manager, KMS, Lambda, and more). Point an SDK at
 ``floci_aws_service.endpoint_url`` with ``region``, ``access_key``, and ``secret_key``. Use
@@ -112,8 +112,8 @@ failure) or top-level :func:`pytest_databases.create_s3_bucket` (returning ``boo
        )
        assert created is True
 
-Microsoft Azure (``floci_az_service``)
---------------------------------------
+Microsoft Azure
+---------------
 
 Azure emulator (Blob Storage, Queue Storage, Service Bus, Key Vault, Cosmos DB, and more). Blob Storage is path-style
 at ``floci_az_service.blob_endpoint`` (``<endpoint_url>/<account_name>``); any account name and key are accepted.

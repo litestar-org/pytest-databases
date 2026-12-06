@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from docker.errors import APIError, NotFound
 
 from pytest_databases.docker import oracle
 from pytest_databases.docker.oracle import (
@@ -802,6 +803,7 @@ def test_oracle_responsive_emits_one_warning(fake_oracledb: MagicMock) -> None:
     assert len(record) == 1
     assert record[0].filename == __file__
     fake_oracledb.connect.assert_called_once()
+    fake_oracledb.connect.return_value.__exit__.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -810,7 +812,7 @@ def test_oracle_responsive_emits_one_warning(fake_oracledb: MagicMock) -> None:
         (oracle_18c_connection, "oracle_18c_connection", False),
         (oracle_23ai_connection, "oracle_23ai_connection", True),
         (oracle_26ai_connection, "oracle_26ai_connection", False),
-        (oracle_startup_connection, "oracle_startup_connection", False),
+        (oracle_startup_connection, "oracle_startup_connection", True),
     ],
 )
 def test_deprecated_oracle_connection_fixtures_emit_one_warning(
@@ -1174,6 +1176,7 @@ def test_oracle_service_fixtures_forward_startup_timeout(
             oracle_system_password="sys-secret",
             oracle_startup_timeout=timeout_override,
             oracle_26ai_port=None,
+            oracle_processes=None,
         )
         next(gen)
         with pytest.raises(StopIteration):
@@ -1189,6 +1192,7 @@ def test_oracle_service_fixtures_forward_startup_timeout(
             oracle_system_password="sys-secret",
             oracle_startup_timeout=timeout_override,
             oracle_18c_port=None,
+            oracle_processes=None,
         )
         next(gen)
         with pytest.raises(StopIteration):
@@ -1526,6 +1530,7 @@ def test_oracle_26ai_fixtures_and_23ai_deprecation_shims(monkeypatch: pytest.Mon
         oracle_system_password="sys-secret",
         oracle_startup_timeout=180,
         oracle_26ai_port=12521,
+        oracle_processes=None,
     )
     assert next(gen) is sentinel
     with pytest.raises(StopIteration):
@@ -1589,6 +1594,31 @@ def test_oracle_26ai_fixtures_and_23ai_deprecation_shims(monkeypatch: pytest.Mon
             ),
             "legacy-conn",
             ["Override 'oracle_26ai_service' instead.", "The 'oracle_23ai_connection' fixture is deprecated"],
+        ),
+        (
+            "oracle_startup_connection",
+            (
+                "import sys\nfrom unittest.mock import MagicMock\n"
+                "from pytest_databases.docker.oracle import OracleService\n"
+                'fake_conn = MagicMock(name="conn")\n'
+                'fake_conn.__enter__.return_value = "startup-legacy-conn"\n'
+                "fake_oracledb = MagicMock()\n"
+                "fake_oracledb.connect.return_value = fake_conn\n"
+                'sys.modules["oracledb"] = fake_oracledb\n\n'
+                '@pytest.fixture(scope="session")\n'
+                "def oracle_23ai_service():\n"
+                "    return OracleService(\n"
+                "        container=MagicMock(),\n"
+                '        host="127.0.0.1",\n'
+                "        port=1521,\n"
+                '        user="app",\n'
+                '        password="p",\n'
+                '        system_password="p",\n'
+                '        service_name="LEGACY",\n'
+                "    )\n"
+            ),
+            "startup-legacy-conn",
+            ["Override 'oracle_26ai_service' instead.", "The 'oracle_startup_connection' fixture is deprecated"],
         ),
     ],
 )
@@ -1962,3 +1992,145 @@ def test_oracle_adb_build_wallet_zip_synthesizes_pkcs12_from_pem(
 def test_oracle_normalize_sqlplus_statement_plsql_ddl(raw_sql: str, expected_suffix: str) -> None:
     """Verify stored PL/SQL DDL statements receive a trailing SQL*Plus slash terminator."""
     assert oracle._normalize_sqlplus_statement(raw_sql).endswith(expected_suffix)
+
+
+def test_oracle_sqlplus_catches_docker_api_errors() -> None:
+    """Verify SQL*Plus execution catches ``APIError`` and ``NotFound`` cleanly."""
+    for exc in (APIError("daemon busy"), NotFound("container missing")):
+        container = MagicMock()
+        container.exec_run.side_effect = exc
+        code, output = oracle._exec_sqlplus(container, "app", "pw", "FREEPDB1", "SELECT 1 FROM dual")
+        assert code == -1
+        assert output == str(exc).encode()
+
+
+def test_oracle_adb_check_retries_on_provisioning_runtime_error() -> None:
+    """Verify ADB readiness check returns ``False`` instead of raising on transient ``RuntimeError``."""
+    mock_docker = MagicMock()
+    mock_container = MagicMock()
+    mock_container.ports = {
+        "1521/tcp": [{"HostPort": "41521"}],
+        "1522/tcp": [{"HostPort": "41522"}],
+        "8443/tcp": [{"HostPort": "48443"}],
+        "27017/tcp": [{"HostPort": "47017"}],
+    }
+    mock_service = ServiceContainer(container=mock_container, host="127.0.0.1", port=41521)
+    mock_docker.run.return_value.__enter__.return_value = mock_service
+
+    with (
+        patch("pytest_databases.docker.oracle.get_xdist_worker_num", return_value=None),
+        patch("pytest_databases.docker.oracle.tcp_port_open", return_value=True),
+        patch(
+            "pytest_databases.docker.oracle._provision_oracle_adb_app_user",
+            side_effect=RuntimeError("ORDS starting up"),
+        ),
+        provide_oracle_adb_service(
+            docker_service=mock_docker,
+            image=DEFAULT_ORACLE_ADB_IMAGE,
+            name="oracle_adb",
+            workload_type="ATP",
+            hostname="adb-free.local",
+            user="app",
+            password=DEFAULT_ORACLE_ADB_PASSWORD,
+            system_password=DEFAULT_ORACLE_ADB_PASSWORD,
+            wallet_password=DEFAULT_ORACLE_ADB_PASSWORD,
+        ),
+    ):
+        check_fn = mock_docker.run.call_args.kwargs["check"]
+        assert check_fn(mock_service) is False
+
+
+def test_oracle_service_connection_helpers_and_grant_aq() -> None:
+    """Verify ``OracleService`` connection properties, ``url()``, and ``grant_aq_privileges()``."""
+    container = MagicMock()
+    container.exec_run.return_value = MagicMock(exit_code=0, output=b"")
+    service = OracleService(
+        container=container,
+        host="127.0.0.1",
+        port=15210,
+        user="app",
+        password="p@ss",
+        system_password="sys-secret",
+        service_name="FREEPDB1",
+    )
+    assert service.easy_connect == "127.0.0.1:15210/FREEPDB1"
+    assert service.connection_config == {
+        "user": "app",
+        "password": "p@ss",
+        "host": "127.0.0.1",
+        "port": 15210,
+        "service_name": "FREEPDB1",
+    }
+    assert service.url() == "oracle+oracledb://app:p%40ss@127.0.0.1:15210/?service_name=FREEPDB1"
+    assert (
+        service.url("oracle+oracledb_async", query={"encoding": "UTF-8"})
+        == "oracle+oracledb_async://app:p%40ss@127.0.0.1:15210/?service_name=FREEPDB1&encoding=UTF-8"
+    )
+
+    service.grant_aq_privileges()
+    command = container.exec_run.call_args.args[0][2]
+    assert "GRANT aq_administrator_role TO app;" in command
+    assert "GRANT aq_user_role TO app;" in command
+    assert "GRANT EXECUTE ON dbms_aq TO app;" in command
+
+    with pytest.raises(ValueError, match="Invalid Oracle username identifier"):
+        service.grant_aq_privileges("bad; DROP USER app")
+
+
+def test_oracle_adb_build_wallet_zip_p12_only(tmp_path: Path) -> None:
+    """Verify ``build_wallet_zip(..., p12_only=True)`` includes only ``ewallet.p12``, ``tnsnames.ora``, ``sqlnet.ora``."""
+    wallet_dir = tmp_path / "wallet"
+    wallet_dir.mkdir()
+    (wallet_dir / "tnsnames.ora").write_text(SAMPLE_TNSNAMES, encoding="utf-8")
+    (wallet_dir / "sqlnet.ora").write_text(SAMPLE_SQLNET, encoding="utf-8")
+    (wallet_dir / "cwallet.sso").write_bytes(b"sso-data")
+    (wallet_dir / "ewallet.p12").write_bytes(b"p12-data")
+    (wallet_dir / "ewallet.pem").write_text("pem-data", encoding="utf-8")
+    (wallet_dir / "keystore.jks").write_bytes(b"jks-data")
+
+    service = OracleADBService(
+        container=MagicMock(),
+        host="127.0.0.1",
+        port=41521,
+        tls_port=41522,
+        ords_port=48443,
+        mongo_port=47017,
+        wallet_dir=wallet_dir,
+        user="app",
+        password=DEFAULT_ORACLE_ADB_PASSWORD,
+        system_password=DEFAULT_ORACLE_ADB_PASSWORD,
+        service_name="myatp_high.adb.oraclecloud.com",
+        wallet_password="WalletPass123",
+        workload_type="ATP",
+        service_names=ORACLE_ADB_ATP_SERVICES,
+    )
+    out_zip = service.build_wallet_zip(tmp_path / "p12_only.zip", p12_only=True)
+    with zipfile.ZipFile(out_zip) as archive:
+        assert set(archive.namelist()) == {"ewallet.p12", "tnsnames.ora", "sqlnet.ora"}
+
+
+def test_oracle_processes_fixture_and_configure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify ``oracle_processes`` env parsing and ``configure_oracle_processes`` once-per-container execution."""
+    monkeypatch.delenv("ORACLE_PROCESSES", raising=False)
+    assert unwrap_fixture(oracle.oracle_processes)() is None
+
+    monkeypatch.setenv("ORACLE_PROCESSES", "500")
+    assert unwrap_fixture(oracle.oracle_processes)() == 500
+
+    monkeypatch.setenv("ORACLE_PROCESSES", "0")
+    with pytest.raises(ValueError, match="ORACLE_PROCESSES must be a positive integer"):
+        unwrap_fixture(oracle.oracle_processes)()
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(oracle.tempfile, "tempdir", str(tmp_path))
+    container = MagicMock()
+    container.id = "oracontainer_proc_1"
+    container.exec_run.return_value = MagicMock(exit_code=0, output=b"")
+
+    oracle.configure_oracle_processes(container, 500)
+    oracle.configure_oracle_processes(container, 500)
+    assert container.exec_run.call_count == 1
+    cmd = container.exec_run.call_args.args[0][2]
+    assert "ALTER SYSTEM SET processes=500 SCOPE=SPFILE;" in cmd
+    assert "SHUTDOWN IMMEDIATE;" in cmd
+    assert "STARTUP;" in cmd

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from pytest_databases.docker.redis import redis_responsive
-from pytest_databases.helpers import get_xdist_worker_num
+from pytest_databases.helpers import build_service_url, get_xdist_worker_num
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -35,6 +35,11 @@ class ValkeyService(ServiceContainer):
     """Connection metadata for a running Valkey container service."""
 
     db: int
+
+    @property
+    def url(self) -> str:
+        """Standard ``valkey://`` connection URL targeting ``self.db``."""
+        return build_service_url("valkey", self.host, self.port, path=str(self.db))
 
 
 def valkey_responsive(service_container: ServiceContainer) -> bool:

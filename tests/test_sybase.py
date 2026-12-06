@@ -127,8 +127,14 @@ def test_sybase_exec_isql_command_construction() -> None:
     script = command[2]
     assert ". /opt/sybase/SYBASE.sh" in script
     assert "-S 127.0.0.1:5000 -U sa -P myPassword -D master -w 2048 --retserverror -b" in script
-    assert "SELECT 4242\ngo\nEOF" in script
+    assert "printf '%s\\n' 'SELECT 4242\ngo' | $bin" in script
+    assert "<<'EOF'" not in script
     assert "sqsh" not in script
+
+    exec_isql(fake_container, "SELECT 'EOF'\nEOF\n; id")
+    eof_script = fake_container.exec_run.call_args.args[0][2]
+    assert "<<'EOF'" not in eof_script
+    assert "printf '%s\\n'" in eof_script
 
 
 @pytest.mark.parametrize(
@@ -161,9 +167,24 @@ def test_sybase_create_worker_database() -> None:
     create_worker_database(fake_container, "worker_db")
 
     script = fake_container.exec_run.call_args_list[1].args[0][2]
-    assert "DISK INIT name = 'worker_db_dev', physname = '/opt/sybase/data/worker_db.dat', size = '48M'" in script
-    assert "CREATE DATABASE worker_db ON worker_db_dev = '48M'" in script
-    assert "WHERE name = 'worker_db')" in script
+    assert (
+        "DISK INIT name = '\"'\"'worker_db_dev'\"'\"', physname = '\"'\"'/opt/sybase/data/worker_db.dat'\"'\"', size = '\"'\"'48M'\"'\"'"
+        in script
+    )
+    assert "CREATE DATABASE worker_db ON worker_db_dev = '\"'\"'48M'\"'\"'" in script
+    assert "WHERE name = '\"'\"'worker_db'\"'\"')" in script
+
+    long_db = "a" * 30
+    fake_container.exec_run.side_effect = [
+        SimpleNamespace(exit_code=0, output=b" /opt/sybase/data/master.dat \n"),
+        SimpleNamespace(exit_code=0, output=b""),
+    ]
+    create_worker_database(fake_container, long_db)
+    long_script = fake_container.exec_run.call_args_list[3].args[0][2]
+    expected_device = f"{'a' * 26}_dev"
+    assert len(expected_device) == 30
+    assert expected_device in long_script
+    assert f"{long_db}_dev" not in long_script
 
 
 def test_sybase_create_worker_database_failure() -> None:

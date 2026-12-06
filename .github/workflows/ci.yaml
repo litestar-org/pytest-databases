@@ -42,6 +42,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         run: uv python install 3.12
@@ -69,7 +71,7 @@ jobs:
           else
             args+=(--base-ref "$BASE_SHA" --head-ref "$HEAD_SHA")
           fi
-          uv run --frozen --python 3.12 python -m scripts.ci.select_provider_tests "${args[@]}"
+          uv run --no-project --python 3.12 python -m scripts.ci.select_provider_tests "${args[@]}"
 
   compatibility:
     name: Clientless compatibility / Python ${{ matrix.python-version }} (${{ matrix.pytest-spec }})
@@ -97,6 +99,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         env:
@@ -147,12 +151,14 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev --python 3.12
+        run: uv sync --frozen --no-dev --group doc --python 3.12
 
       - name: Run lint, type checks, and security checks
         run: make lint
@@ -174,12 +180,14 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev --python 3.12
+        run: uv sync --frozen --no-dev --group doc --python 3.12
 
       - name: Build documentation
         run: make docs
@@ -203,6 +211,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         env:
@@ -212,7 +222,7 @@ jobs:
       - name: Install dependencies
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
-        run: uv sync --frozen --all-extras --dev --python "$PYTHON_VERSION"
+        run: uv sync --frozen --all-extras --no-dev --group test --group extra --python "$PYTHON_VERSION"
 
       - name: Pull provider images
         env:
@@ -249,8 +259,11 @@ jobs:
 
   coverage:
     name: Coverage
-    if: needs.select.outputs.run_provider_tests == 'true' && needs.provider.result == 'success'
-    needs: [select, provider]
+    if: >-
+      needs.select.outputs.run_provider_tests == 'true' &&
+      needs.provider.result == 'success' &&
+      (needs.compatibility.result == 'success' || needs.compatibility.result == 'skipped')
+    needs: [select, compatibility, provider]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -260,6 +273,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         run: uv python install 3.12
@@ -300,6 +315,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Install Python
         run: uv python install 3.12

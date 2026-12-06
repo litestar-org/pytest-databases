@@ -6,6 +6,7 @@ import dataclasses
 import io
 import posixpath
 import tarfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, TypeAlias, TypedDict, runtime_checkable
 
@@ -14,7 +15,7 @@ from docker.errors import NotFound
 from pytest_databases.helpers import DEFAULT_TEMPLATE_NAME, DEFAULT_WORKER_PREFIX, exec_output_to_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     from docker.models.containers import Container
 
@@ -27,6 +28,7 @@ __all__ = (
     "copy_from_container",
     "copy_to_container",
     "exec_container_command",
+    "get_container_internal_ip",
 )
 
 PostgresBackend: TypeAlias = Literal["docker", "embedded"]
@@ -71,6 +73,15 @@ class PostgresServiceProtocol(Protocol):
     @property
     def connection_config(self) -> dict[str, Any]:
         """Driver keyword arguments (``host``, ``port``, ``user``, ``database``, and optional ``password``)."""
+        ...
+
+    @property
+    def uri(self) -> str:
+        """Standard ``postgresql://`` connection URI for this service."""
+        ...
+
+    def url(self, scheme: str = "postgresql", *, query: Mapping[str, str] | None = None) -> str:
+        """Format a connection URL with a customizable driver scheme and optional query parameters."""
         ...
 
     def exec_sql(
@@ -205,6 +216,55 @@ class ServiceContainer:
             env=env,
         )
 
+    def internal_ip(self, network_name: str | None = None) -> str:
+        """Return this container's IP address on the internal container network.
+
+        Args:
+            network_name: Optional network name to read the IP address from.
+
+        Returns:
+            The internal IP address string.
+
+        Raises:
+            RuntimeError: If the container has no network settings or no assigned IP address.
+        """
+        return get_container_internal_ip(self.container, network_name=network_name)
+
+
+def get_container_internal_ip(
+    container: Container,
+    network_name: str | None = None,
+) -> str:
+    """Extract the internal network IP address of ``container``.
+
+    Args:
+        container: Running Docker or Podman container handle.
+        network_name: Optional network name to read the IP address from.
+
+    Returns:
+        The internal IP address string.
+
+    Raises:
+        RuntimeError: If the container has no network settings or no assigned IP address.
+    """
+    container.reload()
+    attrs = container.attrs or {}
+    networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+    if not networks:
+        msg = f"Container {container.name!r} has no network settings"
+        raise RuntimeError(msg)
+    if network_name and network_name in networks:
+        net_entry = networks[network_name]
+        ip = net_entry.get("IPAddress") if isinstance(net_entry, Mapping) else None
+        if ip:
+            return str(ip)
+    for net_info in networks.values():
+        ip = net_info.get("IPAddress") if isinstance(net_info, Mapping) else None
+        if ip:
+            return str(ip)
+    msg = f"Container {container.name!r} has no assigned IP address"
+    raise RuntimeError(msg)
+
 
 def exec_container_command(
     container: Container,
@@ -283,7 +343,7 @@ def copy_to_container(
     try:
         accepted = container.put_archive(destination_dir, archive_bytes)
     except NotFound as exc:
-        mkdir_rc, mkdir_out = exec_container_command(container, ["mkdir", "-p", destination_dir])
+        mkdir_rc, mkdir_out = exec_container_command(container, ["mkdir", "-p", "--", destination_dir])
         if mkdir_rc != 0:
             detail = mkdir_out.decode("utf-8", errors="replace").strip()
             msg = f"Failed to create container directory {destination_dir!r} (exit {mkdir_rc}): {detail}"
@@ -342,7 +402,13 @@ def copy_from_container(
             if not resolved_parent.is_relative_to(resolved_target):
                 msg = f"Unsafe archive member path escaping destination: {member.name!r}"
                 raise ValueError(msg)
-            _extract_validated_member(tar, member, member_path, resolved_target)
+            _extract_validated_member(
+                tar,
+                member,
+                member_path,
+                resolved_target,
+                strip_components=strip_components,
+            )
 
     return resolved_target
 
@@ -418,11 +484,30 @@ def _extract_safe_member_parts(member: tarfile.TarInfo, *, strip_components: boo
     return tuple(raw_parts)
 
 
+def _extract_safe_hardlink_target(member: tarfile.TarInfo, *, strip_components: bool) -> str:
+    """Validate a tar hardlink target and optionally strip its leading path segment."""
+    raw_link = member.linkname.replace("\\", "/")
+    while raw_link.startswith("./"):
+        raw_link = raw_link[2:]
+    if not raw_link or posixpath.isabs(raw_link):
+        msg = f"Unsafe absolute link target in archive member {member.name!r}: {member.linkname!r}"
+        raise ValueError(msg)
+    parts = [part for part in raw_link.rstrip("/").split("/") if part and part != "."]
+    if not parts or any(part == ".." for part in parts):
+        msg = f"Unsafe link target escaping destination in {member.name!r}: {member.linkname!r}"
+        raise ValueError(msg)
+    if strip_components and len(parts) > 1:
+        parts = parts[1:]
+    return "/".join(parts)
+
+
 def _extract_validated_member(
     tar: tarfile.TarFile,
     member: tarfile.TarInfo,
     member_path: Path,
     resolved_target: Path,
+    *,
+    strip_components: bool = False,
 ) -> None:
     """Write a single validated tar member into ``member_path`` within ``resolved_target``."""
     if member.isdir():
@@ -434,11 +519,15 @@ def _extract_validated_member(
         return
 
     if member.issym() or member.islnk():
-        link_name = member.linkname.replace("\\", "/")
-        if not link_name or posixpath.isabs(link_name):
-            msg = f"Unsafe absolute link target in archive member {member.name!r}: {member.linkname!r}"
-            raise ValueError(msg)
-        link_anchor = resolved_target if member.islnk() else member_path.parent
+        if member.islnk():
+            link_name = _extract_safe_hardlink_target(member, strip_components=strip_components)
+            link_anchor = resolved_target
+        else:
+            link_name = member.linkname.replace("\\", "/")
+            if not link_name or posixpath.isabs(link_name):
+                msg = f"Unsafe absolute link target in archive member {member.name!r}: {member.linkname!r}"
+                raise ValueError(msg)
+            link_anchor = member_path.parent
         candidate = (link_anchor / link_name).resolve()
         if not candidate.is_relative_to(resolved_target):
             msg = f"Unsafe link target escaping destination in {member.name!r}: {member.linkname!r}"
@@ -456,14 +545,15 @@ def _extract_validated_member(
         extracted = tar.extractfile(member)
         if extracted is None:
             return
-        member_path.parent.mkdir(parents=True, exist_ok=True)
-        if member_path.is_symlink():
-            member_path.unlink()
-        resolved_file = member_path.resolve()
-        if not resolved_file.is_relative_to(resolved_target):
-            msg = f"Unsafe archive file path escaping destination: {member.name!r}"
-            raise ValueError(msg)
-        member_path.write_bytes(extracted.read())
+        with extracted:
+            member_path.parent.mkdir(parents=True, exist_ok=True)
+            if member_path.is_symlink():
+                member_path.unlink()
+            resolved_file = member_path.resolve()
+            if not resolved_file.is_relative_to(resolved_target):
+                msg = f"Unsafe archive file path escaping destination: {member.name!r}"
+                raise ValueError(msg)
+            member_path.write_bytes(extracted.read())
         file_mode = member.mode & 0o777
         if file_mode:
             member_path.chmod(file_mode)

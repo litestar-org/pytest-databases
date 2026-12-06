@@ -26,11 +26,21 @@ from pytest_databases.docker.minio import (
     xdist_minio_isolation_level,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
+
+
+def test_plugin_imports_without_minio(pytester: pytest.Pytester) -> None:
+    """Verify the MinIO plugin imports cleanly without optional S3 client libraries."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.minio",
+        ("minio", "boto3", "botocore", "s3fs", "obstore"),
+        expected_attrs=("MinioService", "minio_service"),
+    )
 
 
 def test_minio_chainguard_image_default() -> None:
@@ -64,6 +74,21 @@ def test_minio_service_endpoint_url(secure: bool, expected: str) -> None:
         secure=secure,
     )
     assert service.endpoint_url == expected
+    assert service.fsspec_kwargs == {
+        "endpoint_url": expected,
+        "key": "key",
+        "secret": "secret",
+        "use_ssl": secure,
+        "client_kwargs": {"endpoint_url": expected, "verify": False},
+        "config_kwargs": {"s3": {"addressing_style": "path"}},
+    }
+    assert service.obstore_kwargs == {
+        "aws_endpoint": expected,
+        "aws_access_key_id": "key",
+        "aws_secret_access_key": "secret",
+        "aws_virtual_hosted_style_request": False,
+        "client_options": {"allow_http": not secure},
+    }
 
 
 def _start_minio_loopback(
@@ -182,6 +207,8 @@ from unittest.mock import MagicMock
 
 from pytest_databases.types import ServiceContainer
 
+pytest_plugins = ["pytest_databases.docker.minio"]
+
 
 class RecordingDockerService:
     def __init__(self):
@@ -210,8 +237,6 @@ def minio_image():
     return "registry.example.com/custom/minio:1.2.3"
 """)
     pytester.makepyfile("""
-pytest_plugins = ["pytest_databases.docker.minio"]
-
 def test_override(minio_service, docker_service):
     assert docker_service.images == ["registry.example.com/custom/minio:1.2.3"]
 """)

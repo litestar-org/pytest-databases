@@ -7,7 +7,7 @@ import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -72,7 +72,7 @@ class TeradataService(ServiceContainer):
         return str(self.port)
 
     @property
-    def connection_config(self) -> dict[str, Any]:
+    def connection_config(self) -> dict[str, str]:
         """Dictionary of connection parameters compatible with ``teradatasql.connect`` and ``sqlspec``."""
         return _build_connection_config(
             host=self.host,
@@ -109,7 +109,7 @@ class ExternalTeradataService:
         return str(self.port)
 
     @property
-    def connection_config(self) -> dict[str, Any]:
+    def connection_config(self) -> dict[str, str]:
         """Dictionary of connection parameters compatible with ``teradatasql.connect`` and ``sqlspec``."""
         return _build_connection_config(
             host=self.host,
@@ -509,9 +509,9 @@ def _build_connection_config(
     sslmode: str | None,
     encryptdata: str | None,
     tmode: str | None,
-) -> dict[str, Any]:
+) -> dict[str, str]:
     """Build a dictionary of Teradata connection parameters, omitting unset optional values."""
-    config: dict[str, Any] = {
+    config: dict[str, str] = {
         "host": host,
         "dbs_port": str(port),
         "user": user,

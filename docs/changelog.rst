@@ -267,6 +267,32 @@ Added
   ``MONGODB_REPLICA_SET``, bootstrapping a single-node replica set with an automatic internal ``--keyFile`` and
   writable ``PRIMARY`` election), and keyword-only ``host_port``, ``replica_set``, ``command``, ``env``, ``init_js``,
   ``profiling_level`` and ``slow_ms`` parameters on ``provide_mongodb_service``.
+* ``pytest_databases.register_plugins(config, *plugins, ignore_missing=False)`` for registering provider plugins from
+  subdirectory ``conftest.py`` modules, ``ServiceContainer.internal_ip()``, ``ContainerService.standalone()`` for
+  non-pytest scripts/benchmarks, and opt-in ``--skip-unavailable-runtime`` / ``PYTEST_DATABASES_SKIP_UNAVAILABLE``.
+* Clientless PgBouncer provider in ``pytest_databases.docker.pgbouncer`` (``PgBouncerService``,
+  ``provide_pgbouncer_service``, ``pgbouncer_image``, ``pgbouncer_pool_mode``, ``pgbouncer_port``,
+  ``pgbouncer_service``, ``pgbouncer_transaction_service``, ``pgbouncer_statement_service``) verified with a stdlib
+  PostgreSQL ``SSLRequest`` probe.
+* ``postgres_command`` fixture, ``provide_postgres_logical_service`` / ``postgres_logical_service`` (``wal_level=logical``),
+  ``mysql_image`` / ``mariadb_image`` fixtures, ``<FAMILY>_VERSION`` environment variable image selection
+  (``POSTGRES_VERSION``, ``MYSQL_VERSION``, ``MARIADB_VERSION``, ``MSSQL_VERSION``), and ``tmpfs`` passthrough on
+  ``provide_postgres_service``, ``provide_mysql_service``, ``provide_mariadb_service`` and ``provide_rustfs_service``.
+* Connection URI/URL and config helpers across services: ``.uri`` and ``.url()`` on ``PostgresServiceProtocol``
+  (``PostgresService``, ``ExternalPostgresService``, ``EmbeddedPostgresService``), ``MySQLService`` and ``MariaDBService``
+  (plus ``.database`` alias and ``.connection_config``), ``OracleService.easy_connect`` / ``.connection_config`` /
+  ``.url()``, ``MSSQLService.connection_config`` / ``.url()``, ``CockroachDBService.url(include_driver_opts=...)``,
+  ``RedisService.url``, ``ValkeyService.url``, and ``SpannerService.database_path`` / ``.url()``.
+* Object-storage ``.fsspec_kwargs`` and ``.obstore_kwargs`` properties on ``MinioService``, ``RustfsService``,
+  ``AzureBlobService``, ``FlociAWSService`` and ``FlociGCPService``, plus worker-isolated
+  ``floci_aws_default_bucket_name``, ``floci_gcp_default_bucket_name`` and ``floci_oci_default_bucket_name`` fixtures.
+* Snowflake wire-compatibility proxy support for ``describeOnly`` requests, multi-row array ``VALUES`` bindings and
+  login token/session defaults for ``gosnowflake`` / ADBC clients.
+* ``ensure_mssql_login`` / ``MSSQLService.ensure_login()``, ``OracleService.grant_aq_privileges()``,
+  ``oracle_processes`` / ``configure_oracle_processes()``, ``OracleADBService.build_wallet_zip(..., p12_only=True)``,
+  and ``suppress_multiplexed_session_logs`` on ``configure_spanner_emulator_client_guards()``.
+* ``xdist_elasticsearch_isolation_level`` fixture (default ``"server"``) with worker-isolated Elasticsearch container
+  naming.
 
 Changed
 ~~~~~~~
@@ -371,6 +397,18 @@ Fixed
   ``RESOURCE``, ``DBA`` and ``QUOTA UNLIMITED ON USERS`` privileges across all execution modes.
 * ``ContainerService.run(exec_after_start=...)`` now runs once per shared container under a cross-worker file lock and
   raises ``RuntimeError`` when the post-start command exits with a non-zero status.
+* Hardened container lifecycle teardown and startup: handle Docker ``"exited"`` containers without crashing cleanup,
+  hold ``.coord.lock`` across session lease checks and container teardown to close TOCTOU races, release leases on
+  ``__enter__`` failures, tear down transient containers on pre-yield failures, clean up orphaned ``Created``
+  containers on port conflicts, support registry ports and ``@sha256:`` digests in image pulls, clear
+  ``is_template = false`` before dropping failed PostgreSQL staging databases, and preserve hardlinks in
+  ``copy_from_container(..., strip_components=True)``.
+* Hardened provider readiness and isolation: added missing host TCP port and Docker API error checks across Dolt,
+  GizmoSQL, RabbitMQ, Spanner, PostgreSQL and Oracle; retried transient ``RuntimeError`` during Oracle ADB setup;
+  fixed ``oracle_startup_connection`` legacy ``oracle_23ai_service`` overrides; fixed Redpanda premature timeout and
+  xdist staging races; fixed Snowflake backslash literal escaping; replaced shell heredocs in Sybase/SQL Anywhere
+  exec helpers; validated SQL Anywhere archive extraction through ``copy_from_container``; fixed ``alloydb_omni_17/18``
+  command leaks and MySQL/MariaDB/PostgreSQL ``extra_env`` credential overrides.
 
 Deprecated
 ~~~~~~~~~~

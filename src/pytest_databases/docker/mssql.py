@@ -10,13 +10,14 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import filelock
 import pytest
 from docker.errors import APIError, NotFound
 
 from pytest_databases.helpers import (
+    build_service_url,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
@@ -42,6 +43,7 @@ __all__ = [
     "SQLCMD",
     "SQLCMD_CANDIDATES",
     "MSSQLService",
+    "ensure_mssql_login",
     "exec_sqlcmd",
     "mssql_2022_image",
     "mssql_2022_service",
@@ -90,6 +92,76 @@ class MSSQLService(ServiceContainer):
             f"database={self.database}; "
             f"UID={self.user}; "
             f"PWD={self.password}"
+        )
+
+    @property
+    def connection_config(self) -> dict[str, Any]:
+        """Driver keyword arguments (``host``, ``port``, ``user``, ``password``, ``database``)."""
+        return {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "password": self.password,
+            "database": self.database,
+        }
+
+    def url(
+        self,
+        scheme: str = "mssql+pyodbc",
+        *,
+        driver: str = "ODBC Driver 18 for SQL Server",
+        query: Mapping[str, str] | None = None,
+    ) -> str:
+        """Format a SQL Server connection URL with ODBC driver and TLS defaults.
+
+        Args:
+            scheme: URL scheme (for example ``"mssql+pyodbc"`` or ``"mssql+pymssql"``).
+            driver: ODBC driver name added to the ``driver`` query parameter.
+            query: Optional query parameters merged over ``driver``, ``encrypt``, and ``TrustServerCertificate``.
+
+        Returns:
+            Formatted SQL Server connection URL.
+        """
+        params: dict[str, str] = {
+            "driver": driver,
+            "encrypt": "no",
+            "TrustServerCertificate": "yes",
+        }
+        if query:
+            params.update(query)
+        return build_service_url(
+            scheme,
+            self.host,
+            self.port,
+            user=self.user,
+            password=self.password or None,
+            path=self.database,
+            query=params,
+        )
+
+    def ensure_login(
+        self,
+        user: str,
+        password: str,
+        *,
+        database: str | None = None,
+        role: str = "db_owner",
+    ) -> None:
+        """Create or update a SQL Server login and grant database role membership.
+
+        Args:
+            user: Login name to create or update.
+            password: Login password.
+            database: Optional target database (defaults to ``self.database``).
+            role: Database role assigned to the user (defaults to ``"db_owner"``).
+        """
+        ensure_mssql_login(
+            self.container,
+            user,
+            password,
+            database=self.database if database is None else database,
+            sa_password=self.password,
+            role=role,
         )
 
     def exec_sql(
@@ -150,14 +222,13 @@ def exec_sqlcmd(
     Raises:
         ValueError: If neither or both of ``sql`` and ``sql_file`` are given, or ``query_timeout < 0``.
     """
-    if (sql is None) == (sql_file is None):
-        msg = "Provide exactly one of 'sql' or 'sql_file' to exec_sqlcmd."
-        raise ValueError(msg)
     if query_timeout is not None and query_timeout < 0:
         msg = f"query_timeout must be >= 0, got {query_timeout}."
         raise ValueError(msg)
-
     if sql_file is not None:
+        if sql is not None:
+            msg = "Provide exactly one of 'sql' or 'sql_file' to exec_sqlcmd."
+            raise ValueError(msg)
         return _exec_staged_sqlcmd(
             container,
             Path(sql_file),
@@ -167,7 +238,7 @@ def exec_sqlcmd(
             query_timeout=query_timeout,
         )
     if sql is None:
-        msg = "Provide 'sql' or 'sql_file' to exec_sqlcmd."
+        msg = "Provide exactly one of 'sql' or 'sql_file' to exec_sqlcmd."
         raise ValueError(msg)
     if _GO_BATCH_RE.search(sql):
         with tempfile.TemporaryDirectory(prefix="pytest-databases-mssql-") as tmp_dir:
@@ -189,6 +260,52 @@ def exec_sqlcmd(
         password=password,
         query_timeout=query_timeout,
     )
+
+
+def ensure_mssql_login(
+    container: Container,
+    user: str,
+    password: str,
+    *,
+    database: str | None = None,
+    sa_password: str = MSSQL_PASSWORD,
+    role: str = "db_owner",
+) -> None:
+    """Create or update a SQL Server login and optionally map it to a database role.
+
+    Args:
+        container: Running SQL Server container handle.
+        user: Login name to create or update.
+        password: Login password.
+        database: Optional database where a mapped user and ``role`` membership are granted.
+        sa_password: ``sa`` password used for administrative ``sqlcmd`` execution.
+        role: Database role name to grant when ``database`` is provided (defaults to ``"db_owner"``).
+
+    Raises:
+        ValueError: If ``user`` or ``role`` is empty.
+        RuntimeError: If login creation or database role assignment fails.
+    """
+    if not user:
+        msg = "SQL Server login user must be non-empty."
+        raise ValueError(msg)
+    if not role:
+        msg = "SQL Server role must be non-empty."
+        raise ValueError(msg)
+    login_code, login_out = exec_sqlcmd(container, _make_login_sql(user, password), password=sa_password)
+    if login_code != 0:
+        detail = login_out.decode(errors="replace").strip()
+        msg = f"Failed to ensure SQL Server login {user!r} (exit {login_code}): {detail}"
+        raise RuntimeError(msg)
+    if database is not None:
+        user_code, user_out = exec_sqlcmd(
+            container,
+            _make_user_sql(database, user, role=role),
+            password=sa_password,
+        )
+        if user_code != 0:
+            detail = user_out.decode(errors="replace").strip()
+            msg = f"Failed to map SQL Server user {user!r} in {database!r} (exit {user_code}): {detail}"
+            raise RuntimeError(msg)
 
 
 @contextlib.contextmanager
@@ -283,8 +400,18 @@ def mssql_2025_image() -> str:
 
 
 @pytest.fixture(scope="session")
-def mssql_image(mssql_2022_image: str) -> str:
-    """Return the default SQL Server container image."""
+def mssql_image(mssql_2022_image: str, mssql_2025_image: str) -> str:
+    """Return the default SQL Server container image from ``MSSQL_IMAGE``, ``MSSQL_VERSION``, or 2022."""
+    explicit = os.getenv("MSSQL_IMAGE", "").strip()
+    if explicit:
+        return explicit
+    version = os.getenv("MSSQL_VERSION", "").strip()
+    if version == "2025":
+        return mssql_2025_image
+    if version == "2022":
+        return mssql_2022_image
+    if version:
+        return f"mcr.microsoft.com/mssql/server:{version}-latest"
     return mssql_2022_image
 
 
@@ -529,16 +656,18 @@ def _make_database_sql(database: str) -> str:
     return f"IF DB_ID({quoted_database_literal}) IS NULL CREATE DATABASE {quoted_database};"
 
 
-def _make_user_sql(database: str, user: str) -> str:
-    """Build T-SQL to provision a database user and grant db_owner membership."""
+def _make_user_sql(database: str, user: str, *, role: str = "db_owner") -> str:
+    """Build T-SQL to provision a database user and grant database role membership."""
     quoted_database = _quote_identifier(database)
     quoted_user = _quote_identifier(user)
     quoted_user_literal = _quote_literal(user)
+    quoted_role = _quote_identifier(role)
+    quoted_role_literal = _quote_literal(role)
     return (
         f"USE {quoted_database}; "
         f"IF USER_ID({quoted_user_literal}) IS NULL CREATE USER {quoted_user} FOR LOGIN {quoted_user}; "
-        f"IF IS_ROLEMEMBER(N'db_owner', {quoted_user_literal}) = 0 "
-        f"ALTER ROLE db_owner ADD MEMBER {quoted_user};"
+        f"IF IS_ROLEMEMBER({quoted_role_literal}, {quoted_user_literal}) = 0 "
+        f"ALTER ROLE {quoted_role} ADD MEMBER {quoted_user};"
     )
 
 

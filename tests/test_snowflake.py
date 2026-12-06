@@ -716,3 +716,128 @@ def test_snowflake_wire_proxy_patch_and_chunked_request() -> None:
         upstream.shutdown()
         upstream.server_close()
         up_thread.join(timeout=5.0)
+
+
+def test_snowflake_wire_proxy_escapes_backslashes_before_quotes() -> None:
+    """Verify TEXT bindings escape backslashes before doubling single quotes."""
+    with FakeEmbucket() as fake, snowflake._start_snowflake_wire_proxy("127.0.0.1", fake.port) as (host, port):
+        payload = json.dumps({
+            "sqlText": "SELECT ?",
+            "bindings": {"1": {"type": "TEXT", "value": "C:\\tmp\\O'Brien\\"}},
+        }).encode("utf-8")
+        status, _body = http_request(
+            f"http://{host}:{port}/queries/v1/query-request?requestId=bs",
+            method="POST",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        assert status == 200
+        _, _hdrs, upstream_payload = fake.requests[-1]
+        assert upstream_payload["sqlText"] == "SELECT 'C:\\\\tmp\\\\O''Brien\\\\'"
+
+
+def test_snowflake_wire_proxy_describe_only_short_circuits() -> None:
+    """Verify ``describeOnly: True`` returns synthetic metadata with ``arrayBindSupported: False`` without upstream call."""
+    with FakeEmbucket() as fake, snowflake._start_snowflake_wire_proxy("127.0.0.1", fake.port) as (host, port):
+        payload = json.dumps({
+            "sqlText": "INSERT INTO items (id, name) VALUES (?, ?)",
+            "describeOnly": True,
+        }).encode("utf-8")
+        status, body = http_request(
+            f"http://{host}:{port}/queries/v1/query-request?requestId=desc",
+            method="POST",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        assert status == 200
+        parsed = json.loads(body.decode("utf-8"))
+        assert parsed["success"] is True
+        data = parsed["data"]
+        assert data["queryId"]
+        assert data["sqlState"] == "00000"
+        assert data["rowtype"] == []
+        assert data["rowset"] == []
+        assert data["total"] == 0
+        assert data["statementTypeId"] == 0
+        assert data["arrayBindSupported"] is False
+        assert fake.requests == []
+
+
+def test_snowflake_wire_proxy_expands_multirow_array_values_bindings() -> None:
+    """Verify array-valued ``VALUES`` bindings expand into multi-row SQL literals and reject mismatched lengths."""
+    with FakeEmbucket() as fake, snowflake._start_snowflake_wire_proxy("127.0.0.1", fake.port) as (host, port):
+        payload = json.dumps({
+            "sqlText": "INSERT INTO items (id, label, tag) VALUES (?, ?, ?);",
+            "bindings": {
+                "1": {"type": "FIXED", "value": ["1", "2"]},
+                "2": {"type": "TEXT", "value": ["a\\b", "c'd"]},
+                "3": {"type": "TEXT", "value": "shared"},
+            },
+        }).encode("utf-8")
+        status, _body = http_request(
+            f"http://{host}:{port}/queries/v1/query-request?requestId=arr1",
+            method="POST",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        assert status == 200
+        _, _hdrs, upstream_payload = fake.requests[-1]
+        assert "bindings" not in upstream_payload
+        assert upstream_payload["sqlText"] == (
+            "INSERT INTO items (id, label, tag) VALUES (1, 'a\\\\b', 'shared'), (2, 'c''d', 'shared');"
+        )
+
+        bad_payload = json.dumps({
+            "sqlText": "INSERT INTO items (id, label) VALUES (?, ?)",
+            "bindings": {
+                "1": {"type": "FIXED", "value": ["1", "2"]},
+                "2": {"type": "TEXT", "value": ["only-one"]},
+            },
+        }).encode("utf-8")
+        bad_status, bad_body = http_request(
+            f"http://{host}:{port}/queries/v1/query-request?requestId=arr2",
+            method="POST",
+            data=bad_payload,
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        assert bad_status == 400
+        assert json.loads(bad_body.decode("utf-8"))["success"] is False
+
+
+def test_snowflake_wire_proxy_populates_login_response_defaults() -> None:
+    """Verify login responses gain default ``masterToken``, validity windows, and ``sessionId`` while keeping explicit values."""
+    with FakeEmbucket() as fake, snowflake._start_snowflake_wire_proxy("127.0.0.1", fake.port) as (host, port):
+        status, body = http_request(
+            f"http://{host}:{port}/session/v1/login-request",
+            method="POST",
+            data=json.dumps({"data": {"LOGIN_NAME": "u"}}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        assert status == 200
+        data = json.loads(body.decode("utf-8"))["data"]
+        assert data == {
+            "token": "token-1",
+            "masterToken": "token-1",
+            "masterValidityInSeconds": 3600,
+            "validityInSeconds": 3600,
+            "sessionId": 1,
+        }
+
+        explicit: dict[str, Any] = {
+            "success": True,
+            "data": {
+                "token": "tok",
+                "masterToken": "custom-master",
+                "masterValidityInSeconds": 7200,
+                "validityInSeconds": 1800,
+                "sessionId": 42,
+            },
+        }
+        assert snowflake._normalize_snowflake_response(explicit) is False
+        assert explicit["data"]["masterToken"] == "custom-master"
+        assert explicit["data"]["sessionId"] == 42

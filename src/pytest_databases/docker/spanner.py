@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pytest_databases.helpers import get_xdist_worker_num, send_http_request
+from pytest_databases.helpers import get_xdist_worker_num, send_http_request, tcp_port_open
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -53,10 +53,26 @@ _SPANNER_SESSION_MODULES = (
 _SPANNER_LOGGER_NAMES = (
     "google.cloud.spanner_v1.database_sessions_manager",
     "database_sessions_manager",
+    "google.cloud.spanner",
+    "google.cloud.spanner_v1",
+    "google.cloud.spanner_v1.session",
+    "google.cloud.spanner_dbapi",
 )
 _POLLING_ATTR = "_MAINTENANCE_THREAD_POLLING_INTERVAL"
 _FAST_POLLING_INTERVAL = dt.timedelta(milliseconds=100)
 _STREAM_GUARD_MARKER = "_pytest_databases_stream_guard"
+_MULTIPLEXED_SESSION_LOG_SUBSTRING = "Created multiplexed session."
+
+
+class _MultiplexedSessionLogFilter(logging.Filter):
+    """Drop noisy Spanner emulator ``Created multiplexed session.`` log records."""
+
+    def __init__(self, substring: str = _MULTIPLEXED_SESSION_LOG_SUBSTRING) -> None:
+        super().__init__()
+        self._substring = substring
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return self._substring not in record.getMessage()
 
 
 @dataclass(init=False)
@@ -120,6 +136,22 @@ class SpannerService(ServiceContainer):
         return f"{self.host}:{self.rest_port}"
 
     @property
+    def database_path(self) -> str:
+        """Full Cloud Spanner database resource path."""
+        return f"projects/{self.project}/instances/{self.instance_name}/databases/{self.database_name}"
+
+    def url(self, scheme: str = "spanner+spanner") -> str:
+        """Format a SQLAlchemy / DBAPI connection URL for this Spanner database.
+
+        Args:
+            scheme: URL scheme prefix (defaults to ``"spanner+spanner"``).
+
+        Returns:
+            Formatted Spanner database URL string.
+        """
+        return f"{scheme}:///{self.database_path}"
+
+    @property
     def credentials(self) -> Any:
         """Deprecated AnonymousCredentials for Cloud Spanner emulator."""
         warnings.warn(
@@ -179,13 +211,17 @@ def bootstrap_spanner_emulator(
 
 
 @contextlib.contextmanager
-def configure_spanner_emulator_client_guards() -> Generator[None, None, None]:
+def configure_spanner_emulator_client_guards(
+    *,
+    suppress_multiplexed_session_logs: bool = True,
+) -> Generator[None, None, None]:
     """Configure optional Google Cloud Spanner Python SDK defaults for local emulator sessions.
 
     Defaults ``SPANNER_DISABLE_BUILTIN_METRICS="true"`` while active when unset, lowers installed sync and async
     ``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to 100ms with ``finally`` restoration, clamps
-    session-manager loggers to at least ``logging.WARNING``, and guards closed pytest capture streams against
-    ``ValueError`` during background teardown.
+    session-manager loggers to at least ``logging.WARNING``, optionally drops noisy ``Created multiplexed session.``
+    records via a deduplicated filter, and guards closed pytest capture streams against ``ValueError`` during
+    background teardown.
     """
     had_metrics_env = "SPANNER_DISABLE_BUILTIN_METRICS" in os.environ
     if not had_metrics_env:
@@ -199,15 +235,24 @@ def configure_spanner_emulator_client_guards() -> Generator[None, None, None]:
                 saved_polling.append((manager_cls, getattr(manager_cls, _POLLING_ATTR)))
                 setattr(manager_cls, _POLLING_ATTR, _FAST_POLLING_INTERVAL)
     saved_levels: list[tuple[logging.Logger, int, Any]] = []
+    installed_filters: list[tuple[logging.Logger, _MultiplexedSessionLogFilter]] = []
     for logger_name in _SPANNER_LOGGER_NAMES:
         logger = logging.getLogger(logger_name)
         orig_call_handlers = _install_closed_stream_guard(logger)
         saved_levels.append((logger, logger.level, orig_call_handlers))
         if logger.getEffectiveLevel() < logging.WARNING:
             logger.setLevel(logging.WARNING)
+        if suppress_multiplexed_session_logs and not any(
+            isinstance(existing, _MultiplexedSessionLogFilter) for existing in logger.filters
+        ):
+            log_filter = _MultiplexedSessionLogFilter()
+            logger.addFilter(log_filter)
+            installed_filters.append((logger, log_filter))
     try:
         yield
     finally:
+        for logger, log_filter in reversed(installed_filters):
+            logger.removeFilter(log_filter)
         for logger, prev_level, orig_call_handlers in reversed(saved_levels):
             logger.setLevel(prev_level)
             if orig_call_handlers is not None:
@@ -257,6 +302,7 @@ def provide_spanner_service(
             container_port=9010,
             extra_ports={9020: None},
             wait_for_log="gRPC server listening at",
+            check=_is_spanner_ready,
             transient=worker_num is not None and isolation_level == "server",
         ) as service,
     ):
@@ -361,6 +407,11 @@ def spanner_connection(
         yield client
     finally:
         client.close()
+
+
+def _is_spanner_ready(service: ServiceContainer) -> bool:
+    """Return whether the published Spanner emulator gRPC port is reachable on the host."""
+    return tcp_port_open(service.host, service.port)
 
 
 def _send_spanner_request_with_retry(

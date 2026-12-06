@@ -16,6 +16,7 @@ from pytest_databases._service import ContainerService
 from pytest_databases.docker import mariadb as mariadb_mod
 from pytest_databases.docker.mariadb import exec_mariadb, provide_mariadb_service
 from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -448,3 +449,94 @@ def test_provide_mariadb_service_releases_lock_on_failure(
         database="test_db_1",
     ) as service:
         assert service.db == "test_db_1"
+
+
+def test_plugin_imports_without_mariadb(pytester: pytest.Pytester) -> None:
+    """Verify ``pytest_databases.docker.mariadb`` imports cleanly without MariaDB/MySQL Python drivers."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.mariadb",
+        ("mariadb", "pymysql", "mysql", "MySQLdb", "asyncmy"),
+        expected_attrs=("MariaDBService", "provide_mariadb_service", "mariadb_service"),
+    )
+
+
+def test_mariadb_root_password_env_override_tmpfs_and_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify root password derivation, ``extra_env`` overrides, ``tmpfs``, ``mariadb_image``, and URL helpers."""
+    monkeypatch.setattr(mariadb_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mariadb_mod, "tcp_port_open", lambda *_a, **_kw: True)
+    seen_envs: list[dict[str, str] | None] = []
+    mock_container = MagicMock()
+    mock_container.id = None
+
+    def _exec(cmd: list[str], environment: dict[str, str] | None = None) -> MagicMock:
+        del cmd
+        seen_envs.append(environment)
+        return MagicMock(exit_code=0, output=b"1\n")
+
+    mock_container.exec_run.side_effect = _exec
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=13307,
+        container=mock_container,
+    )
+
+    with provide_mariadb_service(
+        docker_service=mock_docker,
+        image="mariadb:11.4",
+        name="mariadb",
+        isolation_level="database",
+        user="root",
+        password="wrong-app-password",
+        root_password="actual-root-password",
+        database="appdb",
+        tmpfs={"/var/lib/mysql": "size=256m"},
+    ) as svc:
+        assert svc.user == "root"
+        assert svc.password == "actual-root-password"
+        assert svc.database == "appdb"
+        assert svc.connection_config == {
+            "host": "127.0.0.1",
+            "port": 13307,
+            "user": "root",
+            "password": "actual-root-password",
+            "database": "appdb",
+        }
+        assert svc.uri == "mysql://root:actual-root-password@127.0.0.1:13307/appdb"
+        assert (
+            svc.url("mariadb+mariadbconnector", query={"ssl": "false"})
+            == "mariadb+mariadbconnector://root:actual-root-password@127.0.0.1:13307/appdb?ssl=false"
+        )
+
+    assert all(env == {"MYSQL_PWD": "actual-root-password"} for env in seen_envs)
+    assert mock_docker.run.call_args.kwargs["tmpfs"] == {"/var/lib/mysql": "size=256m"}
+
+    seen_envs.clear()
+    with provide_mariadb_service(
+        docker_service=mock_docker,
+        image="mariadb:11.4",
+        name="mariadb",
+        isolation_level="database",
+        user="app",
+        password="initial",
+        root_password="initial-root",
+        database="appdb",
+        env={
+            "MARIADB_ROOT_PASSWORD": "env-root",
+            "MARIADB_USER": "env-user",
+            "MARIADB_PASSWORD": "env-password",
+        },
+    ) as override_svc:
+        assert override_svc.user == "env-user"
+        assert override_svc.password == "env-password"
+    assert {"MYSQL_PWD": "env-root"} in seen_envs
+    assert {"MYSQL_PWD": "env-password"} in seen_envs
+
+    monkeypatch.delenv("MARIADB_IMAGE", raising=False)
+    monkeypatch.delenv("MARIADB_VERSION", raising=False)
+    assert unwrap_fixture(mariadb_mod.mariadb_image)() == "mariadb:11.4"
+    monkeypatch.setenv("MARIADB_VERSION", "11.8")
+    assert unwrap_fixture(mariadb_mod.mariadb_image)() == "mariadb:11.8"
+    monkeypatch.setenv("MARIADB_IMAGE", "custom/mariadb:11.8-custom")
+    assert unwrap_fixture(mariadb_mod.mariadb_image)() == "custom/mariadb:11.8-custom"
