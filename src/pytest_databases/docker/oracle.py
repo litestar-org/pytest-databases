@@ -21,9 +21,11 @@ from urllib.parse import quote
 
 import filelock
 import pytest
+from docker.errors import APIError, NotFound
 
 from pytest_databases._service import ContainerService
 from pytest_databases.helpers import (
+    build_service_url,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
@@ -55,6 +57,7 @@ __all__ = [
     "ORACLE_USER",
     "OracleADBService",
     "OracleService",
+    "configure_oracle_processes",
     "enable_oracle_ords_schema",
     "ensure_oracle_adb_user",
     "ensure_oracle_user",
@@ -91,6 +94,7 @@ __all__ = [
     "oracle_adb_workload_type",
     "oracle_password",
     "oracle_port",
+    "oracle_processes",
     "oracle_responsive",
     "oracle_service",
     "oracle_startup_connection",
@@ -171,6 +175,8 @@ _SQLPLUS_ERROR_PATTERN: re.Pattern[bytes] = re.compile(
     rb"^(?:ORA-\d{5}:|PLS-\d{5}:|SP2-\d{4}:)",
     re.MULTILINE,
 )
+_ORACLE_IDENTIFIER_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]*$")
+_P12_ONLY_WALLET_FILES: frozenset[str] = frozenset({"ewallet.p12", "tnsnames.ora", "sqlnet.ora"})
 
 
 @dataclass
@@ -181,6 +187,78 @@ class OracleService(ServiceContainer):
     password: str
     system_password: str
     service_name: str
+
+    @property
+    def easy_connect(self) -> str:
+        """Oracle Easy Connect descriptor string (``host:port/service_name``)."""
+        return f"{self.host}:{self.port}/{self.service_name}"
+
+    @property
+    def connection_config(self) -> dict[str, Any]:
+        """Driver keyword arguments (``user``, ``password``, ``host``, ``port``, ``service_name``)."""
+        return {
+            "user": self.user,
+            "password": self.password,
+            "host": self.host,
+            "port": self.port,
+            "service_name": self.service_name,
+        }
+
+    def url(
+        self,
+        scheme: str = "oracle+oracledb",
+        *,
+        query: Mapping[str, str] | None = None,
+    ) -> str:
+        """Format an Oracle connection URL with ``service_name`` and optional query parameters.
+
+        Args:
+            scheme: URL scheme (defaults to ``"oracle+oracledb"``).
+            query: Optional query string parameters merged over ``service_name``.
+
+        Returns:
+            Formatted Oracle connection URL.
+        """
+        params: dict[str, str] = {"service_name": self.service_name}
+        if query:
+            params.update(query)
+        return build_service_url(
+            scheme,
+            self.host,
+            self.port,
+            user=self.user,
+            password=self.password or None,
+            path="/",
+            query=params,
+        )
+
+    def grant_aq_privileges(self, user: str | None = None) -> None:
+        """Grant Oracle Advanced Queuing roles and ``dbms_aq`` execute privileges to ``user``.
+
+        Connects as ``SYSDBA`` against this service's PDB and grants ``aq_administrator_role``,
+        ``aq_user_role``, and ``EXECUTE ON dbms_aq``.
+
+        Args:
+            user: Target Oracle username (defaults to ``self.user``).
+
+        Raises:
+            ValueError: If ``user`` is not a valid Oracle identifier.
+            RuntimeError: If granting privileges fails.
+        """
+        target_user = self.user if user is None else user
+        if not _ORACLE_IDENTIFIER_PATTERN.match(target_user):
+            msg = f"Invalid Oracle username identifier: {target_user!r}"
+            raise ValueError(msg)
+        grant_sql = "\n".join([
+            f"GRANT aq_administrator_role TO {target_user};",
+            f"GRANT aq_user_role TO {target_user};",
+            f"GRANT EXECUTE ON dbms_aq TO {target_user};",
+        ])
+        exit_code, output = self.exec_sql(grant_sql, as_sysdba=True, retry_transient=True)
+        if exit_code != 0:
+            detail = output.decode(errors="replace").strip()
+            msg = f"Failed to grant Oracle AQ privileges to {target_user!r} (exit {exit_code}): {detail}"
+            raise RuntimeError(msg)
 
     def exec_sql(
         self,
@@ -343,6 +421,7 @@ class OracleADBService(OracleService):
         target_path: str | Path,
         *,
         include_sso: bool = True,
+        p12_only: bool = False,
         wallet_password: str | None = None,
     ) -> Path:
         """Bundle extracted ADB wallet files into a ZIP archive at ``target_path``.
@@ -352,7 +431,8 @@ class OracleADBService(OracleService):
 
         Args:
             target_path: Destination ZIP archive path.
-            include_sso: Whether to include ``cwallet.sso`` in the archive.
+            include_sso: Whether to include ``cwallet.sso`` in the archive (ignored when ``p12_only=True``).
+            p12_only: When ``True``, include only ``ewallet.p12``, ``tnsnames.ora``, and ``sqlnet.ora``.
             wallet_password: Optional password override used to encrypt synthesized ``ewallet.p12``.
 
         Returns:
@@ -376,7 +456,11 @@ class OracleADBService(OracleService):
 
         with zipfile.ZipFile(dest, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
             for file_path in files:
-                if not include_sso and file_path.name.lower() == "cwallet.sso":
+                lower_name = file_path.name.lower()
+                if p12_only:
+                    if lower_name not in _P12_ONLY_WALLET_FILES:
+                        continue
+                elif not include_sso and lower_name == "cwallet.sso":
                     continue
                 archive.write(file_path, arcname=file_path.name)
             if synthesized_p12 is not None:
@@ -457,14 +541,16 @@ def oracle_responsive(host: str, port: int, service_name: str, user: str, passwo
     oracledb = _load_oracledb()
     db_error = getattr(oracledb, "Error", OSError)
     try:
-        conn = oracledb.connect(
-            host=host,
-            port=port,
-            user=user,
-            service_name=service_name,
-            password=password,
-        )
-        with conn.cursor() as cursor:
+        with (
+            oracledb.connect(
+                host=host,
+                port=port,
+                user=user,
+                service_name=service_name,
+                password=password,
+            ) as conn,
+            conn.cursor() as cursor,
+        ):
             cursor.execute("SELECT 1 FROM dual")
             resp = cursor.fetchone()
         return resp[0] == 1 if resp is not None else False
@@ -888,21 +974,51 @@ def exec_sqlplus(
         connect_clause = f"{quoted_target} {priv_part}"
     else:
         connect_clause = shlex.quote(target)
-    script = "\n".join([
-        "SET HEADING OFF FEEDBACK OFF PAGESIZE 0 VERIFY OFF ECHO OFF",
-        "WHENEVER OSERROR EXIT 9",
-        f"WHENEVER SQLERROR {whenever_sqlerror}",
-        _normalize_sqlplus_statement(sql),
-        "EXIT",
-        "",
-    ])
-    command = f"printf '%s' {shlex.quote(script)} | sqlplus -L -S {connect_clause}"
-    result = container.exec_run(["bash", "-lc", command])
-    exit_code = result.exit_code if result.exit_code is not None else -1
-    output = exec_output_to_bytes(result.output)
-    if exit_code == 0 and whenever_sqlerror.strip().upper() != "CONTINUE" and _SQLPLUS_ERROR_PATTERN.search(output):
-        exit_code = 1
+    exit_code, output = _run_sqlplus_raw(
+        container,
+        connect_clause,
+        sql,
+        whenever_sqlerror=whenever_sqlerror,
+    )
     return exit_code, output.decode("utf-8", errors="replace")
+
+
+def configure_oracle_processes(container: Container, processes: int) -> None:
+    """Raise the Oracle ``processes`` SPFILE parameter and restart the instance once per container.
+
+    Applies ``ALTER SYSTEM SET processes=<n> SCOPE=SPFILE``, restarts ``CDB$ROOT``, and opens any
+    non-seed pluggable databases that are not yet ``READ WRITE``. Guarded by
+    :func:`~pytest_databases.helpers.run_container_init_once` so concurrent workers apply the setting once.
+
+    Args:
+        container: Running Oracle container handle.
+        processes: Positive integer target value for Oracle's ``processes`` initialization parameter.
+
+    Raises:
+        ValueError: If ``processes`` is not a positive integer.
+        RuntimeError: If updating ``processes`` or restarting the instance fails.
+    """
+    validated = _validate_positive_timeout(processes, name="processes")
+
+    def _apply() -> None:
+        script = "\n".join([
+            f"ALTER SYSTEM SET processes={validated} SCOPE=SPFILE;",
+            "SHUTDOWN IMMEDIATE;",
+            "STARTUP;",
+            "BEGIN",
+            "  FOR r IN (SELECT name FROM v$pdbs WHERE name <> 'PDB$SEED' AND open_mode <> 'READ WRITE') LOOP",
+            "    EXECUTE IMMEDIATE 'ALTER PLUGGABLE DATABASE ' || r.name || ' OPEN';",
+            "  END LOOP;",
+            "END;",
+            "/",
+        ])
+        exit_code, output = exec_oracle_sql(container, script, as_sysdba=True, retry_transient=True)
+        if exit_code != 0:
+            detail = output.decode(errors="replace").strip()
+            msg = f"Failed to configure Oracle processes={validated} (exit {exit_code}): {detail}"
+            raise RuntimeError(msg)
+
+    run_container_init_once(container, "oracle:processes", str(validated), _apply)
 
 
 @contextlib.contextmanager
@@ -922,6 +1038,7 @@ def provide_oracle_service(
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
+    processes: int | None = None,
     timeout: int = 180,
     pause: float = 1.0,
 ) -> Generator[OracleService, None, None]:
@@ -946,6 +1063,7 @@ def provide_oracle_service(
         shm_size: Optional ``/dev/shm`` size (important for larger Oracle SGA configurations).
         mem_limit: Optional container memory limit (for example ``"4g"``).
         init_sql: Optional SQL/PLSQL statement, file path, or sequence executed once per target user/PDB.
+        processes: Optional positive integer target for Oracle's ``processes`` SPFILE parameter.
         timeout: Maximum startup wait time in seconds.
         pause: Sleep interval in seconds between readiness polling attempts.
 
@@ -953,10 +1071,12 @@ def provide_oracle_service(
         An OracleService handle configured for the active worker.
 
     Raises:
-        ValueError: If ``timeout`` is not a positive integer or ``pause`` is not a positive finite number.
+        ValueError: If ``timeout``, ``pause``, or ``processes`` is invalid.
     """
     _validate_positive_timeout(timeout, name="timeout")
     pause = _validate_positive_pause(pause, name="pause")
+    if processes is not None:
+        _validate_positive_timeout(processes, name="processes")
     worker_num, resolved_name, effective_user = _resolve_oracle_targets(name, user, isolation_level)
     user_provisioned = False
 
@@ -997,6 +1117,8 @@ def provide_oracle_service(
         mem_limit=mem_limit,
         env=_build_oracle_env(user=user, password=password, system_password=system_password, extra_env=env),
     ) as service:
+        if processes is not None:
+            configure_oracle_processes(service.container, processes)
         _apply_oracle_init_sql(
             service.container,
             service_name=service_name,
@@ -1104,13 +1226,17 @@ def provide_oracle_adb_service(
         if not tcp_port_open(_service.host, _service.port):
             return False
         if not user_provisioned:
-            if not _provision_oracle_adb_app_user(
-                _service.container,
-                user=effective_user,
-                password=password,
-                service_name=default_service_name,
-                admin_password=system_password,
-            ):
+            try:
+                provisioned = _provision_oracle_adb_app_user(
+                    _service.container,
+                    user=effective_user,
+                    password=password,
+                    service_name=default_service_name,
+                    admin_password=system_password,
+                )
+            except RuntimeError:
+                return False
+            if not provisioned:
                 return False
             user_provisioned = True
         exit_code, output = _exec_sqlplus(
@@ -1203,7 +1329,7 @@ def oracle_26ai_service_name(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture(autouse=False, scope="session")
 def oracle_23ai_image() -> str:
-    """Deprecated alias for ``oracle_26ai_image`` preserved for v0.19.0 callers.
+    """Deprecated alias for ``oracle_26ai_image``.
 
     .. deprecated:: 0.20.0
         Use ``oracle_26ai_image`` instead. ``oracle_23ai_image`` will be removed in v1.0.0.
@@ -1219,7 +1345,7 @@ def oracle_23ai_image() -> str:
 
 @pytest.fixture(autouse=False, scope="session")
 def oracle_23ai_service_name() -> str:
-    """Deprecated alias for ``oracle_26ai_service_name`` preserved for v0.19.0 callers.
+    """Deprecated alias for ``oracle_26ai_service_name``.
 
     .. deprecated:: 0.20.0
         Use ``oracle_26ai_service_name`` instead. ``oracle_23ai_service_name`` will be removed in v1.0.0.
@@ -1374,6 +1500,20 @@ def oracle_adb_startup_timeout() -> int:
 
 
 @pytest.fixture(autouse=False, scope="session")
+def oracle_processes() -> int | None:
+    """Optional positive integer target for Oracle's ``processes`` parameter from ``ORACLE_PROCESSES``."""
+    raw = os.getenv("ORACLE_PROCESSES")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        msg = f"ORACLE_PROCESSES must be a positive integer, got {raw!r}"
+        raise ValueError(msg) from exc
+    return _validate_positive_timeout(parsed, name="ORACLE_PROCESSES")
+
+
+@pytest.fixture(autouse=False, scope="session")
 def oracle_26ai_service(
     docker_service: DockerService,
     xdist_oracle_isolation_level: XdistIsolationLevel,
@@ -1384,6 +1524,7 @@ def oracle_26ai_service(
     oracle_system_password: str,
     oracle_startup_timeout: int,
     oracle_26ai_port: int | None,
+    oracle_processes: int | None,
 ) -> Generator[OracleService, None, None]:
     """Session fixture providing an Oracle AI Database 26ai Free container service.
 
@@ -1400,6 +1541,7 @@ def oracle_26ai_service(
         docker_service=docker_service,
         isolation_level=xdist_oracle_isolation_level,
         host_port=oracle_26ai_port,
+        processes=oracle_processes,
         timeout=oracle_startup_timeout,
     ) as service:
         yield service
@@ -1416,6 +1558,7 @@ def oracle_18c_service(
     oracle_system_password: str,
     oracle_startup_timeout: int,
     oracle_18c_port: int | None,
+    oracle_processes: int | None,
 ) -> Generator[OracleService, None, None]:
     """Session fixture providing an Oracle Database 18c XE container service.
 
@@ -1432,6 +1575,7 @@ def oracle_18c_service(
         docker_service=docker_service,
         isolation_level=xdist_oracle_isolation_level,
         host_port=oracle_18c_port,
+        processes=oracle_processes,
         timeout=oracle_startup_timeout,
     ) as service:
         yield service
@@ -1485,7 +1629,7 @@ def oracle_adb_service(
 
 @pytest.fixture(autouse=False, scope="session")
 def oracle_23ai_service(oracle_26ai_service: OracleService) -> OracleService:
-    """Deprecated alias for ``oracle_26ai_service`` preserved for v0.19.0 callers.
+    """Deprecated alias for ``oracle_26ai_service``.
 
     .. deprecated:: 0.20.0
         Use ``oracle_26ai_service`` or ``oracle_service`` instead. ``oracle_23ai_service`` will be removed in v1.0.0.
@@ -1518,7 +1662,7 @@ def oracle_18c_connection(oracle_18c_service: OracleService) -> Generator[Any, N
 
 @pytest.fixture(autouse=False, scope="session")
 def oracle_23ai_connection(request: pytest.FixtureRequest) -> Generator[Any, None, None]:
-    """Deprecated ``oracledb`` connection fixture preserved for v0.19.0 callers.
+    """Deprecated ``oracledb`` connection fixture.
 
     .. deprecated:: 0.20.0
         Create an ``oracledb`` connection from ``oracle_service`` or ``oracle_26ai_service`` instead.
@@ -1544,13 +1688,18 @@ def oracle_26ai_connection(oracle_26ai_service: OracleService) -> Generator[Any,
 
 
 @pytest.fixture(autouse=False, scope="session")
-def oracle_startup_connection(oracle_26ai_service: OracleService) -> Generator[Any, None, None]:
-    """Deprecated alias for ``oracle_26ai_connection`` preserved for v0.19.0 callers.
+def oracle_startup_connection(request: pytest.FixtureRequest) -> Generator[Any, None, None]:
+    """Deprecated alias for ``oracle_26ai_connection``.
+
+    .. deprecated:: 0.20.0
+        Create an ``oracledb`` connection from ``oracle_service`` or ``oracle_26ai_service`` instead.
+        ``oracle_startup_connection`` will be removed in v1.0.0.
 
     Yields:
         An open ``oracledb.Connection``.
     """
-    with _open_oracle_connection(oracle_26ai_service, "oracle_startup_connection") as conn:
+    service = _resolve_legacy_oracle_23ai_service(request)
+    with _open_oracle_connection(service, "oracle_startup_connection") as conn:
         yield conn
 
 
@@ -1882,15 +2031,14 @@ def _apply_oracle_init_sql(
     run_container_init_once(container, f"oracle:{service_name}:{user.lower()}", fingerprint, _run)
 
 
-def _exec_sqlplus_os_sysdba(
+def _run_sqlplus_raw(
     container: Container,
+    connect_clause: str,
     sql: str,
     *,
     whenever_sqlerror: str = "EXIT SQL.SQLCODE",
-    retry_transient: bool = False,
 ) -> tuple[int, bytes]:
-    """Execute SQL*Plus against ``CDB$ROOT`` via OS authentication (``sqlplus -L -S / as sysdba``)."""
-    attempts = 5 if retry_transient else 1
+    """Execute one SQL*Plus script inside ``container`` and normalize exit codes and API errors."""
     script = "\n".join([
         "SET HEADING OFF FEEDBACK OFF PAGESIZE 0 VERIFY OFF ECHO OFF",
         "WHENEVER OSERROR EXIT 9",
@@ -1899,20 +2047,36 @@ def _exec_sqlplus_os_sysdba(
         "EXIT",
         "",
     ])
-    command = f"printf '%s' {shlex.quote(script)} | sqlplus -L -S / as sysdba"
-    exit_code = -1
-    output = b""
-    for attempt in range(attempts):
+    command = f"printf '%s' {shlex.quote(script)} | sqlplus -L -S {connect_clause}"
+    try:
         result = container.exec_run(["bash", "-lc", command])
-        exit_code = result.exit_code if result.exit_code is not None else -1
-        output = exec_output_to_bytes(result.output)
-        if exit_code == 0 and whenever_sqlerror.strip().upper() != "CONTINUE" and _SQLPLUS_ERROR_PATTERN.search(output):
-            exit_code = 1
-        if exit_code == 0 or not _is_transient_oracle_error(output):
-            return exit_code, output
-        if attempt < attempts - 1:
-            time.sleep(0.5 * (attempt + 1))
+    except (APIError, NotFound) as exc:
+        return -1, str(exc).encode()
+    exit_code = result.exit_code if result.exit_code is not None else -1
+    output = exec_output_to_bytes(result.output)
+    if exit_code == 0 and whenever_sqlerror.strip().upper() != "CONTINUE" and _SQLPLUS_ERROR_PATTERN.search(output):
+        exit_code = 1
     return exit_code, output
+
+
+def _exec_sqlplus_os_sysdba(
+    container: Container,
+    sql: str,
+    *,
+    whenever_sqlerror: str = "EXIT SQL.SQLCODE",
+    retry_transient: bool = False,
+) -> tuple[int, bytes]:
+    """Execute SQL*Plus against ``CDB$ROOT`` via OS authentication (``sqlplus -L -S / as sysdba``)."""
+    return _run_sqlplus_with_retry(
+        container,
+        user=None,
+        password=None,
+        service_name=None,
+        sql=sql,
+        as_sysdba=True,
+        whenever_sqlerror=whenever_sqlerror,
+        attempts=5 if retry_transient else 1,
+    )
 
 
 def _exec_sqlplus(
@@ -1938,23 +2102,14 @@ def _exec_sqlplus(
     Returns:
         Tuple of exit code and output bytes.
     """
-    script = "\n".join([
-        "SET HEADING OFF FEEDBACK OFF PAGESIZE 0 VERIFY OFF ECHO OFF",
-        "WHENEVER OSERROR EXIT 9",
-        f"WHENEVER SQLERROR {whenever_sqlerror}",
-        _normalize_sqlplus_statement(sql),
-        "EXIT",
-        "",
-    ])
     auth_suffix = " as sysdba" if as_sysdba else ""
     connect_string = f"{user}/{password}@//localhost:1521/{service_name}{auth_suffix}"
-    command = f"printf '%s' {shlex.quote(script)} | sqlplus -L -S {shlex.quote(connect_string)}"
-    result = container.exec_run(["bash", "-lc", command])
-    exit_code = result.exit_code if result.exit_code is not None else -1
-    output = exec_output_to_bytes(result.output)
-    if exit_code == 0 and whenever_sqlerror.strip().upper() != "CONTINUE" and _SQLPLUS_ERROR_PATTERN.search(output):
-        exit_code = 1
-    return exit_code, output
+    return _run_sqlplus_raw(
+        container,
+        shlex.quote(connect_string),
+        sql,
+        whenever_sqlerror=whenever_sqlerror,
+    )
 
 
 def _is_transient_oracle_error(output: bytes) -> bool:
@@ -1966,9 +2121,9 @@ def _is_transient_oracle_error(output: bytes) -> bool:
 def _run_sqlplus_with_retry(
     container: Container,
     *,
-    user: str,
-    password: str,
-    service_name: str,
+    user: str | None,
+    password: str | None,
+    service_name: str | None,
     sql: str,
     as_sysdba: bool = False,
     whenever_sqlerror: str = "EXIT SQL.SQLCODE",
@@ -1978,9 +2133,9 @@ def _run_sqlplus_with_retry(
 
     Args:
         container: The container instance.
-        user: Database user or ``sys``.
-        password: User password.
-        service_name: Oracle service or PDB name.
+        user: Database user or ``sys`` (or ``None`` for OS-authenticated ``/ as sysdba``).
+        password: User password (or ``None`` for OS-authenticated ``/ as sysdba``).
+        service_name: Oracle service or PDB name (or ``None`` for OS-authenticated ``/ as sysdba``).
         sql: SQL statement or script.
         as_sysdba: Whether to connect with SYSDBA administrative privileges.
         whenever_sqlerror: SQL*Plus ``WHENEVER SQLERROR`` directive.
@@ -1995,18 +2150,27 @@ def _run_sqlplus_with_retry(
     if attempts < 1:
         msg = f"attempts must be >= 1, got {attempts!r}"
         raise ValueError(msg)
+    os_sysdba = user is None and password is None and service_name is None and as_sysdba
     exit_code = -1
     output = b""
     for attempt in range(attempts):
-        exit_code, output = _exec_sqlplus(
-            container,
-            user=user,
-            password=password,
-            service_name=service_name,
-            sql=sql,
-            as_sysdba=as_sysdba,
-            whenever_sqlerror=whenever_sqlerror,
-        )
+        if os_sysdba:
+            exit_code, output = _run_sqlplus_raw(
+                container,
+                "/ as sysdba",
+                sql,
+                whenever_sqlerror=whenever_sqlerror,
+            )
+        else:
+            exit_code, output = _exec_sqlplus(
+                container,
+                user=user or "",
+                password=password or "",
+                service_name=service_name or "",
+                sql=sql,
+                as_sysdba=as_sysdba,
+                whenever_sqlerror=whenever_sqlerror,
+            )
         if exit_code == 0 or not _is_transient_oracle_error(output):
             return exit_code, output
         if attempt < attempts - 1:

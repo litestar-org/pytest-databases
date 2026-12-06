@@ -36,7 +36,8 @@ Pull requests use the changed files to choose the smallest safe test scope:
   checks still run across Python 3.11 through 3.15 (with Python 3.15 marked non-blocking).
 - Adding or changing one provider entry in the CI manifest selects only that provider. Shared manifest settings and
   provider removal still fail closed by selecting every provider.
-- Shared runtime, dependency, lock, or workflow changes run every provider once on Python 3.12.
+- Shared runtime, dependency, or lock changes run every provider once on Python 3.12. Workflow and CI selector
+  script changes run the ``runtime`` provider along with quality, compatibility, and documentation checks.
 - Documentation-only changes build the documentation and do not start containers or pull container images.
 - An unrecognized path fails closed by running every provider on Python 3.12.
 
@@ -60,14 +61,25 @@ Guidelines for writing code
 Writing and running tests
 +++++++++++++++++++++++++
 
-Coming soon.
+Run fast offline unit tests without a container runtime:
+
+.. code-block:: bash
+
+   uv run pytest tests/test_runtime.py tests/test_docker_service.py tests/test_service_ownership.py tests/test_ci_provider_groups.py -o addopts="" -q
+   uv run python -m scripts.ci.run_tests --compatibility
+
+Run a single provider suite against a live Docker or Podman daemon:
+
+.. code-block:: bash
+
+   uv run python -m scripts.ci.run_tests --provider postgres
 
 Project documentation
 ---------------------
 
 The documentation is located in the ``/docs`` directory and is `ReST <https://docutils.sourceforge.io/rst.html>`_ and
 `Sphinx <https://www.sphinx-doc.org/en/master/>`_. If you're unfamiliar with any of those,
-`ReStructuredText primer <https://www.sphinx-doc.org/en/master/lib/usage/restructuredtext/basics.html>`_ and
+`ReStructuredText primer <https://www.sphinx-doc.org/en/master/usage/restructuredtext/basics.html>`_ and
 `Sphinx quickstart <https://www.sphinx-doc.org/en/master/lib/usage/quickstart.html>`_ are recommended reads.
 
 Running the docs locally

@@ -10,7 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING
 
 import filelock
 import pytest
@@ -27,7 +27,7 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
@@ -69,6 +69,7 @@ _CLP_MAX_SUCCESS_EXIT_CODE = 3
 _CLP_MAX_ACTIVATE_EXIT_CODE = 2
 _DB2_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,7}$")
 _DB2_REGISTRY_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DB2_REGISTRY_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9_./:,+-]+$")
 _DB2_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _DB2_SETUP_SCRIPT = "/var/db2_setup/lib/setup_db2_instance.sh"
 _DB2_SETUP_FUNCTIONS = "/var/db2_setup/include/db2_common_functions"
@@ -381,26 +382,39 @@ def provide_db2_service(
                 return False
             return output == "1"
 
-    entrypoint, command = _build_db2_startup_command(settings)
+    entrypoint = ["/bin/bash", "-c"] if settings else None
+    command = [_db2_registry_setup_command(settings)] if settings else None
+    container_env: dict[str, str] = {
+        "LICENSE": "accept",
+        "DB2INST1_PASSWORD": db2_password,
+        "DBNAME": initial_db,
+        "SAMPLEDB": "false",
+        "AUTOCONFIG": "false",
+        "ARCHIVE_LOGS": "false",
+        "TO_CREATE_SAMPLEDB": "false",
+        "REPODB": "false",
+    }
+    if env:
+        container_env.update(env)
     with container_service.run(
-        **_build_db2_run_kwargs(
-            db2_image=db2_image,
-            name=name,
-            command=command,
-            entrypoint=entrypoint,
-            db2_password=db2_password,
-            initial_db=initial_db,
-            extra_env=env,
-            check=check,
-            db2_startup_timeout=db2_startup_timeout,
-            transient=transient,
-            host_port=host_port,
-            shm_size=shm_size,
-            mem_limit=mem_limit,
-            platform=platform,
-            ipc_mode=ipc_mode,
-            volumes=volumes,
-        )
+        image=db2_image,
+        container_port=DB2_PORT,
+        name=name,
+        command=command,
+        entrypoint=entrypoint,
+        env=container_env,
+        wait_for_log="Setup has completed",
+        check=check,
+        timeout=db2_startup_timeout,
+        pause=2.0,
+        transient=transient,
+        privileged=True,
+        host_port=host_port,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        platform=platform,
+        ipc_mode=ipc_mode or None,
+        volumes=volumes,
     ) as service:
         lock_path = _resolve_db2_lock_path(container_service, service.container)
         _finalize_db2_database(
@@ -563,20 +577,11 @@ def _collect_db2_registry_settings(
                 msg = f"Invalid Db2 registry variable name {key!r}."
                 raise ValueError(msg)
             value = str(raw_val)
-            if not value or any(ch in value for ch in ("\x00", "\n", "\r", "'", '"', "`", "$", ";", "&", "|")):
+            if not _DB2_REGISTRY_VALUE_PATTERN.fullmatch(value):
                 msg = f"Invalid Db2 registry variable value for {key!r}: {raw_val!r}."
                 raise ValueError(msg)
             merged[key] = value
     return tuple(merged.items())
-
-
-def _build_db2_startup_command(
-    settings: tuple[tuple[str, str], ...],
-) -> tuple[list[str] | None, list[str] | None]:
-    """Return ``(entrypoint, command)`` patching Db2 setup when registry settings are active."""
-    if not settings:
-        return None, None
-    return ["/bin/bash", "-c"], [_db2_registry_setup_command(settings)]
 
 
 def _db2_registry_setup_command(settings: tuple[tuple[str, str], ...]) -> str:
@@ -585,91 +590,9 @@ def _db2_registry_setup_command(settings: tuple[tuple[str, str], ...]) -> str:
     def _escape_sed_rhs(text: str) -> str:
         return text.replace("\\", "\\\\").replace("&", "\\&").replace("/", "\\/")
 
-    extra = "".join(f" \\&\\& db2set {key}={_escape_sed_rhs(value)}" for key, value in settings)
+    extra = "".join(f" \\&\\& db2set {key}={_escape_sed_rhs(shlex.quote(value))}" for key, value in settings)
     expression = f"s/db2set DB2COMM=TCPIP/db2set DB2COMM=TCPIP{extra}/"
     return f"sed -i {shlex.quote(expression)} {_DB2_SETUP_FUNCTIONS} && exec {_DB2_SETUP_SCRIPT}"
-
-
-class _Db2RunKwargs(TypedDict):
-    image: str
-    container_port: int
-    name: str
-    command: list[str] | None
-    entrypoint: list[str] | None
-    env: dict[str, str]
-    wait_for_log: str
-    check: Callable[[ServiceContainer], bool]
-    timeout: int
-    pause: float
-    transient: bool
-    privileged: bool
-    host_port: NotRequired[int]
-    shm_size: NotRequired[int | str]
-    mem_limit: NotRequired[str]
-    platform: NotRequired[str]
-    ipc_mode: NotRequired[str]
-    volumes: NotRequired[dict[str, dict[str, str]] | list[str]]
-
-
-def _build_db2_run_kwargs(
-    *,
-    db2_image: str,
-    name: str,
-    command: list[str] | None,
-    entrypoint: list[str] | None,
-    db2_password: str,
-    initial_db: str,
-    extra_env: Mapping[str, str] | None,
-    check: Callable[[ServiceContainer], bool],
-    db2_startup_timeout: int,
-    transient: bool,
-    host_port: int | None,
-    shm_size: int | str | None,
-    mem_limit: str | None,
-    platform: str | None,
-    ipc_mode: str | None,
-    volumes: dict[str, dict[str, str]] | list[str] | None,
-) -> _Db2RunKwargs:
-    """Assemble keyword arguments forwarded to :meth:`ContainerService.run` without clobbering defaults."""
-    container_env: dict[str, str] = {
-        "LICENSE": "accept",
-        "DB2INST1_PASSWORD": db2_password,
-        "DBNAME": initial_db,
-        "SAMPLEDB": "false",
-        "AUTOCONFIG": "false",
-        "ARCHIVE_LOGS": "false",
-        "TO_CREATE_SAMPLEDB": "false",
-        "REPODB": "false",
-    }
-    if extra_env:
-        container_env.update(extra_env)
-    kwargs: _Db2RunKwargs = {
-        "image": db2_image,
-        "container_port": DB2_PORT,
-        "name": name,
-        "command": command,
-        "entrypoint": entrypoint,
-        "env": container_env,
-        "wait_for_log": "Setup has completed",
-        "check": check,
-        "timeout": db2_startup_timeout,
-        "pause": 2.0,
-        "transient": transient,
-        "privileged": True,
-    }
-    if host_port is not None:
-        kwargs["host_port"] = host_port
-    if shm_size is not None:
-        kwargs["shm_size"] = shm_size
-    if mem_limit is not None:
-        kwargs["mem_limit"] = mem_limit
-    if platform is not None:
-        kwargs["platform"] = platform
-    if ipc_mode:
-        kwargs["ipc_mode"] = ipc_mode
-    if volumes is not None:
-        kwargs["volumes"] = volumes
-    return kwargs
 
 
 def _resolve_db2_lock_path(container_service: ContainerService, container: Container) -> Path | None:
@@ -734,7 +657,7 @@ def _create_database_with_registry_settings(
 ) -> None:
     """Apply ``settings``, restart the Db2 instance, and create ``db_name`` if missing."""
     validate_db2_database_name(db_name)
-    registry = " && ".join(f"db2set {key}={shlex.quote(value) if '/' in value else value}" for key, value in settings)
+    registry = " && ".join(f"db2set {key}={shlex.quote(value)}" for key, value in settings)
     inner_cmd = _wrap_with_container_flock(
         f"db2 list db directory | grep -Eiq '^[[:space:]]*Database name[[:space:]]*= {db_name}[[:space:]]*$' "
         f"|| ({registry} && db2stop force && db2start && db2 create database {shlex.quote(db_name)})"

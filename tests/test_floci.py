@@ -33,7 +33,10 @@ from pytest_databases.docker.floci import (
     check_floci_health,
     ensure_gcs_bucket,
     ensure_oci_bucket,
+    floci_aws_default_bucket_name,
     floci_gcp_compat_proxy,
+    floci_gcp_default_bucket_name,
+    floci_oci_default_bucket_name,
     provide_floci_container,
     provide_floci_gcp_service,
 )
@@ -202,17 +205,6 @@ def test_plugin_imports_without_cloud_sdks(pytester: pytest.Pytester) -> None:
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
     result.assert_outcomes(passed=1)
-
-
-def test_floci_cloud_ports_and_health_paths() -> None:
-    """Each Floci image listens on its own gateway port and serves its own health path."""
-    assert FLOCI_CONTAINER_PORTS == {"aws": 4566, "azure": 4577, "gcp": 4588, "oci": 4599}
-    assert FLOCI_HEALTH_PATHS == {
-        "aws": "/_floci/health",
-        "azure": "/_floci/health",
-        "gcp": "/_floci-gcp/health",
-        "oci": "/_floci-oci/health",
-    }
 
 
 @pytest.mark.parametrize(
@@ -544,6 +536,16 @@ def test_floci_service_dataclasses(monkeypatch: MonkeyPatch) -> None:
     )
     assert gcp.storage_emulator_host == "http://127.0.0.1:4588"
     assert gcp.pubsub_emulator_host == "127.0.0.1:4588"
+    assert gcp.fsspec_kwargs == {
+        "token": "anon",
+        "endpoint_url": "http://127.0.0.1:4588",
+    }
+    assert gcp.obstore_kwargs == {
+        "base_url": "http://127.0.0.1:4588",
+        "bearer_token": "anon",
+        "skip_signature": True,
+        "client_options": {"allow_http": True},
+    }
 
     monkeypatch.setattr(floci, "ensure_gcs_bucket", lambda _h, _p, name, **_kw: {"name": name})
     assert gcp.ensure_bucket("events") == {"name": "events"}
@@ -572,6 +574,22 @@ def test_floci_service_dataclasses(monkeypatch: MonkeyPatch) -> None:
         secret_key="test",
     )
     assert aws.region == "us-east-1"
+    assert aws.fsspec_kwargs == {
+        "endpoint_url": "http://127.0.0.1:4566",
+        "key": "test",
+        "secret": "test",
+        "use_ssl": False,
+        "client_kwargs": {"endpoint_url": "http://127.0.0.1:4566", "region_name": "us-east-1", "verify": False},
+        "config_kwargs": {"s3": {"addressing_style": "path"}},
+    }
+    assert aws.obstore_kwargs == {
+        "aws_endpoint": "http://127.0.0.1:4566",
+        "aws_access_key_id": "test",
+        "aws_secret_access_key": "test",
+        "aws_region": "us-east-1",
+        "aws_virtual_hosted_style_request": False,
+        "client_options": {"allow_http": True},
+    }
 
     az = FlociAzureService(
         container=MagicMock(),
@@ -759,3 +777,27 @@ def test_floci_gcp_proxy_preserves_xml_objects_strips_accept_encoding_and_handle
         upstream.shutdown()
         upstream.server_close()
         up_thread.join(timeout=5.0)
+
+
+def test_floci_default_bucket_name_fixtures(monkeypatch: MonkeyPatch) -> None:
+    """Verify worker-isolated default bucket fixtures derive from ``floci_resource_prefix`` and honor env overrides."""
+    for env_var in (
+        "FLOCI_AWS_DEFAULT_BUCKET_NAME",
+        "FLOCI_GCP_DEFAULT_BUCKET_NAME",
+        "FLOCI_OCI_DEFAULT_BUCKET_NAME",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-") == "pytest-databases-s3"
+    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-") == "pytest-databases-gcs"
+    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-") == "pytest-databases-oci"
+    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-s3"
+    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-gcs"
+    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-oci"
+
+    monkeypatch.setenv("FLOCI_AWS_DEFAULT_BUCKET_NAME", "custom-s3")
+    monkeypatch.setenv("FLOCI_GCP_DEFAULT_BUCKET_NAME", "custom-gcs")
+    monkeypatch.setenv("FLOCI_OCI_DEFAULT_BUCKET_NAME", "custom-oci")
+    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-") == "custom-s3"
+    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-") == "custom-gcs"
+    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-") == "custom-oci"

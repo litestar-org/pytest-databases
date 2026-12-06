@@ -76,7 +76,7 @@ upgrade: setup-env                                  ## Upgrade all dependencies 
 	@uv lock --upgrade
 	@uv sync --all-extras --dev
 	@echo "${OK} Dependencies updated 🔄"
-	@uvx prek autoupdate --cooldown-days 7 2>/dev/null || uv run pre-commit autoupdate
+	@uv run prek autoupdate --cooldown-days 7
 	@echo "${OK} Updated pre-commit hooks 🔄"
 
 .PHONY: lock
@@ -156,7 +156,7 @@ pre-release:                                       ## Set pre-release version (u
 .PHONY: clean
 clean:                                              ## Cleanup temporary build artifacts
 	@echo "${INFO} Cleaning working directory... 🧹"
-	@rm -rf .pytest_cache .ruff_cache .hypothesis build/ dist/ .eggs/ .coverage coverage.xml coverage.json htmlcov/ .pytest_cache tests/.pytest_cache tests/**/.pytest_cache .mypy_cache .unasyncd_cache/ .auto_pytabs_cache node_modules >/dev/null 2>&1
+	@rm -rf .pytest_cache .ruff_cache .hypothesis build/ dist/ .eggs/ .coverage coverage.xml coverage.json htmlcov/ tests/.pytest_cache tests/**/.pytest_cache .mypy_cache .unasyncd_cache/ .auto_pytabs_cache node_modules >/dev/null 2>&1
 	@find . -name '*.egg-info' -exec rm -rf {} + >/dev/null 2>&1
 	@find . -type f -name '*.egg' -exec rm -f {} + >/dev/null 2>&1
 	@find . -name '*.pyc' -exec rm -f {} + >/dev/null 2>&1
@@ -214,10 +214,17 @@ type-check: mypy-nocache pyright                   ## Run all type checking
 # Linting, Formatting, and Security
 # -----------------------------------------------------------------------------
 
+WORKING_TREE_FILES = $$(git ls-files --cached --others --exclude-standard 2>/dev/null)
+
 .PHONY: prek
-prek:                                              ## Run prek / pre-commit hooks
+prek:                                               ## Run prek / pre-commit hooks
 	@echo "${INFO} Running pre-commit checks... 🔎"
-	@NODE_OPTIONS="--no-deprecation --disable-warning=ExperimentalWarning" uvx prek run --color=always --all-files 2>/dev/null || NODE_OPTIONS="--no-deprecation --disable-warning=ExperimentalWarning" uv run pre-commit run --color=always --all-files
+	@files="${WORKING_TREE_FILES}"; \
+	if [ -n "$$files" ]; then \
+		NODE_OPTIONS="--no-deprecation --disable-warning=ExperimentalWarning" uv run prek run --show-diff-on-failure --color=always --files $$files; \
+	else \
+		NODE_OPTIONS="--no-deprecation --disable-warning=ExperimentalWarning" uv run prek run --show-diff-on-failure --color=always --all-files; \
+	fi
 	@echo "${OK} Pre-commit checks passed ✨"
 
 .PHONY: pre-commit

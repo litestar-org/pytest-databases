@@ -58,6 +58,25 @@ class AzureBlobService(ServiceContainer):
     account_key: str
     account_name: str
 
+    @property
+    def fsspec_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``fsspec`` / ``adlfs`` filesystem against this service."""
+        return {
+            "account_name": self.account_name,
+            "account_key": self.account_key,
+            "connection_string": self.connection_string,
+        }
+
+    @property
+    def obstore_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``obstore`` Azure store against this service."""
+        return {
+            "account_name": self.account_name,
+            "account_key": self.account_key,
+            "endpoint": self.account_url,
+            "client_options": {"allow_http": not self.account_url.startswith("https://")},
+        }
+
 
 def build_shared_key_authorization(
     *,
@@ -244,7 +263,7 @@ def provide_azure_blob_service(
         if azure_blob_xdist_isolation_level == "server":
             name = f"{name}_{worker_num}"
         else:
-            accounts = _create_account_options(get_xdist_worker_count())
+            accounts = _create_account_options(max(get_xdist_worker_count(), worker_num + 1))
             env["AZURITE_ACCOUNTS"] = ";".join(f"{acct_name}:{key}" for acct_name, key in accounts)
             account_name, account_key = accounts[worker_num]
 

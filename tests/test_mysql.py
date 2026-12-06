@@ -18,7 +18,7 @@ from pytest_databases._service import ContainerService
 from pytest_databases.docker import mysql as mysql_mod
 from pytest_databases.docker.mysql import exec_mysql, provide_mysql_service
 from pytest_databases.types import ServiceContainer
-from tests.conftest import assert_legacy_platform_handling, unwrap_fixture
+from tests.conftest import assert_legacy_platform_handling, assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -544,3 +544,96 @@ def test_provide_mysql_service_releases_lock_on_failure(
         database="test_db_1",
     ) as service:
         assert service.db == "test_db_1"
+
+
+def test_plugin_imports_without_mysql(pytester: pytest.Pytester) -> None:
+    """Verify ``pytest_databases.docker.mysql`` imports cleanly without MySQL Python drivers."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.mysql",
+        ("pymysql", "mysql", "MySQLdb", "asyncmy"),
+        expected_attrs=("MySQLService", "provide_mysql_service", "mysql_service"),
+    )
+
+
+def test_mysql_root_password_env_override_tmpfs_and_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify root password derivation, ``extra_env`` overrides, ``tmpfs``, ``mysql_image``, and URL helpers."""
+    monkeypatch.setattr(mysql_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda *_a, **_kw: True)
+    seen_envs: list[dict[str, str] | None] = []
+    mock_container = MagicMock()
+    mock_container.id = None
+
+    def _exec(cmd: list[str], environment: dict[str, str] | None = None) -> MagicMock:
+        del cmd
+        seen_envs.append(environment)
+        return MagicMock(exit_code=0, output=b"1\n")
+
+    mock_container.exec_run.side_effect = _exec
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=13306,
+        container=mock_container,
+    )
+
+    with provide_mysql_service(
+        docker_service=mock_docker,
+        image="mysql:8.4",
+        name="mysql",
+        isolation_level="database",
+        platform=None,
+        user="root",
+        password="wrong-app-password",
+        root_password="actual-root-password",
+        database="appdb",
+        tmpfs={"/var/lib/mysql": "size=256m"},
+    ) as svc:
+        assert svc.user == "root"
+        assert svc.password == "actual-root-password"
+        assert svc.database == "appdb"
+        assert svc.connection_config == {
+            "host": "127.0.0.1",
+            "port": 13306,
+            "user": "root",
+            "password": "actual-root-password",
+            "database": "appdb",
+        }
+        assert svc.uri == "mysql://root:actual-root-password@127.0.0.1:13306/appdb"
+        assert (
+            svc.url("mysql+pymysql", query={"charset": "utf8mb4"})
+            == "mysql+pymysql://root:actual-root-password@127.0.0.1:13306/appdb?charset=utf8mb4"
+        )
+
+    assert all(env == {"MYSQL_PWD": "actual-root-password"} for env in seen_envs)
+    assert mock_docker.run.call_args.kwargs["tmpfs"] == {"/var/lib/mysql": "size=256m"}
+
+    seen_envs.clear()
+    with provide_mysql_service(
+        docker_service=mock_docker,
+        image="mysql:8.4",
+        name="mysql",
+        isolation_level="database",
+        platform=None,
+        user="app",
+        password="initial",
+        root_password="initial-root",
+        database="appdb",
+        env={
+            "MYSQL_ROOT_PASSWORD": "env-root",
+            "MYSQL_USER": "env-user",
+            "MYSQL_PASSWORD": "env-password",
+        },
+    ) as override_svc:
+        assert override_svc.user == "env-user"
+        assert override_svc.password == "env-password"
+    assert {"MYSQL_PWD": "env-root"} in seen_envs
+    assert {"MYSQL_PWD": "env-password"} in seen_envs
+
+    monkeypatch.delenv("MYSQL_IMAGE", raising=False)
+    monkeypatch.delenv("MYSQL_VERSION", raising=False)
+    assert unwrap_fixture(mysql_mod.mysql_image)() == "mysql:8.4"
+    monkeypatch.setenv("MYSQL_VERSION", "9.7")
+    assert unwrap_fixture(mysql_mod.mysql_image)() == "mysql:9.7"
+    monkeypatch.setenv("MYSQL_IMAGE", "custom/mysql:8.4-custom")
+    assert unwrap_fixture(mysql_mod.mysql_image)() == "custom/mysql:8.4-custom"

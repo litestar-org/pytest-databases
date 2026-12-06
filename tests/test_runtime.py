@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import ssl
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
 from docker.errors import DockerException
 
-from pytest_databases.helpers import exec_output_to_bytes, get_cpu_architecture, tcp_port_open
+from pytest_databases.helpers import (
+    PostgresTemplateSupport,
+    build_service_url,
+    ensure_template,
+    env_port,
+    exec_output_to_bytes,
+    get_cpu_architecture,
+    tcp_port_open,
+    unverified_ssl_context,
+)
 from pytest_databases.runtime import (
     ContainerRuntimeConfig,
     RuntimeCandidate,
@@ -362,3 +373,109 @@ def test_helpers_cpu_arch_and_exec_output_and_tcp_probe(
 
     monkeypatch.setattr("pytest_databases.helpers.socket.create_connection", _fail_conn)
     assert tcp_port_open("127.0.0.1", 5432) is False
+    assert exec_output_to_bytes(None) == b""
+
+
+def test_runtime_edge_cases_credentials_context_xdg_and_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify @-in-password sanitization, None context name, empty XDG_RUNTIME_DIR, and ValueError probe skip."""
+    candidate = RuntimeCandidate("tcp://user:p@ss@word@example.test:2376", "CONTAINER_HOST", None)
+    with pytest.raises(RuntimeResolutionError) as exc_info:
+        resolve_container_runtime(RuntimeType.DOCKER, candidates=[candidate], probe=lambda _: None)
+    err = str(exc_info.value)
+    assert "p@ss" not in err
+    assert "word" not in err
+    assert "***@example.test:2376" in err
+
+    unnamed_ctx = MagicMock(Host="unix:///unnamed.sock", Name=None)
+    ctx_candidates = discover_runtime_candidates(
+        environment={"XDG_RUNTIME_DIR": ""},
+        docker_context=unnamed_ctx,
+        home=tmp_path,
+        uid=1234,
+    )
+    assert ctx_candidates[0].context_name is None
+    assert ctx_candidates[0].source == "Docker context"
+    assert any(c.endpoint == "unix:///run/user/1234/podman/podman.sock" for c in ctx_candidates)
+
+    def _raise_value_error(_self: ContainerRuntimeConfig) -> None:
+        msg = "invalid port"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(ContainerRuntimeConfig, "create_client", _raise_value_error)
+    malformed = RuntimeCandidate("ssh://bad:notaport/podman.sock", "Podman connection", RuntimeType.PODMAN)
+    assert _default_probe(malformed) is None
+
+
+def test_helpers_url_ssl_env_port_and_template_staging_fixes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify build_service_url, PostgresTemplateSupport URLs, env_port trimming, SSL cache, and template staging."""
+    assert unverified_ssl_context() is unverified_ssl_context()
+    assert unverified_ssl_context().check_hostname is False
+    assert unverified_ssl_context().verify_mode == ssl.CERT_NONE
+
+    monkeypatch.setenv("TEST_EMPTY_PORT", "   ")
+    assert env_port("TEST_EMPTY_PORT") is None
+    monkeypatch.setenv("TEST_TRIM_PORT", " 5432 ")
+    assert env_port("TEST_TRIM_PORT") == 5432
+
+    assert (
+        build_service_url(
+            "postgresql",
+            "::1",
+            5432,
+            user="u/1",
+            password="p@ss:word",
+            path="my db",
+            query={"sslmode": "require", "application_name": "test app"},
+        )
+        == "postgresql://u%2F1:p%40ss%3Aword@[::1]:5432/my%20db?sslmode=require&application_name=test%20app"
+    )
+    assert build_service_url("postgresql", "[::1]", 5432, user="postgres", password="", path="app") == (
+        "postgresql://postgres@[::1]:5432/app"
+    )
+    assert build_service_url("redis", "127.0.0.1", 6379, password="s@f", path="/0") == "redis://:s%40f@127.0.0.1:6379/0"
+    assert build_service_url("http", "127.0.0.1", None, path="/health") == "http://127.0.0.1/health"
+
+    @dataclasses.dataclass
+    class _StubPg(PostgresTemplateSupport):
+        host: str
+        port: int
+        user: str
+        password: str
+        database: str
+
+    stub = _StubPg(host="127.0.0.1", port=5432, user="pg", password="", database="mydb")
+    assert stub.dsn == "dbname=mydb user=pg host=127.0.0.1 port=5432"
+    assert stub.connection_config == {"host": "127.0.0.1", "port": 5432, "user": "pg", "database": "mydb"}
+    assert stub.uri == "postgresql://pg@127.0.0.1:5432/mydb"
+    assert stub.url("postgresql+asyncpg", query={"ssl": "disable"}) == (
+        "postgresql+asyncpg://pg@127.0.0.1:5432/mydb?ssl=disable"
+    )
+
+    recorded: list[tuple[str, str]] = []
+    long_name = "a" * 60
+
+    def _run_sql(database: str, sql: str, *, tuples_only: bool = False) -> tuple[int, bytes]:
+        del tuples_only
+        recorded.append((database, sql))
+        if sql.startswith("SELECT 1 FROM pg_database"):
+            return 0, b""
+        if "RENAME TO" in sql:
+            return 1, b"rename failed"
+        return 0, b""
+
+    with pytest.raises(RuntimeError, match="Failed to rename"):
+        ensure_template(_run_sql, template_name=long_name, lock_dir=tmp_path)
+
+    create_stmts = [sql for _, sql in recorded if sql.startswith("CREATE DATABASE")]
+    assert len(create_stmts) == 1
+    staging_db = create_stmts[0].split('"')[1]
+    assert len(staging_db) <= 63
+    assert staging_db.endswith("_staging")
+    reset_stmts = [sql for _, sql in recorded if sql == f'ALTER DATABASE "{staging_db}" WITH is_template = false;']
+    assert len(reset_stmts) == 2

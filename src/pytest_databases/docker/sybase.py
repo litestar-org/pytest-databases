@@ -12,7 +12,7 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING
 
 import filelock
 import pytest
@@ -30,7 +30,7 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
@@ -275,9 +275,7 @@ def exec_isql(
         f"if [ -f {_SYBASE_ENV_SCRIPT} ]; then . {_SYBASE_ENV_SCRIPT} >/dev/null 2>&1; fi; "
         f"for bin in {' '.join(ISQL_CANDIDATES)}; do "
         f"if command -v $bin >/dev/null 2>&1; then "
-        f"$bin {isql_args} <<'EOF'\n"
-        f"{batch}\n"
-        f"EOF\n"
+        f"printf '%s\\n' {shlex.quote(batch)} | $bin {isql_args}; "
         f"exit $?; "
         f"fi; "
         f"done; "
@@ -318,7 +316,7 @@ def create_worker_database(
     lock_key = container_id[:12] if isinstance(container_id, str) and container_id else "default"
     lock_path = Path(tempfile.gettempdir()) / f"pytest-databases-sybase-{lock_key}.lock"
     valid_name = validate_sybase_database_name(db_name)
-    device = f"{valid_name}_dev"
+    device = f"{valid_name[:26]}_dev"
     with filelock.FileLock(lock_path):
         exit_code, output = exec_isql(
             container,
@@ -467,20 +465,25 @@ def provide_sybase_service(
             )
         )
 
+    container_env: dict[str, str] = {
+        "SYBASE_PASSWORD": sybase_password,
+        "SA_PASSWORD": sybase_password,
+    }
+    if env:
+        container_env.update(env)
     with ExitStack() as stack:
         try:
             service = stack.enter_context(
                 container_service.run(
-                    **_build_sybase_run_kwargs(
-                        sybase_image=sybase_image,
-                        name=name,
-                        sybase_password=sybase_password,
-                        extra_env=env,
-                        check=check,
-                        timeout=sybase_startup_timeout,
-                        transient=worker_num is not None and xdist_sybase_isolation_level == "server",
-                        host_port=host_port,
-                    )
+                    image=sybase_image,
+                    container_port=SYBASE_PORT,
+                    name=name,
+                    env=container_env,
+                    check=check,
+                    timeout=sybase_startup_timeout,
+                    pause=1.5,
+                    transient=worker_num is not None and xdist_sybase_isolation_level == "server",
+                    host_port=host_port,
                 )
             )
         except ValueError as exc:
@@ -607,51 +610,6 @@ def sybase_freetds_alias(
             os.environ.pop("FREETDSCONF", None)
         else:
             os.environ["FREETDSCONF"] = previous
-
-
-class _SybaseRunKwargs(TypedDict):
-    image: str
-    container_port: int
-    name: str
-    env: dict[str, str]
-    check: Callable[[ServiceContainer], bool]
-    timeout: int
-    pause: float
-    transient: bool
-    host_port: NotRequired[int]
-
-
-def _build_sybase_run_kwargs(
-    *,
-    sybase_image: str,
-    name: str,
-    sybase_password: str,
-    extra_env: Mapping[str, str] | None,
-    check: Callable[[ServiceContainer], bool],
-    timeout: int,
-    transient: bool,
-    host_port: int | None,
-) -> _SybaseRunKwargs:
-    """Assemble keyword arguments forwarded to :meth:`ContainerService.run`."""
-    container_env: dict[str, str] = {
-        "SYBASE_PASSWORD": sybase_password,
-        "SA_PASSWORD": sybase_password,
-    }
-    if extra_env:
-        container_env.update(extra_env)
-    kwargs: _SybaseRunKwargs = {
-        "image": sybase_image,
-        "container_port": SYBASE_PORT,
-        "name": name,
-        "env": container_env,
-        "check": check,
-        "timeout": timeout,
-        "pause": 1.5,
-        "transient": transient,
-    }
-    if host_port is not None:
-        kwargs["host_port"] = host_port
-    return kwargs
 
 
 def _finalize_sybase_database(

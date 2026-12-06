@@ -328,7 +328,7 @@ def test_mssql_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     def test_all(request):
         with patch.object(mssql_mod, "provide_mssql_service", _fake_provide):
             for name in mssql_mod.__all__:
-                if name.isupper() or name in {"MSSQLService", "provide_mssql_service", "exec_sqlcmd"}:
+                if name.isupper() or name in {"MSSQLService", "ensure_mssql_login", "provide_mssql_service", "exec_sqlcmd"}:
                     continue
                 val = request.getfixturevalue(name)
                 if name == "mssql_port":
@@ -403,3 +403,55 @@ def test_exec_sqlcmd_go_batches_sql_file_and_mssql_options(
         exec_sqlcmd(mock_container, "SELECT 1", sql_file=script)
     with pytest.raises(ValueError, match="query_timeout"):
         exec_sqlcmd(mock_container, "SELECT 1", query_timeout=-1)
+
+
+def test_mssql_login_url_connection_config_and_version_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``ensure_mssql_login``, ``MSSQLService`` URL/config helpers, and ``MSSQL_VERSION`` image selection."""
+    mock_container = MagicMock()
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"")
+    service = MSSQLService(
+        container=mock_container,
+        host="127.0.0.1",
+        port=11433,
+        user="sa",
+        password="Super-secret1",
+        database="appdb",
+    )
+    assert service.connection_config == {
+        "host": "127.0.0.1",
+        "port": 11433,
+        "user": "sa",
+        "password": "Super-secret1",
+        "database": "appdb",
+    }
+    assert (
+        service.url() == "mssql+pyodbc://sa:Super-secret1@127.0.0.1:11433/appdb"
+        "?driver=ODBC%20Driver%2018%20for%20SQL%20Server&encrypt=no&TrustServerCertificate=yes"
+    )
+    assert (
+        service.url("mssql+pyodbc", driver="ODBC Driver 17 for SQL Server", query={"encrypt": "yes"})
+        == "mssql+pyodbc://sa:Super-secret1@127.0.0.1:11433/appdb"
+        "?driver=ODBC%20Driver%2017%20for%20SQL%20Server&encrypt=yes&TrustServerCertificate=yes"
+    )
+
+    service.ensure_login("app_writer", "WriterPass!1", role="db_datawriter")
+    assert mock_container.exec_run.call_count == 2
+    login_cmd = mock_container.exec_run.call_args_list[0].args[0]
+    role_cmd = mock_container.exec_run.call_args_list[1].args[0]
+    assert "CREATE LOGIN [app_writer]" in login_cmd[-1]
+    assert "ALTER ROLE [db_datawriter] ADD MEMBER [app_writer]" in role_cmd[-1]
+
+    with pytest.raises(ValueError, match="login user must be non-empty"):
+        mssql.ensure_mssql_login(mock_container, "", "pw")
+
+    monkeypatch.delenv("MSSQL_IMAGE", raising=False)
+    monkeypatch.delenv("MSSQL_VERSION", raising=False)
+    img22 = unwrap_fixture(mssql_2022_image)()
+    img25 = unwrap_fixture(mssql_2025_image)()
+    assert unwrap_fixture(mssql.mssql_image)(img22, img25) == img22
+    monkeypatch.setenv("MSSQL_VERSION", "2025")
+    assert unwrap_fixture(mssql.mssql_image)(img22, img25) == img25
+    monkeypatch.setenv("MSSQL_VERSION", "2022")
+    assert unwrap_fixture(mssql.mssql_image)(img22, img25) == img22
+    monkeypatch.setenv("MSSQL_IMAGE", "custom/mssql:2025-custom")
+    assert unwrap_fixture(mssql.mssql_image)(img22, img25) == "custom/mssql:2025-custom"

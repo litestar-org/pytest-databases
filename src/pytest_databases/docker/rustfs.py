@@ -5,15 +5,19 @@ from __future__ import annotations
 import contextlib
 import http.client
 import os
-import ssl
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.error import URLError
 
 import pytest
 
-from pytest_databases.docker import TRUE_VALUES
-from pytest_databases.helpers import create_s3_bucket, get_xdist_worker_num, http_request
+from pytest_databases.helpers import (
+    TRUE_VALUES,
+    create_s3_bucket,
+    get_xdist_worker_num,
+    http_request,
+    unverified_ssl_context,
+)
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -52,6 +56,30 @@ class RustfsService(ServiceContainer):
         scheme = "https" if self.secure else "http"
         return f"{scheme}://{self.endpoint}"
 
+    @property
+    def fsspec_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``fsspec`` / ``s3fs`` filesystem against this service."""
+        endpoint_url = self.endpoint_url
+        return {
+            "endpoint_url": endpoint_url,
+            "key": self.access_key,
+            "secret": self.secret_key,
+            "use_ssl": self.secure,
+            "client_kwargs": {"endpoint_url": endpoint_url, "verify": False},
+            "config_kwargs": {"s3": {"addressing_style": "path"}},
+        }
+
+    @property
+    def obstore_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``obstore`` S3 store against this service."""
+        return {
+            "aws_endpoint": self.endpoint_url,
+            "aws_access_key_id": self.access_key,
+            "aws_secret_access_key": self.secret_key,
+            "aws_virtual_hosted_style_request": False,
+            "client_options": {"allow_http": not self.secure},
+        }
+
     def ensure_bucket(self, bucket_name: str) -> None:
         """Create ``bucket_name`` unless it already exists.
 
@@ -71,6 +99,7 @@ def provide_rustfs_service(
     default_bucket_name: str,
     isolation_level: XdistIsolationLevel,
     image: str = RUSTFS_IMAGE,
+    tmpfs: dict[str, str] | None = None,
 ) -> Generator[RustfsService, None, None]:
     """Start a RustFS service container and create the default bucket with a SigV4-signed request.
 
@@ -78,11 +107,7 @@ def provide_rustfs_service(
         RustfsService: Started RustFS container service metadata.
     """
 
-    ssl_ctx: ssl.SSLContext | None = None
-    if secure:
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
+    ssl_ctx = unverified_ssl_context() if secure else None
 
     def check(_service: ServiceContainer) -> bool:
         scheme = "https" if secure else "http"
@@ -115,6 +140,7 @@ def provide_rustfs_service(
         env=env,
         check=check,
         transient=transient,
+        tmpfs=tmpfs,
     ) as service:
         rustfs_service = RustfsService(
             host=service.host,

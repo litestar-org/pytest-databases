@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import pytest
 from docker.errors import APIError, NotFound
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num
+from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -151,6 +151,8 @@ def provide_gizmosql_service(
     """
 
     def check(_service: ServiceContainer) -> bool:
+        if not tcp_port_open(_service.host, _service.port):
+            return False
         exit_code, output = exec_gizmosql(
             _service.container,
             "SELECT 4242 AS probe",

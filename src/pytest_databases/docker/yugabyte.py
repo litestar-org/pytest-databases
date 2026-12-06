@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import shlex
-import socket
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -13,7 +12,7 @@ import filelock
 import pytest
 from docker.errors import APIError, NotFound
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num
+from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -366,10 +365,7 @@ def _validate_mapped_endpoint(
     user: str,
     password: str,
 ) -> tuple[int, bytes]:
-    try:
-        with socket.create_connection((service.host, service.port), timeout=2.0):
-            pass
-    except OSError as exc:
-        return 1, str(exc).encode()
+    if not tcp_port_open(service.host, service.port, timeout=2.0):
+        return 1, f"TCP port {service.host}:{service.port} is not open".encode()
     ready, output = _verify_yugabyte_database_access(service.container, database, user, password)
     return (0 if ready else 1), output

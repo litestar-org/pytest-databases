@@ -116,16 +116,7 @@ class BigQueryService(ServiceContainer):
 
     def is_healthy(self, *, timeout: float = 5.0) -> bool:
         """Return ``True`` when ``SELECT 1`` completes successfully against the emulator."""
-        try:
-            payload = query_bigquery_emulator(self.host, self.port, self.project, "SELECT 1", timeout=timeout)
-        except (RuntimeError, urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
-            return False
-        if payload.get("jobComplete") is not True:
-            return False
-        try:
-            return bool(payload["rows"][0]["f"][0]["v"] == "1")
-        except (KeyError, IndexError, TypeError):
-            return False
+        return _is_bigquery_healthy(self.host, self.port, self.project, timeout=timeout)
 
 
 def query_bigquery_emulator(
@@ -186,28 +177,7 @@ def provide_bigquery_service(
             dataset = f"{default_dataset}_{worker_num}"
 
     def check(_service: ServiceContainer) -> bool:
-        try:
-            payload = query_bigquery_emulator(
-                _service.host,
-                _service.port,
-                project,
-                "SELECT 1 as one",
-            )
-        except (
-            urllib.error.URLError,
-            json.JSONDecodeError,
-            RuntimeError,
-            TimeoutError,
-            OSError,
-            http.client.HTTPException,
-        ):
-            return False
-        if payload.get("jobComplete") is not True:
-            return False
-        try:
-            return bool(payload["rows"][0]["f"][0]["v"] == "1")
-        except (KeyError, IndexError, TypeError):
-            return False
+        return _is_bigquery_healthy(_service.host, _service.port, project)
 
     with docker_service.run(
         image=image,
@@ -323,6 +293,29 @@ def bigquery_client(bigquery_service: BigQueryService) -> Generator[Any, None, N
     """
     with provide_bigquery_client(bigquery_service) as client:
         yield client
+
+
+def _is_bigquery_healthy(host: str, port: int, project: str, *, timeout: float = 2.0) -> bool:
+    """Return ``True`` when ``SELECT 1`` completes successfully against the BigQuery emulator."""
+    try:
+        payload = query_bigquery_emulator(host, port, project, "SELECT 1", timeout=timeout)
+    except (
+        RuntimeError,
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        ValueError,
+        TypeError,
+        http.client.HTTPException,
+    ):
+        return False
+    if payload.get("jobComplete") is not True:
+        return False
+    try:
+        return bool(payload["rows"][0]["f"][0]["v"] == "1")
+    except (KeyError, IndexError, TypeError):
+        return False
 
 
 def _ensure_bigquery_dataset(host: str, port: int, project: str, dataset: str, *, timeout: float = 5.0) -> None:

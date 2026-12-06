@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -320,28 +320,16 @@ def provide_snowflake_service(
         pause=0.5,
         transient=transient,
     ) as container:
-        if wire_compat:
-            with _start_snowflake_wire_proxy(container.host, container.port) as (proxy_host, proxy_port):
-                service = SnowflakeService(
-                    container=container.container,
-                    host=proxy_host,
-                    port=proxy_port,
-                    user=snowflake_user,
-                    password=snowflake_password,
-                    account=snowflake_account,
-                    database=snowflake_database,
-                    schema=snowflake_schema,
-                    warehouse=snowflake_warehouse,
-                    role=snowflake_role,
-                )
-                if schema_ident.lower() != "public":
-                    service.query(f"CREATE SCHEMA IF NOT EXISTS {db_ident}.{schema_ident}")
-                yield service
-        else:
+        endpoint_cm = (
+            _start_snowflake_wire_proxy(container.host, container.port)
+            if wire_compat
+            else nullcontext((container.host, container.port))
+        )
+        with endpoint_cm as (service_host, service_port):
             service = SnowflakeService(
                 container=container.container,
-                host=container.host,
-                port=container.port,
+                host=service_host,
+                port=service_port,
                 user=snowflake_user,
                 password=snowflake_password,
                 account=snowflake_account,
@@ -531,7 +519,7 @@ def _scan_quoted_or_comment_token(sql: str, index: int) -> tuple[str, int] | Non
     return None
 
 
-def _render_snowflake_numeric_binding(raw_value: Any, binding_type: str) -> str:
+def _render_snowflake_numeric_binding(raw_value: object, binding_type: str) -> str:
     """Validate and format a ``FIXED`` or ``REAL`` Snowflake parameter binding."""
     if isinstance(raw_value, bool):
         msg = f"Invalid {binding_type} binding value: booleans are not numeric"
@@ -561,7 +549,7 @@ def _render_snowflake_numeric_binding(raw_value: Any, binding_type: str) -> str:
     raise _InvalidSnowflakeRequestError(msg)
 
 
-def _render_snowflake_binding(entry: Any) -> str:
+def _render_snowflake_binding(entry: object) -> str:
     """Validate and render a single Snowflake REST v1 binding dictionary entry into a SQL literal."""
     if not isinstance(entry, dict):
         msg = f"Expected binding entry object, got {type(entry).__name__}"
@@ -587,11 +575,45 @@ def _render_snowflake_binding(entry: Any) -> str:
             msg = f"Invalid BINARY hex binding value: {raw_value!r}"
             raise _InvalidSnowflakeRequestError(msg)
         return f"X'{raw_value.upper()}'"
-    escaped = str(raw_value).replace("'", "''")
+    escaped = str(raw_value).replace("\\", "\\\\").replace("'", "''")
     return f"'{escaped}'"
 
 
-def _substitute_snowflake_bindings(sql: str, bindings: Mapping[str, Any]) -> str:
+def _expand_snowflake_bindings(sql: str, bindings: Mapping[str, object]) -> str:
+    """Substitute scalar or multi-row array-valued ``VALUES`` Snowflake REST v1 bindings into ``sql``."""
+    array_lengths = [
+        len(entry["value"])
+        for entry in bindings.values()
+        if isinstance(entry, dict) and isinstance(entry.get("value"), list)
+    ]
+    if array_lengths:
+        if len(set(array_lengths)) > 1:
+            msg = f"Mismatched Snowflake array binding lengths: {array_lengths}"
+            raise _InvalidSnowflakeRequestError(msg)
+        row_count = array_lengths[0]
+        if row_count == 0:
+            msg = "Empty Snowflake array binding list"
+            raise _InvalidSnowflakeRequestError(msg)
+        values_parts = re.split(r"\bVALUES\s*", sql, maxsplit=1, flags=re.IGNORECASE)
+        if len(values_parts) == 2:
+            row_template = values_parts[1].rstrip()
+            trailing_semicolon = ";" if row_template.endswith(";") else ""
+            if trailing_semicolon:
+                row_template = row_template[:-1].rstrip()
+            rows: list[str] = []
+            for row_index in range(row_count):
+                row_bindings: dict[str, object] = {}
+                for key, entry in bindings.items():
+                    if isinstance(entry, dict) and isinstance(entry.get("value"), list):
+                        row_bindings[key] = {**entry, "value": entry["value"][row_index]}
+                    else:
+                        row_bindings[key] = entry
+                rows.append(_substitute_snowflake_bindings(row_template, row_bindings))
+            return f"{values_parts[0]}VALUES {', '.join(rows)}{trailing_semicolon}"
+    return _substitute_snowflake_bindings(sql, bindings)
+
+
+def _substitute_snowflake_bindings(sql: str, bindings: Mapping[str, object]) -> str:
     """Replace unquoted ``?`` parameter placeholders in ``sql`` with validated literals from ``bindings``."""
     parts: list[str] = []
     index = 0
@@ -619,7 +641,7 @@ def _substitute_snowflake_bindings(sql: str, bindings: Mapping[str, Any]) -> str
     return "".join(parts)
 
 
-def _stringify_rowset_cell(cell: Any) -> str | None:
+def _stringify_rowset_cell(cell: object) -> str | None:
     """Normalize a single Embucket ``rowset`` cell value to match Snowflake REST v1 string encoding."""
     if cell is None:
         return None
@@ -630,11 +652,22 @@ def _stringify_rowset_cell(cell: Any) -> str | None:
     return str(cell)
 
 
-def _stringify_snowflake_rowsets(payload: dict[str, Any]) -> bool:
-    """Normalize top-level and ``data.rowset`` arrays in ``payload`` in-place, returning True when mutated."""
+def _normalize_snowflake_response(payload: dict[str, Any]) -> bool:
+    """Normalize Embucket login defaults and ``rowset`` arrays in ``payload`` in-place, returning True when mutated."""
     mutated = False
-    targets: list[dict[str, Any]] = [payload]
     nested = payload.get("data")
+    if isinstance(nested, dict) and isinstance(nested.get("token"), str):
+        login_defaults: dict[str, object] = {
+            "masterToken": nested["token"],
+            "masterValidityInSeconds": 3600,
+            "validityInSeconds": 3600,
+            "sessionId": 1,
+        }
+        for key, default_value in login_defaults.items():
+            if key not in nested:
+                nested.setdefault(key, default_value)
+                mutated = True
+    targets: list[dict[str, Any]] = [payload]
     if isinstance(nested, dict):
         targets.append(nested)
     for target in targets:
@@ -703,7 +736,27 @@ class _SnowflakeWireHandler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _prepare_upstream_body(self) -> bytes:
+    def _send_describe_only_response(self) -> None:
+        body = json.dumps({
+            "success": True,
+            "data": {
+                "queryId": str(uuid.uuid4()),
+                "sqlState": "00000",
+                "rowtype": [],
+                "rowset": [],
+                "total": 0,
+                "statementTypeId": 0,
+                "arrayBindSupported": False,
+            },
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _prepare_upstream_body(self) -> tuple[bytes, bool]:
         try:
             raw_body = read_http_handler_body(self.headers, self.rfile)
         except ValueError as exc:
@@ -717,16 +770,16 @@ class _SnowflakeWireHandler(http.server.BaseHTTPRequestHandler):
                 msg = f"Invalid gzip request body: {exc}"
                 raise _InvalidSnowflakeRequestError(msg) from exc
         if self.command != "POST" or urllib.parse.urlsplit(self.path).path != "/queries/v1/query-request":
-            return raw_body
+            return raw_body, False
         if not raw_body.strip():
-            return raw_body
+            return raw_body, False
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             msg = f"Invalid JSON request payload: {exc}"
             raise _InvalidSnowflakeRequestError(msg) from exc
         if not isinstance(payload, dict):
-            return raw_body
+            return raw_body, False
         if "bindings" in payload:
             bindings = payload.pop("bindings")
             if bindings is not None:
@@ -734,9 +787,13 @@ class _SnowflakeWireHandler(http.server.BaseHTTPRequestHandler):
                     msg = "Snowflake request 'bindings' must be a JSON object"
                     raise _InvalidSnowflakeRequestError(msg)
                 if bindings and isinstance(payload.get("sqlText"), str):
-                    payload["sqlText"] = _substitute_snowflake_bindings(payload["sqlText"], bindings)
-            return json.dumps(payload).encode("utf-8")
-        return raw_body
+                    payload["sqlText"] = _expand_snowflake_bindings(payload["sqlText"], bindings)
+            if payload.get("describeOnly"):
+                return b"", True
+            return json.dumps(payload).encode("utf-8"), False
+        if payload.get("describeOnly"):
+            return b"", True
+        return raw_body, False
 
     def _forward_request(self) -> None:
         server = self.server
@@ -744,9 +801,12 @@ class _SnowflakeWireHandler(http.server.BaseHTTPRequestHandler):
             msg = f"Unexpected server type: {type(server).__name__}"
             raise TypeError(msg)
         try:
-            outgoing_body = self._prepare_upstream_body()
+            outgoing_body, describe_only = self._prepare_upstream_body()
         except _InvalidSnowflakeRequestError as exc:
             self._send_json_error(400, "000400", str(exc))
+            return
+        if describe_only:
+            self._send_describe_only_response()
             return
         outgoing_headers = {
             key: value for key, value in self.headers.items() if key.lower() not in _HOP_BY_HOP_REQUEST_HEADERS
@@ -771,7 +831,7 @@ class _SnowflakeWireHandler(http.server.BaseHTTPRequestHandler):
                 parsed = json.loads(resp_body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 parsed = None
-            if isinstance(parsed, dict) and _stringify_snowflake_rowsets(parsed):
+            if isinstance(parsed, dict) and _normalize_snowflake_response(parsed):
                 resp_body = json.dumps(parsed).encode("utf-8")
         self.send_response(status)
         for key, value in resp_headers.items():

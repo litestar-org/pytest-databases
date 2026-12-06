@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
-import io
 import os
 import re
 import shlex
-import tarfile
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
 import pytest
+from docker.errors import APIError, NotFound
 
 from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
-from pytest_databases.types import ServiceContainer, XdistIsolationLevel
+from pytest_databases.types import ServiceContainer, XdistIsolationLevel, copy_from_container
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -184,9 +183,7 @@ def exec_dbisql(
         'if [ -x "$bin" ] || command -v "$bin" >/dev/null 2>&1; then '
         'case "$bin" in '
         f'*dbisqlc) "$bin" -q -c {quoted_conn} {quoted_batch}; rc=$?; if [ $rc -ne 126 ] && [ $rc -ne 127 ]; then exit $rc; fi ;; '
-        f"*) \"$bin\" -nogui -c {quoted_conn} <<'EOF'\n"
-        f"{batch}\n"
-        "EOF\n"
+        f"*) printf '%s\\n' {quoted_batch} | \"$bin\" -nogui -c {quoted_conn}; "
         "rc=$?; if [ $rc -ne 126 ] && [ $rc -ne 127 ]; then exit $rc; fi ;; "
         "esac; "
         "fi; "
@@ -448,34 +445,9 @@ def _is_sqlanywhere_ready(exit_code: int, output: bytes) -> bool:
 
 
 def _extract_container_archive(container: Container, source_path: str, target_dir: Path) -> None:
-    """Extract a directory tar archive from a container into a local directory.
-
-    Members whose resolved path falls outside ``target_dir`` are skipped.
-    """
-    try:
-        bits, _stat = container.get_archive(source_path)
-    except (OSError, RuntimeError, AttributeError):
-        return
-    archive_bytes = b"".join(bits)
-    if not archive_bytes:
-        return
-    resolved_target = target_dir.resolve()
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tar:
-        for member in tar.getmembers():
-            member_path = (target_dir / member.name).resolve()
-            if not member_path.is_relative_to(resolved_target):
-                continue
-            if member.isdir():
-                member_path.mkdir(parents=True, exist_ok=True)
-            elif member.issym():
-                with suppress(OSError):
-                    member_path.unlink(missing_ok=True)
-                    member_path.symlink_to(member.linkname)
-            elif member.isfile():
-                extracted = tar.extractfile(member)
-                if extracted is not None:
-                    member_path.parent.mkdir(parents=True, exist_ok=True)
-                    member_path.write_bytes(extracted.read())
+    """Extract a directory tar archive from ``container`` into ``target_dir`` via ``copy_from_container``."""
+    with suppress(OSError, RuntimeError, AttributeError, APIError, NotFound):
+        copy_from_container(container, source_path, target_dir)
 
 
 def _client_lib_dir(target_dir: Path) -> Path:

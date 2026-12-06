@@ -107,6 +107,9 @@ def test_public_contract_and_environment_overrides(monkeypatch: MonkeyPatch) -> 
     monkeypatch.setenv("REDPANDA_PORT", "29092")
     assert unwrap_fixture(redpanda.redpanda_image)() == "example.test/redpanda:v1"
     assert unwrap_fixture(redpanda.redpanda_port)() == 29092
+    monkeypatch.setenv("REDPANDA_PORT", "70000")
+    with pytest.raises(ValueError, match="REDPANDA_PORT"):
+        unwrap_fixture(redpanda.redpanda_port)()
 
 
 def test_start_command_advertises_mapped_port() -> None:
@@ -160,6 +163,8 @@ def test_runtime_allocates_port_and_listener_follows_mapping(
     assert len(write_commands) == 1
     assert "external://10.0.0.5:41234" in write_commands[0]
     assert write_commands[0].startswith("[ -f /var/lib/redpanda/pytest-databases-start ] ||")
+    assert "/var/lib/redpanda/pytest-databases-start.tmp.$$" in write_commands[0]
+    assert "mv -n " in write_commands[0]
 
 
 def test_start_arguments_write_failure_raises() -> None:
@@ -413,3 +418,35 @@ def test_redpanda_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+def test_redpanda_readiness_does_not_abort_after_twenty_attempts(monkeypatch: MonkeyPatch) -> None:
+    """Verify readiness checks keep returning False instead of raising prematurely after 20 polls."""
+    monkeypatch.setattr("pytest_databases.docker.redpanda.get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr("pytest_databases.docker.redpanda._write_start_arguments", lambda _: None)
+    monkeypatch.setattr("pytest_databases.docker.redpanda.fetch_kafka_brokers", lambda _h, _p: [])
+
+    container = MagicMock()
+    container.exec_run.return_value = MagicMock(exit_code=1, output=b"starting")
+    cs = MagicMock()
+
+    @contextlib.contextmanager
+    def fake_run(**kwargs: Any) -> Any:
+        svc = ServiceContainer(host="127.0.0.1", port=19092, container=container)
+        check = kwargs["check"]
+        for _ in range(25):
+            assert check(svc) is False
+        container.exec_run.return_value = MagicMock(exit_code=0, output=b"healthy")
+        for _ in range(25):
+            assert check(svc) is False
+        yield svc
+
+    cs.run.side_effect = fake_run
+
+    with redpanda.provide_redpanda_service(
+        container_service=cs,
+        redpanda_image="redpanda:latest",
+        redpanda_port=None,
+        xdist_redpanda_isolation_level="database",
+    ):
+        pass

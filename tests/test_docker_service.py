@@ -78,6 +78,8 @@ def make_service(
         keep_containers if opt == "--keep-containers" else default
     )
     mock_session.config._tmp_path_factory.getbasetemp.return_value = tmp_path if basetemp is None else basetemp
+    if basetemp is None:
+        del mock_session.config.workerinput
     runtime_config = ContainerRuntimeConfig(RuntimeType.DOCKER, "unix:///docker.sock", "test")
     client.containers.list.return_value = []
     return ContainerService(
@@ -233,7 +235,6 @@ def test_wait_for_health_succeeds_when_healthy(tmp_path: Path, monkeypatch: pyte
 
     starting = {"Status": "running", "Health": {"Status": "starting", "Log": []}}
     states = [
-        starting,
         starting,
         starting,
         {"Status": "running", "Health": {"Status": "healthy", "Log": [{"ExitCode": 0, "Output": "ok"}]}},
@@ -592,12 +593,26 @@ def test_service_helpers_and_readiness(
     mock_client = MagicMock()
     mock_client.images.get.side_effect = ImageNotFound("missing")
     mock_client.images.pull.side_effect = [APIError("transient"), MagicMock()]
-    _ensure_image(mock_client, "postgres:16", {"platform": "linux/amd64"})
+    _ensure_image(mock_client, "postgres:16", "linux/amd64")
     assert mock_client.images.pull.call_count == 2
+    mock_client.images.pull.assert_called_with("postgres", tag="16", platform="linux/amd64")
+
+    mock_client.images.pull.reset_mock()
+    mock_client.images.pull.side_effect = None
+    _ensure_image(mock_client, "localhost:5000/org/repo")
+    mock_client.images.pull.assert_called_once_with("localhost:5000/org/repo", tag=None)
+
+    mock_client.images.pull.reset_mock()
+    _ensure_image(mock_client, "localhost:5000/org/repo:1.2")
+    mock_client.images.pull.assert_called_once_with("localhost:5000/org/repo", tag="1.2")
+
+    mock_client.images.pull.reset_mock()
+    _ensure_image(mock_client, "postgres@sha256:abcdef123456")
+    mock_client.images.pull.assert_called_once_with("postgres@sha256:abcdef123456", tag=None)
 
     mock_client.images.pull.side_effect = ImageNotFound("still missing")
     with pytest.raises(ImageNotFound):
-        _ensure_image(mock_client, "postgres:16", {})
+        _ensure_image(mock_client, "postgres:16", None)
 
     c_ports = MagicMock(ports={"5432/udp": [{"HostPort": "45432"}]})
     assert _resolve_binding(c_ports, 5432, "both") == 45432
@@ -664,6 +679,7 @@ def test_service_session_fixtures_and_atexit(
     req.session.config.rootpath = tmp_path
     req.session.config.getoption.return_value = False
     req.session.config._tmp_path_factory.getbasetemp.return_value = tmp_path
+    del req.session.config.workerinput
     rt = unwrap_fixture(container_runtime)(req)
     assert rt is runtime_cfg
     client_gen = unwrap_fixture(container_client)(rt)
@@ -690,7 +706,6 @@ def test_service_session_fixtures_and_atexit(
     ctrl.parent.mkdir(parents=True, exist_ok=True)
     ctrl.write_text("owner1", encoding="utf-8")
     req.session.config.stash = {_RUNTIME_STASH_KEY: runtime_cfg}
-    del req.session.config.workerinput
     hook_gen = pytest_sessionfinish(req.session, 0)
     next(hook_gen)
     with pytest.raises(StopIteration):
@@ -798,7 +813,7 @@ def test_copy_to_container_and_service_container_helpers(tmp_path: Path) -> None
     svc = ServiceContainer(container=mock_container, host="127.0.0.1", port=5432)
     svc.copy_to(script, "/opt/scripts", arcname="sub/run.sh", mode=0o750, uid=1000, gid=1000)
 
-    mock_container.exec_run.assert_called_once_with(["mkdir", "-p", "/opt/scripts"])
+    mock_container.exec_run.assert_called_once_with(["mkdir", "-p", "--", "/opt/scripts"])
     assert len(uploaded) == 1
     assert uploaded[0][0] == "/opt/scripts"
     with tarfile.open(fileobj=io.BytesIO(uploaded[0][1]), mode="r:*") as tar:
@@ -1204,3 +1219,157 @@ def test_exec_after_start_runs_distinct_commands_on_shared_container(tmp_path: P
     service._run_exec_after_start(container, "svc", ["echo", "first"], transient=False)
     service._run_exec_after_start(container, "svc", ["echo", "second"], transient=False)
     assert container.exec_run.call_count == 2
+
+
+def test_stop_single_container_exited_and_running_remove() -> None:
+    """Verify _stop_single_container removes exited containers and cleans up running containers after kill."""
+    exited = MagicMock(status="exited")
+    _stop_single_container(exited)
+    exited.remove.assert_called_once_with(force=True)
+
+    running = MagicMock(status="running")
+    running.remove.side_effect = NotFound("auto-removed")
+    _stop_single_container(running)
+    running.kill.assert_called_once_with()
+    running.remove.assert_called_once_with(force=True)
+
+
+def test_run_container_port_allocated_orphan_and_mixed_ports(tmp_path: Path) -> None:
+    """Verify port-allocated retry, orphan cleanup on pinned/final failures, and no retry on mixed ports."""
+    mock_client = MagicMock()
+    mock_container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "33100"}]})
+    orphan = MagicMock(status="created")
+    mock_client.containers.get.return_value = orphan
+    mock_client.containers.run.side_effect = [
+        APIError("Bind for 0.0.0.0:33100 failed: port is already allocated"),
+        mock_container,
+    ]
+    service = make_service(tmp_path, mock_client)
+    with service.run("postgres:latest", 5432, "alloc_retry", check=lambda _s: True) as svc:
+        assert svc.port == 33100
+    assert mock_client.containers.run.call_count == 2
+    orphan.remove.assert_called_once_with(force=True)
+
+    mock_client.containers.run.reset_mock()
+    orphan.remove.reset_mock()
+    mock_client.containers.run.side_effect = APIError("port is already allocated")
+    with (
+        pytest.raises(APIError),
+        service.run("postgres:latest", 5432, "mixed_ports", extra_ports={8080: 18080}, check=lambda _s: True),
+    ):
+        pass
+    assert mock_client.containers.run.call_count == 1
+    orphan.remove.assert_called_once_with(force=True)
+
+
+def test_transient_run_cleans_up_container_on_pre_yield_failure(tmp_path: Path) -> None:
+    """Verify transient=True containers are stopped and removed if readiness or exec_after_start fails."""
+    mock_client = MagicMock()
+    failing = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "33200"}]})
+    failing.exec_run.return_value = (1, iter([b"streamed ", b"failure"]))
+    mock_client.containers.run.return_value = failing
+    service = make_service(tmp_path, mock_client)
+
+    with (
+        pytest.raises(RuntimeError, match="streamed failure"),
+        service.run(
+            "postgres:latest",
+            5432,
+            "transient_fail",
+            transient=True,
+            exec_after_start=["sh", "-c", "exit 1"],
+            check=lambda _s: True,
+        ),
+    ):
+        pass
+
+    failing.stop.assert_called_once_with()
+    failing.remove.assert_called_once_with(force=True)
+
+
+def test_readiness_edge_cases_empty_log_late_check_and_none_attrs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify empty wait_for_log rejection, at-least-once check after timeout, None-safe attrs, and xdist transient."""
+    mock_client = MagicMock()
+    service = make_service(tmp_path, mock_client)
+    with (
+        pytest.raises(ValueError, match="wait_for_log must not be empty"),
+        service.run("postgres:latest", 5432, "empty_log", wait_for_log=""),
+    ):
+        pass
+
+    ready_c = MagicMock(status="running")
+    ready_c.logs.side_effect = [b"booting", b"ready"]
+    svc = ServiceContainer(container=ready_c, host="127.0.0.1", port=5432)
+    ticks = iter([0.0, 0.5, 5.0])
+    checks: list[int] = []
+
+    def _record_check(_s: ServiceContainer) -> bool:
+        checks.append(1)
+        return True
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr("pytest_databases._service.time.time", lambda: next(ticks))
+        scoped.setattr("pytest_databases._service.time.sleep", lambda _s: None)
+        _wait_for_readiness(svc, "svc", "ready", _record_check, timeout=1, pause=0.01)
+    assert checks == [1]
+
+    none_attrs_c = MagicMock(status="running", name="c_none")
+    none_attrs_c.attrs = {"State": None, "Config": None, "NetworkSettings": None}
+    with pytest.raises(RuntimeError, match="image '<unknown>' defines no HEALTHCHECK"):
+        wait_for_container_health(none_attrs_c, "svc", timeout=1, pause=0.01)
+
+    svc_none = ServiceContainer(container=none_attrs_c, host="127.0.0.1", port=5432)
+    with pytest.raises(RuntimeError, match="no network settings"):
+        svc_none.internal_ip()
+
+    none_attrs_c.attrs = {"NetworkSettings": {"Networks": {"net1": {"IPAddress": "10.0.0.9"}}}}
+    assert svc_none.internal_ip("net1") == "10.0.0.9"
+
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    xdist_svc = make_service(tmp_path, mock_client)
+    c_trans = MagicMock(id="trans1234567890")
+    c_trans.exec_run.return_value = (0, b"ok")
+    xdist_svc._run_exec_after_start(c_trans, "svc", ["echo", "hi"], transient=False)
+    xdist_svc._run_exec_after_start(c_trans, "svc", ["echo", "hi"], transient=True)
+    assert c_trans.exec_run.call_count == 2
+
+
+def test_copy_from_container_hardlink_with_strip_components(tmp_path: Path) -> None:
+    """Verify copy_from_container strips leading segment on hardlinks when strip_components=True."""
+    orig = tarfile.TarInfo(name="bundle/data.txt")
+    link = tarfile.TarInfo(name="bundle/copy.txt")
+    link.type = tarfile.LNKTYPE
+    link.linkname = "bundle/data.txt"
+    archive = _build_test_tar([(orig, b"payload"), (link, None)])
+
+    mock_container = MagicMock()
+    mock_container.get_archive.return_value = ([archive], {})
+    dest = copy_from_container(mock_container, "/bundle", tmp_path / "out", strip_components=True)
+    assert (dest / "data.txt").read_bytes() == b"payload"
+    assert (dest / "copy.txt").read_bytes() == b"payload"
+
+
+def test_http_uppercase_scheme_and_s3_clamped_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify send_http_request accepts uppercase HTTP scheme and create_s3_bucket clamps retry sleep."""
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    server, _ = _start_loopback_http_server([(200, {}, b"ok"), (503, {}, b""), (200, {}, b"")])
+    try:
+        port = server.server_address[1]
+        status, _, body = send_http_request(f"HTTP://127.0.0.1:{port}/upper")
+        assert (status, body) == (200, b"ok")
+
+        sleeps: list[float] = []
+        monkeypatch.setattr("pytest_databases.helpers.time.sleep", sleeps.append)
+        ticks = iter([100.0, 100.95, 100.98])
+        monkeypatch.setattr("pytest_databases.helpers.time.monotonic", lambda: next(ticks))
+        assert (
+            create_s3_bucket(f"http://127.0.0.1:{port}", "bkt", access_key="ak", secret_key="sk", timeout=1.0) is True
+        )
+        assert len(sleeps) == 1
+        assert sleeps[0] == pytest.approx(0.05)
+    finally:
+        server.shutdown()
+        server.server_close()

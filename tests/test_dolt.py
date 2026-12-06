@@ -9,7 +9,7 @@ from docker.errors import APIError, NotFound
 
 from pytest_databases.docker.dolt import provide_dolt_service
 from pytest_databases.types import ServiceContainer
-from tests.conftest import assert_legacy_platform_handling
+from tests.conftest import assert_legacy_platform_handling, assert_plugin_imports_without
 
 
 @pytest.mark.parametrize("mode", ["default", "override", "legacy"])
@@ -179,6 +179,7 @@ def test_provide_dolt_service_xdist_and_retry_exhaustion(
     """Verify provide_dolt_service xdist modes, readiness check, and setup retry failure."""
     monkeypatch.setattr("pytest_databases.docker.dolt.time.sleep", lambda _s: None)
     monkeypatch.setattr("pytest_databases.docker.dolt.get_xdist_worker_num", lambda: worker_num)
+    monkeypatch.setattr("pytest_databases.docker.dolt.tcp_port_open", lambda _h, _p: True)
     mock_docker = MagicMock()
     mock_container = MagicMock()
     mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
@@ -201,6 +202,13 @@ def test_provide_dolt_service_xdist_and_retry_exhaustion(
     check = mock_docker.run.call_args.kwargs["check"]
     assert mock_docker.run.call_args.kwargs["name"] == expected_name
     assert check(svc_container) is True
+    monkeypatch.setattr("pytest_databases.docker.dolt.tcp_port_open", lambda _h, _p: False)
+    assert check(svc_container) is False
+    monkeypatch.setattr("pytest_databases.docker.dolt.tcp_port_open", lambda _h, _p: True)
+    mock_container.exec_run.side_effect = NotFound("gone")
+    assert check(svc_container) is False
+    mock_container.exec_run.side_effect = APIError("starting")
+    assert check(svc_container) is False
 
     resp_500 = MagicMock(status_code=500)
     mock_container.exec_run.side_effect = APIError("fatal", response=resp_500)
@@ -278,3 +286,13 @@ def test_dolt_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+def test_plugin_imports_without_dolt(pytester: pytest.Pytester) -> None:
+    """Verify ``pytest_databases.docker.dolt`` imports cleanly without MySQL Python drivers."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.dolt",
+        ("pymysql", "mysql", "MySQLdb", "asyncmy"),
+        expected_attrs=("DoltService", "provide_dolt_service", "dolt_service"),
+    )

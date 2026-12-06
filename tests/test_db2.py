@@ -239,14 +239,8 @@ def test_db2_service_runtime_options(
     ) as service:
         assert service.db_name == db_name
     assert captured_kwargs["privileged"] is True
-    if ipc_mode:
-        assert captured_kwargs["ipc_mode"] == ipc_mode
-    else:
-        assert "ipc_mode" not in captured_kwargs
-    if volumes is not None:
-        assert captured_kwargs["volumes"] == volumes
-    else:
-        assert "volumes" not in captured_kwargs
+    assert captured_kwargs["ipc_mode"] == (ipc_mode or None)
+    assert captured_kwargs["volumes"] == volumes
     assert captured_kwargs["wait_for_log"] == "Setup has completed"
     assert captured_kwargs["name"] == expected_name
     assert captured_kwargs["transient"] is expected_transient
@@ -636,6 +630,8 @@ def test_provide_db2_service_registry_vars_resources_and_init_sql(
         {"BAD-KEY": "ON"},
         {"DB2_WORKLOAD": ""},
         {"DB2_WORKLOAD": "ANALYTICS;id"},
+        {"DB2_WORKLOAD": "has space"},
+        {"DB2_WORKLOAD": "bad$(whoami)"},
     ],
 )
 def test_provide_db2_service_rejects_invalid_registry_vars(

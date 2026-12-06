@@ -22,6 +22,7 @@ from pytest_databases.docker.yugabyte import (
     provide_yugabyte_service,
 )
 from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -46,7 +47,7 @@ def test_provide_yugabyte_service_validates_without_sidecar_containers(tmp_path:
     docker_service.run.side_effect = fake_run
 
     with (
-        patch("pytest_databases.docker.yugabyte.socket.create_connection") as mock_connect,
+        patch("pytest_databases.docker.yugabyte.tcp_port_open", return_value=True) as mock_tcp,
         provide_yugabyte_service(
             docker_service,
             isolation_level="database",
@@ -61,7 +62,7 @@ def test_provide_yugabyte_service_validates_without_sidecar_containers(tmp_path:
         assert service.database == YUGABYTE_DATABASE
         assert service.user == YUGABYTE_USER
         assert service.password == YUGABYTE_PASSWORD
-        mock_connect.assert_called_once_with(("127.0.0.1", 5433), timeout=2.0)
+        mock_tcp.assert_called_once_with("127.0.0.1", 5433, timeout=2.0)
         docker_service._client.containers.run.assert_not_called()
 
 
@@ -307,10 +308,7 @@ def test_yugabyte_helpers_and_error_branches(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(RuntimeError, match="could not reach database"):
         _prepare_yugabyte_database(container, "yugabyte", "db", "usr", "pwd")
 
-    monkeypatch.setattr(
-        "pytest_databases.docker.yugabyte.socket.create_connection",
-        MagicMock(side_effect=OSError("refused")),
-    )
+    monkeypatch.setattr("pytest_databases.docker.yugabyte.tcp_port_open", lambda *_a, **_kw: False)
     svc = ServiceContainer(host="127.0.0.1", port=5433, container=container)
     assert _validate_mapped_endpoint(svc, "db", "usr", "pwd")[0] == 1
 
@@ -365,3 +363,13 @@ def test_yugabyte_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+def test_plugin_imports_without_yugabyte(pytester: pytest.Pytester) -> None:
+    """Verify ``pytest_databases.docker.yugabyte`` imports cleanly without PostgreSQL Python drivers."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.yugabyte",
+        ("psycopg", "asyncpg"),
+        expected_attrs=("YugabyteService", "provide_yugabyte_service", "yugabyte_service"),
+    )

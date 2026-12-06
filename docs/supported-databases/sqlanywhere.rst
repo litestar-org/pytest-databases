@@ -25,7 +25,11 @@ Usage Example
    pytest_plugins = ["pytest_databases.docker.sqlanywhere"]
 
 
-   def test_sqlanywhere_connection(sqlanywhere_service: SQLAnywhereService) -> None:
+   def test_sqlanywhere_connection(
+       sqlanywhere_service: SQLAnywhereService,
+       sqlanywhere_client_libs: object,
+   ) -> None:
+       del sqlanywhere_client_libs
        conn = sqlanydb.connect(
            uid=sqlanywhere_service.user,
            pwd=sqlanywhere_service.password,

@@ -11,9 +11,10 @@ from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlparse
 
-from docker import DockerClient
 from docker.context import ContextAPI
 from docker.errors import DockerException
+
+from docker import DockerClient
 
 __all__ = (
     "ContainerRuntimeConfig",
@@ -28,7 +29,7 @@ __all__ = (
 )
 
 _DEFAULT_CONTEXT = object()
-_CREDENTIAL_PATTERN = re.compile(r"(?<=://)[^/@]+@")
+_CREDENTIAL_PATTERN = re.compile(r"(?<=://)[^/]+@")
 
 
 class RuntimeType(StrEnum):
@@ -151,7 +152,7 @@ def discover_runtime_candidates(
         if endpoint:
             env_pairs = [(variable, endpoint)]
             env_pairs.extend((key, env[key]) for key in ("DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH") if key in env)
-            if not any(k == "DOCKER_HOST" for k, _ in env_pairs):
+            if variable != "DOCKER_HOST":
                 env_pairs.append(("DOCKER_HOST", endpoint))
             transport_environment = tuple(sorted(env_pairs))
             kind = RuntimeType.PODMAN if variable == "CONTAINER_HOST" else None
@@ -166,9 +167,15 @@ def discover_runtime_candidates(
     if docker_context is not None:
         context_endpoint = getattr(docker_context, "Host", None)
         name = getattr(docker_context, "Name", None)
+        context_name = str(name) if name else None
         if context_endpoint:
             candidates.append(
-                RuntimeCandidate(str(context_endpoint), f"Docker context {name}", RuntimeType.DOCKER, str(name))
+                RuntimeCandidate(
+                    str(context_endpoint),
+                    f"Docker context {context_name}" if context_name else "Docker context",
+                    RuntimeType.DOCKER,
+                    context_name,
+                )
             )
 
     candidates.append(RuntimeCandidate("unix:///var/run/docker.sock", "default Docker socket", RuntimeType.DOCKER))
@@ -183,7 +190,7 @@ def discover_runtime_candidates(
             for uri in _podman_connection_uris(connection_file)
         )
     resolved_uid = os.getuid() if uid is None and hasattr(os, "getuid") else (uid or 0)
-    runtime_dir = Path(env.get("XDG_RUNTIME_DIR", f"/run/user/{resolved_uid}"))
+    runtime_dir = Path(env.get("XDG_RUNTIME_DIR") or f"/run/user/{resolved_uid}")
     candidates.extend([
         RuntimeCandidate(
             f"unix://{runtime_dir / 'podman' / 'podman.sock'}", "rootless Podman socket", RuntimeType.PODMAN
@@ -292,7 +299,7 @@ def _default_probe(candidate: RuntimeCandidate) -> RuntimeType | None:
     try:
         client = descriptor.create_client()
         return classify_runtime(client.info(), client.version())
-    except (DockerException, ImportError, OSError, RuntimeResolutionError):
+    except (DockerException, ImportError, OSError, RuntimeResolutionError, ValueError):
         return None
     finally:
         if client is not None:

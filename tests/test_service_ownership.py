@@ -6,8 +6,10 @@ import textwrap
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
+import filelock
 import pytest
 
+import pytest_databases
 from pytest_databases import (
     MANAGED_LABEL,
     OWNER_LABEL,
@@ -18,17 +20,24 @@ from pytest_databases import (
     docker,
     has_active_owner_sessions,
     helpers,
+    register_plugins,
+    resolve_postgres_backend,
+    should_keep_containers,
+    should_skip_unavailable_runtime,
     stop_owned_containers,
 )
 from pytest_databases._service import (
+    _COMPLETED_SESSION_RUNS,
     _RUNTIME_STASH_KEY,
     POSTGRES_BACKEND_ENV,
     SESSION_LOCK_DIR_ENV,
+    SKIP_UNAVAILABLE_RUNTIME_ENV,
     _cleanup_session_containers,
-    resolve_postgres_backend,
-    should_keep_containers,
+    _session_lock_dir,
+    container_runtime,
 )
 from pytest_databases.runtime import ContainerRuntimeConfig, RuntimeResolutionError, RuntimeType
+from tests.conftest import unwrap_fixture
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -406,3 +415,162 @@ def test_resolve_postgres_backend_precedence(
             resolve_postgres_backend(config)
         return
     assert resolve_postgres_backend(config) == expected
+
+
+def test_enter_releases_lease_on_exception_and_holds_coord_lock_during_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify __enter__ cleans up its lease on error and holds .coord.lock across stop_owned_containers."""
+    lock_root = tmp_path / "locks"
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(lock_root))
+    owner_id = "toctou_owner"
+    coord_lock_path = _session_lock_dir(owner_id) / ".coord.lock"
+    coord_locked_during_list: list[bool] = []
+
+    class _LockCheckingContainers(FakeContainers):
+        def list(self, **kwargs: Any) -> list[Any]:
+            probe = filelock.FileLock(coord_lock_path)
+            try:
+                probe.acquire(timeout=0)
+            except filelock.Timeout:
+                coord_locked_during_list.append(True)
+            else:
+                probe.release()
+                coord_locked_during_list.append(False)
+            return super().list(**kwargs)
+
+    client = FakeClient(_LockCheckingContainers())
+    service = make_service(tmp_path, client=client, owner_id=owner_id)
+    with service:
+        pass
+    assert coord_locked_during_list == [True, True]
+
+    ctrl_file = tmp_path / "ctrl"
+    ctrl_file.write_text(owner_id, encoding="utf-8")
+    runtime = MagicMock(spec=ContainerRuntimeConfig)
+    runtime.create_client.return_value = client
+    _cleanup_session_containers(make_finishing_session(tmp_path, runtime), ctrl_file)
+    runtime.create_client.assert_not_called()
+
+    _COMPLETED_SESSION_RUNS.clear()
+    _cleanup_session_containers(make_finishing_session(tmp_path, runtime), ctrl_file)
+    assert coord_locked_during_list == [True, True, True]
+    assert runtime.create_client.call_count == 1
+
+    def _boom_list(**_kwargs: Any) -> list[Any]:
+        msg = "daemon down"
+        raise RuntimeError(msg)
+
+    failing_containers = FakeContainers()
+    monkeypatch.setattr(failing_containers, "list", _boom_list)
+    failing_service = make_service(tmp_path, client=FakeClient(failing_containers), owner_id="leak_owner")
+    with pytest.raises(RuntimeError, match="daemon down"), failing_service:
+        pass
+    assert failing_service._session_lease is None
+    assert failing_service._session_lease_path is None
+    assert has_active_owner_sessions("leak_owner") is False
+
+
+def test_register_plugins_normalization_dedup_and_ignore_missing() -> None:
+    """Verify register_plugins normalizes plugin names, skips duplicates, and handles ignore_missing."""
+    loaded: set[str] = {"pytest_databases.docker.already"}
+    imported: list[str] = []
+
+    def _has_plugin(name: str) -> bool:
+        return name in loaded
+
+    def _import_plugin(name: str) -> None:
+        if name.endswith("missing"):
+            msg = f"no module {name}"
+            raise ImportError(msg)
+        loaded.add(name)
+        imported.append(name)
+
+    config = MagicMock()
+    config.pluginmanager.has_plugin.side_effect = _has_plugin
+    config.pluginmanager.import_plugin.side_effect = _import_plugin
+
+    registered = register_plugins(
+        config,
+        "postgres",
+        "docker",
+        "embedded",
+        "docker.redis",
+        "embedded.postgres",
+        "pytest_databases.docker.mysql",
+        "already",
+        "postgres",
+        "missing",
+        ignore_missing=True,
+    )
+    assert registered == (
+        "pytest_databases.docker.postgres",
+        "pytest_databases.docker",
+        "pytest_databases.embedded",
+        "pytest_databases.docker.redis",
+        "pytest_databases.embedded.postgres",
+        "pytest_databases.docker.mysql",
+    )
+    assert imported == list(registered)
+
+    with pytest.raises(ImportError):
+        register_plugins(config, "missing", ignore_missing=False)
+
+
+def test_skip_unavailable_runtime_options_and_fixture(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --skip-unavailable-runtime, ini option, env var, and container_runtime fixture skip behavior."""
+    monkeypatch.delenv(SKIP_UNAVAILABLE_RUNTIME_ENV, raising=False)
+    default_cfg = pytester.parseconfig()
+    assert should_skip_unavailable_runtime(default_cfg) is False
+
+    cli_cfg = pytester.parseconfig("--skip-unavailable-runtime")
+    assert should_skip_unavailable_runtime(cli_cfg) is True
+
+    monkeypatch.setenv(SKIP_UNAVAILABLE_RUNTIME_ENV, "1")
+    assert should_skip_unavailable_runtime(default_cfg) is True
+    monkeypatch.delenv(SKIP_UNAVAILABLE_RUNTIME_ENV, raising=False)
+
+    pytester.makeini("[pytest]\nskip_unavailable_runtime = true\n")
+    ini_cfg = pytester.parseconfig()
+    assert should_skip_unavailable_runtime(ini_cfg) is True
+
+    def _fail_runtime(*_a: object, **_kw: object) -> ContainerRuntimeConfig:
+        msg = "no docker"
+        raise RuntimeResolutionError(msg)
+
+    monkeypatch.setattr("pytest_databases._service.resolve_container_runtime", _fail_runtime)
+    req_skip = MagicMock(config=cli_cfg)
+    with pytest.raises(pytest.skip.Exception, match="no docker"):
+        unwrap_fixture(container_runtime)(req_skip)
+
+    req_fail = MagicMock(config=default_cfg)
+    with pytest.raises(RuntimeResolutionError, match="no docker"):
+        unwrap_fixture(container_runtime)(req_fail)
+
+
+def test_container_service_standalone_and_public_exports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ContainerService.standalone lifecycle, temp dir cleanup, and top-level public exports."""
+    assert "register_plugins" in pytest_databases.__all__
+    assert "resolve_postgres_backend" in pytest_databases.__all__
+    assert "should_skip_unavailable_runtime" in pytest_databases.__all__
+
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "locks"))
+    client = FakeClient()
+    runtime = MagicMock(spec=ContainerRuntimeConfig)
+    runtime.create_client.return_value = client
+
+    with ContainerService.standalone(runtime=runtime, namespace="cli-run") as service:
+        managed_tmp = service.temp_dir
+        assert managed_tmp.is_dir()
+        assert service.owner_id.endswith("_cli_run")
+        assert service._session is None
+
+    assert not managed_tmp.exists()
+    assert client.close_calls == 1

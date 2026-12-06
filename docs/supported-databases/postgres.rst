@@ -43,7 +43,7 @@ Portable Suites Across Docker and Embedded Backends
 ---------------------------------------------------
 
 Use ``postgres_any_service`` typed as :class:`~pytest_databases.PostgresServiceProtocol` (with :data:`~pytest_databases.PostgresBackend`)
-to share tests seamlessly between containerized PostgreSQL and :doc:`embedded_postgres`:
+to share tests between containerized PostgreSQL and :doc:`embedded_postgres`:
 
 .. code-block:: python
 
@@ -256,7 +256,7 @@ PostgreSQL services can be configured using environment variables:
 * ``POSTGRES_STARTUP_TIMEOUT`` / ``ALLOYDB_OMNI_STARTUP_TIMEOUT``: Readiness timeouts in seconds for PostgreSQL (``60``) and AlloyDB Omni (``90``)
 * ``ALLOYDB_OMNI_SHM_SIZE`` / ``ALLOYDB_OMNI_COMMAND`` / ``ALLOYDB_OMNI_LEGACY_COMMAND``: Shared memory size (``"512m"``) and postmaster command overrides for AlloyDB Omni
 * ``PYTEST_DATABASES_POSTGRES_BACKEND``: Default backend selector for ``postgres_any_service`` (``"docker"`` or ``"embedded"``)
-* ``POSTGRES_PORT`` / ``POSTGRES_NN_PORT`` / ``PGVECTOR_PORT`` / ``PGVECTOR_NN_PORT`` / ``PARADEDB_PORT`` / ``PARADEDB_NN_PORT`` / ``ALLOYDB_OMNI_PORT`` / ``ALLOYDB_OMNI_NN_PORT``: Pin a specific host-side port for the matching service fixture. When unset, Docker picks a random free port (the default). See GitHub issue #131.
+* ``POSTGRES_PORT`` / ``POSTGRES_NN_PORT`` / ``PGVECTOR_PORT`` / ``PGVECTOR_NN_PORT`` / ``PARADEDB_PORT`` / ``PARADEDB_NN_PORT`` / ``ALLOYDB_OMNI_PORT`` / ``ALLOYDB_OMNI_NN_PORT``: Pin a specific host-side port for the matching service fixture. When unset, the container runtime allocates a free ephemeral port.
 
 Service API
 -----------

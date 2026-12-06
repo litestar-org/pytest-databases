@@ -310,6 +310,31 @@ def test_cockroachdb_service_dsn_and_connection_config(
     assert service.connection_config == expected_config
 
 
+def test_cockroachdb_service_url() -> None:
+    """Verify ``CockroachDBService.url`` merges or omits ``driver_opts`` and customizes scheme/query."""
+    service = CockroachDBService(
+        host="127.0.0.1",
+        port=26257,
+        container=MagicMock(),
+        database="appdb",
+        driver_opts={"sslmode": "disable"},
+        user="root",
+    )
+    assert service.url() == "postgresql://root@127.0.0.1:26257/appdb?sslmode=disable"
+    assert (
+        service.url("cockroachdb+psycopg", query={"application_name": "suite"})
+        == "cockroachdb+psycopg://root@127.0.0.1:26257/appdb?sslmode=disable&application_name=suite"
+    )
+    assert (
+        service.url("postgresql+asyncpg", include_driver_opts=False)
+        == "postgresql+asyncpg://root@127.0.0.1:26257/appdb"
+    )
+    assert (
+        service.url("postgresql+asyncpg", include_driver_opts=False, query={"ssl": "disable"})
+        == "postgresql+asyncpg://root@127.0.0.1:26257/appdb?ssl=disable"
+    )
+
+
 @pytest.mark.parametrize(
     ("sql", "database_override", "expected_db_flag"),
     [

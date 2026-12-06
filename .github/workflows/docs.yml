@@ -14,7 +14,7 @@ permissions:
 jobs:
   build_and_deploy:
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -36,7 +36,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --frozen --all-extras --dev
+        run: uv sync --frozen --no-dev --group doc
 
       - name: Build Release Documentation
         run: uv run scripts/build_docs.py dist/docs

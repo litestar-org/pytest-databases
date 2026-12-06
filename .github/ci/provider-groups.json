@@ -50,27 +50,34 @@
     "tests/test_cloudflare.py::test_plugin_imports_without_cloudflare_clients",
     "tests/test_cockroachdb.py::test_plugin_imports_without_psycopg",
     "tests/test_db2.py::test_plugin_imports_without_db2_clients",
+    "tests/test_dolt.py::test_plugin_imports_without_dolt",
     "tests/test_doltgres.py::test_plugin_imports_without_psycopg",
     "tests/test_elasticsearch.py::test_plugin_imports_without_elasticsearch_clients",
     "tests/test_floci.py::test_plugin_imports_without_cloud_sdks",
     "tests/test_gizmosql.py::test_plugin_imports_without_adbc_driver_flightsql",
     "tests/test_hardcharger.py::test_plugin_imports_without_adbc_driver_hardcharger",
     "tests/test_localstack.py::test_plugin_imports_without_aws_clients",
+    "tests/test_mariadb.py::test_plugin_imports_without_mariadb",
+    "tests/test_minio.py::test_plugin_imports_without_minio",
     "tests/test_mongodb.py::test_plugin_imports_without_pymongo",
     "tests/test_mssql.py::test_plugin_imports_without_pymssql",
+    "tests/test_mysql.py::test_plugin_imports_without_mysql",
     "tests/test_oracle.py::test_plugin_imports_without_oracledb",
+    "tests/test_pgbouncer.py::test_plugin_imports_without_pgbouncer",
     "tests/test_postgres.py::test_plugin_imports_without_psycopg",
     "tests/test_embedded_postgres.py::test_plugin_imports_without_pgembed",
     "tests/test_pubsub.py::test_plugin_imports_without_google_cloud_pubsub",
     "tests/test_rabbitmq.py::test_plugin_imports_without_amqp_clients",
     "tests/test_redis.py::test_plugin_imports_without_redis",
     "tests/test_redpanda.py::test_plugin_imports_without_kafka_clients",
+    "tests/test_rustfs.py::test_plugin_imports_without_rustfs",
     "tests/test_snowflake.py::test_plugin_imports_without_snowflake_clients",
     "tests/test_spanner.py::test_plugin_imports_without_google_cloud_spanner",
     "tests/test_sqlanywhere.py::test_plugin_imports_without_sqlanydb",
     "tests/test_sybase.py::test_plugin_imports_without_sybase_clients",
     "tests/test_teradata.py::test_plugin_imports_without_teradata_clients",
-    "tests/test_valkey.py::test_plugin_imports_without_valkey"
+    "tests/test_valkey.py::test_plugin_imports_without_valkey",
+    "tests/test_yugabyte.py::test_plugin_imports_without_yugabyte"
   ],
   "providers": {
     "azure_blob": {
@@ -229,6 +236,12 @@
         "container-registry.oracle.com/database/adb-free:latest-26ai"
       ],
       "docs_globs": ["docs/supported-databases/oracle.rst"]
+    },
+    "pgbouncer": {
+      "source_globs": ["src/pytest_databases/docker/pgbouncer.py"],
+      "test_paths": ["tests/test_pgbouncer.py"],
+      "images": ["edoburu/pgbouncer:v1.26.0-p0", "postgres:18"],
+      "docs_globs": ["docs/supported-databases/pgbouncer.rst"]
     },
     "postgres": {
       "source_globs": [

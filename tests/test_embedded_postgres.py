@@ -149,6 +149,11 @@ def test_embedded_postgres_service_properties(tmp_path: Path) -> None:
 
     assert service.dsn == "dbname=app user=postgres host=127.0.0.1 port=5433"
     assert service.connection_config == {"host": "127.0.0.1", "port": 5433, "user": "postgres", "database": "app"}
+    assert service.uri == "postgresql://postgres@127.0.0.1:5433/app"
+    assert (
+        service.url("postgresql+psycopg", query={"application_name": "suite"})
+        == "postgresql+psycopg://postgres@127.0.0.1:5433/app?application_name=suite"
+    )
 
 
 def test_embedded_postgres_database_default() -> None:

@@ -27,11 +27,21 @@ from pytest_databases.docker.rustfs import (
 )
 from pytest_databases.helpers import build_bucket_request, create_s3_bucket, derive_signing_key
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
     from pathlib import Path
+
+
+def test_plugin_imports_without_rustfs(pytester: pytest.Pytester) -> None:
+    """Verify the RustFS plugin imports cleanly without optional S3 client libraries."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.rustfs",
+        ("minio", "boto3", "botocore", "s3fs", "obstore"),
+        expected_attrs=("RustfsService", "rustfs_service"),
+    )
 
 
 def test_default_credentials_and_image_are_configured() -> None:
@@ -107,6 +117,21 @@ def test_rustfs_service_endpoint_url(secure: bool, expected: str) -> None:
         secure=secure,
     )
     assert service.endpoint_url == expected
+    assert service.fsspec_kwargs == {
+        "endpoint_url": expected,
+        "key": "key",
+        "secret": "secret",
+        "use_ssl": secure,
+        "client_kwargs": {"endpoint_url": expected, "verify": False},
+        "config_kwargs": {"s3": {"addressing_style": "path"}},
+    }
+    assert service.obstore_kwargs == {
+        "aws_endpoint": expected,
+        "aws_access_key_id": "key",
+        "aws_secret_access_key": "secret",
+        "aws_virtual_hosted_style_request": False,
+        "client_options": {"allow_http": not secure},
+    }
 
 
 def test_derive_signing_key_matches_aws_reference_vector() -> None:
@@ -294,7 +319,7 @@ def test_create_s3_bucket_retries_transient_503(monkeypatch: pytest.MonkeyPatch)
         "pytest_databases.helpers.send_http_request",
         MagicMock(return_value=(503, {}, b"Service not ready: waiting for storage_quorum")),
     )
-    times = iter([0.0, 0.1, 6.0])
+    times = iter([0.0, 0.1, 0.2, 6.0])
     monkeypatch.setattr("pytest_databases.helpers.time.monotonic", lambda: next(times))
     with pytest.raises(RuntimeError, match="HTTP 503 - Service not ready: waiting for storage_quorum"):
         create_s3_bucket("http://127.0.0.1:9000", "b", access_key="a", secret_key="s", timeout=5)
@@ -493,10 +518,12 @@ def test_provide_rustfs_service_readiness_and_xdist(
 
     docker_service = MagicMock()
     captured_name: list[str] = []
+    captured_tmpfs: list[object] = []
 
     @contextmanager
     def fake_run(**kwargs: object) -> Generator[ServiceContainer, None, None]:
         captured_name.append(str(kwargs["name"]))
+        captured_tmpfs.append(kwargs["tmpfs"])
         svc = ServiceContainer(host="127.0.0.1", port=port, container=MagicMock())
         unreachable_svc = ServiceContainer(host="127.0.0.1", port=closed_port, container=MagicMock())
         check = kwargs["check"]
@@ -508,6 +535,7 @@ def test_provide_rustfs_service_readiness_and_xdist(
 
     docker_service.run.side_effect = fake_run
 
+    tmpfs_spec = {"/data": "size=64m"} if secure else None
     try:
         with provide_rustfs_service(
             docker_service,
@@ -516,9 +544,11 @@ def test_provide_rustfs_service_readiness_and_xdist(
             secure=secure,
             default_bucket_name="pytest-databases",
             isolation_level=isolation_level,  # type: ignore[arg-type]
+            tmpfs=tmpfs_spec,
         ) as service:
             assert service.endpoint_url == f"{expected_scheme}://127.0.0.1:{port}"
             assert captured_name == [expected_name]
+            assert captured_tmpfs == [tmpfs_spec]
     finally:
         server.shutdown()
         server.server_close()

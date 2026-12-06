@@ -389,23 +389,25 @@ def test_two(
 
 
 @pytest.mark.parametrize(
-    ("isolation_level", "worker_num", "expected_account", "expected_name"),
+    ("isolation_level", "worker_num", "worker_count", "expected_account", "expected_name"),
     [
-        ("database", None, DEFAULT_ACCOUNT_NAME, "azurite-blob"),
-        ("database", 1, "test_account_1", "azurite-blob"),
-        ("server", 1, DEFAULT_ACCOUNT_NAME, "azurite-blob_1"),
+        ("database", None, 0, DEFAULT_ACCOUNT_NAME, "azurite-blob"),
+        ("database", 1, 2, "test_account_1", "azurite-blob"),
+        ("database", 2, 0, "test_account_2", "azurite-blob"),
+        ("server", 1, 2, DEFAULT_ACCOUNT_NAME, "azurite-blob_1"),
     ],
 )
 def test_provide_azure_blob_service_xdist_and_readiness(
     monkeypatch: pytest.MonkeyPatch,
     isolation_level: str,
     worker_num: int | None,
+    worker_count: int,
     expected_account: str,
     expected_name: str,
 ) -> None:
-    """Verify provide_azure_blob_service readiness checks and xdist container naming."""
+    """Verify provide_azure_blob_service readiness checks, worker-count fallback, and xdist container naming."""
     monkeypatch.setattr("pytest_databases.docker.azure_blob.get_xdist_worker_num", lambda: worker_num)
-    monkeypatch.setattr("pytest_databases.docker.azure_blob.get_xdist_worker_count", lambda: 2)
+    monkeypatch.setattr("pytest_databases.docker.azure_blob.get_xdist_worker_count", lambda: worker_count)
     ensured_containers: list[str] = []
 
     def fake_ensure_container(**kwargs: Any) -> bool:
@@ -454,18 +456,17 @@ def test_azure_blob_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     @pytest.fixture(autouse=True, scope="session")
     def mock_ensure():
-        orig = ab_mod.ensure_azurite_container
-        ab_mod.ensure_azurite_container = lambda **kw: True
         fake_sync = MagicMock()
         fake_async = MagicMock()
         fake_client = AsyncMock()
         fake_async.ContainerClient.from_connection_string.return_value = fake_client
-        sys.modules["azure"] = MagicMock()
-        sys.modules["azure.storage"] = MagicMock()
-        sys.modules["azure.storage.blob"] = fake_sync
-        sys.modules["azure.storage.blob.aio"] = fake_async
-        yield
-        ab_mod.ensure_azurite_container = orig
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ab_mod, "ensure_azurite_container", lambda **kw: True)
+            mp.setitem(sys.modules, "azure", MagicMock())
+            mp.setitem(sys.modules, "azure.storage", MagicMock())
+            mp.setitem(sys.modules, "azure.storage.blob", fake_sync)
+            mp.setitem(sys.modules, "azure.storage.blob.aio", fake_async)
+            yield
 
     @pytest.fixture(scope="session")
     def docker_service():
@@ -505,3 +506,27 @@ def test_azure_blob_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)
+
+
+def test_azure_blob_service_storage_kwargs() -> None:
+    """Verify AzureBlobService exposes clientless fsspec_kwargs and obstore_kwargs."""
+    service = AzureBlobService(
+        host="127.0.0.1",
+        port=10000,
+        container=MagicMock(),
+        connection_string="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;",
+        account_url="http://127.0.0.1:10000/devstoreaccount1",
+        account_key=DEFAULT_ACCOUNT_KEY,
+        account_name=DEFAULT_ACCOUNT_NAME,
+    )
+    assert service.fsspec_kwargs == {
+        "account_name": DEFAULT_ACCOUNT_NAME,
+        "account_key": DEFAULT_ACCOUNT_KEY,
+        "connection_string": service.connection_string,
+    }
+    assert service.obstore_kwargs == {
+        "account_name": DEFAULT_ACCOUNT_NAME,
+        "account_key": DEFAULT_ACCOUNT_KEY,
+        "endpoint": "http://127.0.0.1:10000/devstoreaccount1",
+        "client_options": {"allow_http": True},
+    }

@@ -15,6 +15,7 @@ import pytest
 from docker.errors import APIError, NotFound
 
 from pytest_databases.helpers import (
+    build_service_url,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
@@ -44,6 +45,7 @@ __all__ = (
     "mariadb_123_service",
     "mariadb_130_service",
     "mariadb_database",
+    "mariadb_image",
     "mariadb_password",
     "mariadb_port",
     "mariadb_root_password",
@@ -61,6 +63,47 @@ class MariaDBService(ServiceContainer):
     db: str
     user: str
     password: str
+
+    @property
+    def database(self) -> str:
+        """Target database name (alias for ``db``)."""
+        return self.db
+
+    @property
+    def connection_config(self) -> dict[str, Any]:
+        """Driver keyword arguments (``host``, ``port``, ``user``, ``password``, ``database``)."""
+        return {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "password": self.password,
+            "database": self.db,
+        }
+
+    @property
+    def uri(self) -> str:
+        """Standard ``mysql://`` connection URI for this service."""
+        return self.url()
+
+    def url(self, scheme: str = "mysql", *, query: Mapping[str, str] | None = None) -> str:
+        """Format a MariaDB connection URL with a customizable driver scheme and optional query parameters.
+
+        Args:
+            scheme: URL scheme (for example ``"mysql"``, ``"mariadb+mariadbconnector"``, or ``"mysql+pymysql"``).
+            query: Optional query string parameters appended to the URL.
+
+        Returns:
+            Formatted connection URL.
+        """
+        return build_service_url(
+            scheme,
+            self.host,
+            self.port,
+            user=self.user,
+            password=self.password or None,
+            path=self.db,
+            query=query,
+        )
 
     def exec_sql(
         self,
@@ -137,11 +180,16 @@ def provide_mariadb_service(
     host_port: int | None = None,
     command: str | Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
+    tmpfs: dict[str, str] | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
     timeout: int = 120,
     pause: float = 1.0,
 ) -> Generator[MariaDBService, None, None]:
     """Start and manage a MariaDB container service with ``performance_schema`` enabled by default.
+
+    Effective root and application credentials are derived from the merged container environment when
+    ``env`` overrides ``MARIADB_ROOT_PASSWORD``, ``MARIADB_USER``, or ``MARIADB_PASSWORD``. When the
+    effective user is ``"root"``, the root password is used for both login verification and the yielded service.
 
     Yields:
         Active :class:`MariaDBService` instance bound to ``database`` (or ``<database>_<worker>`` under xdist).
@@ -155,9 +203,24 @@ def provide_mariadb_service(
         msg = "MariaDB user must be non-empty."
         raise ValueError(msg)
     resolved_name, db_name = _resolve_mariadb_targets(name, base_db, isolation_level)
+    container_env = _build_mariadb_env(
+        user=user,
+        password=password,
+        root_password=root_password,
+        database=base_db,
+        extra_env=env,
+    )
+    effective_root_password = container_env.get("MARIADB_ROOT_PASSWORD", root_password)
+    effective_user = container_env.get("MARIADB_USER", user)
+    if not effective_user:
+        msg = "MariaDB user must be non-empty."
+        raise ValueError(msg)
+    effective_password = (
+        effective_root_password if effective_user == "root" else container_env.get("MARIADB_PASSWORD", password)
+    )
 
     def check(_service: ServiceContainer) -> bool:
-        code, _ = exec_mariadb(_service.container, "SELECT 1", user="root", password=root_password)
+        code, _ = exec_mariadb(_service.container, "SELECT 1", user="root", password=effective_root_password)
         return code == 0 and tcp_port_open(_service.host, _service.port)
 
     with docker_service.run(
@@ -166,32 +229,27 @@ def provide_mariadb_service(
         container_port=3306,
         name=resolved_name,
         command=_build_mariadb_command(command),
-        env=_build_mariadb_env(
-            user=user,
-            password=password,
-            root_password=root_password,
-            database=base_db,
-            extra_env=env,
-        ),
+        env=container_env,
         timeout=timeout,
         pause=pause,
         transient=isolation_level == "server",
         host_port=host_port,
+        tmpfs=tmpfs,
     ) as service:
         lock_path = _resolve_db_init_lock_path(docker_service, service.container)
         _provision_mariadb_database(
             service.container,
             fixture_name=resolved_name,
             db_name=db_name,
-            user=user,
-            password=password,
-            root_password=root_password,
+            user=effective_user,
+            password=effective_password,
+            root_password=effective_root_password,
             lock_path=lock_path,
         )
         _apply_mariadb_init_sql(
             service.container,
             db_name=db_name,
-            root_password=root_password,
+            root_password=effective_root_password,
             init_sql=init_sql,
             lock_dir=docker_service.temp_dir,
         )
@@ -200,8 +258,8 @@ def provide_mariadb_service(
             port=service.port,
             container=service.container,
             db=db_name,
-            user=user,
-            password=password,
+            user=effective_user,
+            password=effective_password,
         )
 
 
@@ -233,6 +291,18 @@ def mariadb_root_password() -> str:
 def mariadb_database() -> str:
     """Return the MariaDB database name."""
     return os.getenv("MARIADB_DATABASE", "db")
+
+
+@pytest.fixture(scope="session")
+def mariadb_image() -> str:
+    """Return the default MariaDB container image from ``MARIADB_IMAGE`` or ``MARIADB_VERSION``."""
+    explicit = os.getenv("MARIADB_IMAGE", "").strip()
+    if explicit:
+        return explicit
+    version = os.getenv("MARIADB_VERSION", "").strip()
+    if version:
+        return f"mariadb:{version}"
+    return "mariadb:11.4"
 
 
 @pytest.fixture(scope="session")
@@ -312,9 +382,33 @@ mariadb_130_service = _make_mariadb_service_fixture(
 
 
 @pytest.fixture(autouse=False, scope="session")
-def mariadb_service(mariadb_114_service: MariaDBService) -> MariaDBService:
-    """Provide the default MariaDB container service."""
-    return mariadb_114_service
+def mariadb_service(
+    docker_service: DockerService,
+    xdist_mariadb_isolation_level: XdistIsolationLevel,
+    mariadb_image: str,
+    mariadb_user: str,
+    mariadb_password: str,
+    mariadb_root_password: str,
+    mariadb_database: str,
+    mariadb_port: int | None,
+) -> Generator[MariaDBService, None, None]:
+    """Provide the default MariaDB container service.
+
+    Yields:
+        Active :class:`MariaDBService` instance.
+    """
+    with provide_mariadb_service(
+        docker_service=docker_service,
+        image=mariadb_image,
+        name="mariadb",
+        isolation_level=xdist_mariadb_isolation_level,
+        user=mariadb_user,
+        password=mariadb_password,
+        root_password=mariadb_root_password,
+        database=mariadb_database,
+        host_port=mariadb_port,
+    ) as service:
+        yield service
 
 
 def _validate_mariadb_identifier(name: str) -> str:

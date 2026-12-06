@@ -115,7 +115,9 @@ def test_provide_gizmosql_service_container_per_worker(
         pytest.param(1, b"4242\n", False, id="non-zero-exit"),
     ],
 )
-def test_provide_gizmosql_service_readiness_matches_exact_value(exit_code: int, output: bytes, expected: bool) -> None:
+def test_provide_gizmosql_service_readiness_matches_exact_value(
+    monkeypatch: pytest.MonkeyPatch, exit_code: int, output: bytes, expected: bool
+) -> None:
     container = MagicMock()
     container.exec_run.return_value = MagicMock(exit_code=exit_code, output=output)
     docker_service = MagicMock()
@@ -132,7 +134,12 @@ def test_provide_gizmosql_service_readiness_matches_exact_value(exit_code: int, 
         password="p",
         backend="duckdb",
     ) as svc:
-        assert docker_service.run.call_args.kwargs["check"](svc) is expected
+        check = docker_service.run.call_args.kwargs["check"]
+        monkeypatch.setattr("pytest_databases.docker.gizmosql.tcp_port_open", lambda _host, _port: False)
+        assert check(svc) is False
+        container.exec_run.assert_not_called()
+        monkeypatch.setattr("pytest_databases.docker.gizmosql.tcp_port_open", lambda _host, _port: True)
+        assert check(svc) is expected
     command = container.exec_run.call_args.args[0]
     assert command[command.index("--command") + 1] == "SELECT 4242 AS probe"
 

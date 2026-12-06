@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 import pytest
-from docker.errors import APIError
+from docker.errors import APIError, NotFound
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num
+from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -192,15 +192,17 @@ def _exec(container: Container, *args: str) -> tuple[int, bytes]:
 
 
 def _rabbitmq_responsive(service: ServiceContainer) -> bool:
-    """Verify RabbitMQ is running and listening on the internal AMQP port 5672.
+    """Verify RabbitMQ is running, listening on AMQP port 5672, and reachable on the mapped host port.
 
     Returns:
-        True when RabbitMQ is running and listening on port 5672.
+        True when RabbitMQ is running, listening on port 5672, and accepts TCP connections on the host port.
     """
+    if not tcp_port_open(service.host, service.port):
+        return False
     try:
         running_code, _ = _exec(service.container, "rabbitmq-diagnostics", "-q", "check_running")
         listener_code, _ = _exec(service.container, "rabbitmq-diagnostics", "-q", "check_port_listener", "5672")
-    except APIError:
+    except (APIError, NotFound):
         return False
     return running_code == 0 and listener_code == 0
 

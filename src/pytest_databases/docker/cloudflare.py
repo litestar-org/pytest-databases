@@ -512,12 +512,15 @@ def _is_cloudflare_ready(service: ServiceContainer) -> bool:
 
 def _missing_resources(service: CloudflareService) -> list[str]:
     """Return the service resources the running emulator does not bind, as ``"<kind> '<name>'"`` strings."""
-    kv = _result(http_get_json(f"{service.api_base_url}/storage/kv/namespaces")) or []
-    r2 = _result(http_get_json(f"{service.api_base_url}/r2/buckets")) or {}
-    d1 = _result(http_get_json(f"{service.api_base_url}/d1/database")) or []
-    bound_kv = {item.get("id") for item in kv}
-    bound_r2 = {item.get("name") for item in r2.get("buckets", [])}
-    bound_d1 = {item.get("uuid") for item in d1}
+    raw_kv = _result(http_get_json(f"{service.api_base_url}/storage/kv/namespaces"))
+    raw_r2 = _result(http_get_json(f"{service.api_base_url}/r2/buckets"))
+    raw_d1 = _result(http_get_json(f"{service.api_base_url}/d1/database"))
+    kv = raw_kv if isinstance(raw_kv, list) else []
+    r2_buckets = raw_r2.get("buckets", []) if isinstance(raw_r2, dict) else []
+    d1 = raw_d1 if isinstance(raw_d1, list) else []
+    bound_kv = {item.get("id") for item in kv if isinstance(item, dict)}
+    bound_r2 = {item.get("name") for item in r2_buckets if isinstance(item, dict)}
+    bound_d1 = {item.get("uuid") for item in d1 if isinstance(item, dict)}
     return [
         *(f"KV namespace {name!r}" for name in service.kv_namespaces if name not in bound_kv),
         *(f"R2 bucket {name!r}" for name in service.r2_buckets if name not in bound_r2),
@@ -525,7 +528,7 @@ def _missing_resources(service: CloudflareService) -> list[str]:
     ]
 
 
-def _result(envelope: Any) -> Any:
+def _result(envelope: object) -> object:
     """Return the ``result`` of a successful v4 envelope, or None."""
     if isinstance(envelope, dict) and envelope.get("success") is True:
         return envelope.get("result")
@@ -539,7 +542,7 @@ def _require_resource(kind: str, name: str, configured: tuple[str, ...]) -> None
         raise ValueError(msg)
 
 
-def _describe_errors(envelope: Any, body: bytes) -> str:
+def _describe_errors(envelope: object, body: bytes) -> str:
     """Return the ``errors`` messages of a v4 envelope, or the start of the raw body."""
     if isinstance(envelope, dict) and isinstance(envelope.get("errors"), list) and envelope["errors"]:
         return "; ".join(str(error.get("message", error)) for error in envelope["errors"] if isinstance(error, dict))

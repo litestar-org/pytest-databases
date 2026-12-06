@@ -25,18 +25,13 @@ and schema. ``SnowflakeService.connection_kwargs`` provides parameters for ``sno
 
 .. code-block:: python
 
-   from pytest_databases.docker.snowflake import (
-       SnowflakeService,
-       login_snowflake_emulator,
-       query_snowflake_emulator,
-   )
+   from pytest_databases.docker.snowflake import SnowflakeService
 
    pytest_plugins = ["pytest_databases.docker.snowflake"]
 
 
    def test_snowflake(snowflake_service: SnowflakeService) -> None:
-       token = login_snowflake_emulator(snowflake_service)
-       response = query_snowflake_emulator(snowflake_service, token, "SELECT 1")
+       response = snowflake_service.query("SELECT 1")
        assert response["success"] is True
        assert response["data"]["rowset"] == [["1"]]
        assert snowflake_service.connection_kwargs["protocol"] == "http"
