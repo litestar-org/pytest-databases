@@ -17,7 +17,7 @@ Ready-made database, cache, broker, storage, and cloud emulator fixtures for pyt
 
 </div>
 
-`pytest-databases` manages ephemeral database and emulator containers on **Docker** or **Podman** (plus local **Embedded PostgreSQL** with no container runtime). Service fixtures are clientless — no database driver is required in the base package — and return typed connection handles you pass straight to your own driver or ORM.
+`pytest-databases` manages ephemeral database and emulator containers on **Docker** or **Podman** (plus local **Embedded PostgreSQL**, **SQLite**, and **DuckDB** with no container runtime). Service fixtures are clientless — no database driver is required in the base package — and return typed connection handles you pass straight to your own driver or ORM.
 
 ## Installation
 
@@ -84,8 +84,8 @@ See the [Configuration Guide](https://litestar-org.github.io/pytest-databases/la
 
 | Category | Providers |
 | --- | --- |
-| **Relational SQL** | PostgreSQL (11–18, pgvector, ParadeDB, AlloyDB Omni, Embedded, Logical Replication, PgBouncer), MySQL, MariaDB, Dolt, Doltgres, Oracle (18c XE, 26ai Free, ADB-Free), SQL Server, IBM Db2, SAP ASE (Sybase), SAP SQL Anywhere |
-| **Distributed & Analytical** | CockroachDB, YugabyteDB, Google Cloud Spanner, Google BigQuery, Snowflake (Embucket), Teradata Vantage, GizmoSQL (Arrow Flight SQL), Hardcharger (DuckDB) |
+| **Relational SQL** | PostgreSQL (11–18, pgvector, ParadeDB, AlloyDB Omni, Embedded, Logical Replication, PgBouncer), SQLite (Embedded), MySQL, MariaDB, Dolt, Doltgres, Oracle (18c XE, 26ai Free, ADB-Free), SQL Server, IBM Db2, SAP ASE (Sybase), SAP SQL Anywhere |
+| **Distributed & Analytical** | CockroachDB, YugabyteDB, Google Cloud Spanner, Google BigQuery, Snowflake (Embucket), Teradata Vantage, GizmoSQL (Arrow Flight SQL), Hardcharger (DuckDB), DuckDB (Embedded) |
 | **Document, KV & Search** | MongoDB, Redis, Valkey, Dragonfly, KeyDB, Elasticsearch (7, 8, 9) |
 | **Storage, Messaging & Cloud** | MinIO, RustFS, Azure Blob Storage (Azurite), Redpanda, RabbitMQ, Google Cloud Pub/Sub, LocalStack / MiniStack, Floci (AWS, Azure, GCP, OCI), Cloudflare (KV, R2, D1) |
 

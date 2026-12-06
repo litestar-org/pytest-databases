@@ -52,6 +52,7 @@ keywords = [
   "flightsql",
   "teradata",
   "hardcharger",
+  "sqlite",
 ]
 # options under https://pypi.org/classifiers/
 classifiers = [
@@ -82,6 +83,7 @@ azure-storage = ["azure-storage-blob"]
 bigquery = ["google-cloud-bigquery"]
 cockroachdb = []
 dragonfly = ["redis"]
+duckdb = ["duckdb"]
 elasticsearch7 = []
 elasticsearch8 = []
 embedded-postgres = ["pgembed>=0.1.0; python_version >= '3.12'", "pgserver>=0.1.4; python_version < '3.12'"]
@@ -381,6 +383,7 @@ markers = [
   "oracle: Oracle Tests",
   "spanner: Google Cloud Spanner Tests",
   "duckdb: DuckDB Tests",
+  "sqlite: SQLite Tests",
   "mssql: Microsoft SQL Server Tests",
   "elasticsearch: Elasticsearch Tests",
   "gizmosql: GizmoSQL Tests",
