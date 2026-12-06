@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import functools
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -840,9 +841,16 @@ def _candidate_bin_dirs() -> list[Path]:
             module = importlib.import_module(module_name)
         except ImportError:
             continue
+        except OSError:
+            fallback_dir = _package_install_bin_dir(module_name.split(".", 1)[0])
+            if fallback_dir is not None and fallback_dir not in candidates:
+                candidates.append(fallback_dir)
+            continue
         bin_path = getattr(module, "POSTGRES_BIN_PATH", None)
         if bin_path is not None:
-            candidates.append(Path(bin_path))
+            candidate = Path(bin_path)
+            if candidate not in candidates:
+                candidates.append(candidate)
     which_postgres = shutil.which("postgres")
     if which_postgres is not None:
         candidates.append(Path(which_postgres).parent)
@@ -853,6 +861,28 @@ def _candidate_bin_dirs() -> list[Path]:
             matches = [path for path in root_path.glob(pattern) if path.is_dir()]
             candidates.extend(sorted(matches, key=_version_key, reverse=True))
     return candidates
+
+
+def _package_install_bin_dir(package_name: str) -> Path | None:
+    """Locate a bundled ``pginstall/bin`` directory without executing package import hooks.
+
+    Used when importing ``pgembed`` or ``pgserver`` fails with an ``OSError`` (for example,
+    ``platformdirs`` rejecting an unwritable runtime directory in a sandboxed container).
+
+    Returns:
+        The ``pginstall/bin`` directory if present on disk, otherwise ``None``.
+    """
+    try:
+        spec = importlib.util.find_spec(package_name)
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    for location in spec.submodule_search_locations:
+        bin_dir = Path(location) / "pginstall" / "bin"
+        if bin_dir.is_dir():
+            return bin_dir
+    return None
 
 
 def _pg_config_bin_dirs() -> list[Path]:

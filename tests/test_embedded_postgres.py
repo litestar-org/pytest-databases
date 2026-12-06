@@ -136,6 +136,30 @@ def test_resolve_postgres_binaries_missing_raises(isolated_discovery: dict[str, 
         resolve_postgres_binaries()
 
 
+def test_resolve_postgres_binaries_falls_back_on_import_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_discovery: dict[str, Any]
+) -> None:
+    """Verify an import-time ``OSError`` (such as ``platformdirs`` ``PermissionError``) falls back to package spec."""
+    pkg_root = tmp_path / "pgembed"
+    bin_dir = _make_bin_dir(pkg_root / "pginstall" / "bin", ("initdb", "postgres"))
+
+    def failing_import(name: str) -> Any:
+        if name.startswith("pgembed"):
+            msg = "runtime directory not writable"
+            raise PermissionError(msg)
+        raise ImportError(name)
+
+    def fake_find_spec(name: str) -> Any:
+        if name == "pgembed":
+            return SimpleNamespace(submodule_search_locations=[str(pkg_root)])
+        return None
+
+    monkeypatch.setattr(embedded_mod.importlib, "import_module", failing_import)
+    monkeypatch.setattr(embedded_mod.importlib.util, "find_spec", fake_find_spec)
+
+    assert resolve_postgres_binaries().postgres == bin_dir / "postgres"
+
+
 def test_embedded_postgres_service_properties(tmp_path: Path) -> None:
     """Verify ``dsn`` and ``connection_config`` carry no password (trust authentication)."""
     service = EmbeddedPostgresService(

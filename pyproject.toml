@@ -351,6 +351,7 @@ docstring-code-line-length = 60
   "PLR6301",
   "FA102",
   "PLC2701",
+  "shared-clock-mock",
 ]
 
 
