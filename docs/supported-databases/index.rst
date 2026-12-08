@@ -229,6 +229,11 @@ Object Storage, Messaging, and Cloud Emulators
      - ``cloudflare_service``
      - ``database``
      - :doc:`cloudflare`
+   * - Mailpit (SMTP)
+     - ``pytest_databases.docker.mailpit``
+     - ``mailpit_service`` / ``mailpit_inbox``
+     - ``server``
+     - :doc:`mailpit`
 
 .. toctree::
    :maxdepth: 1
@@ -269,3 +274,4 @@ Object Storage, Messaging, and Cloud Emulators
    localstack
    floci
    cloudflare
+   mailpit

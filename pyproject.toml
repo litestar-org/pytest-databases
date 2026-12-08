@@ -25,7 +25,7 @@ license = "MIT"
 name = "pytest-databases"
 readme = "README.md"
 requires-python = ">=3.11"
-version = "0.20.0"
+version = "0.21.0"
 #
 authors = [{ name = "Cody Fincher", email = "cody@litestar.dev" }]
 keywords = [
@@ -52,6 +52,7 @@ keywords = [
   "flightsql",
   "teradata",
   "hardcharger",
+  "mailpit",
   "sqlite",
 ]
 # options under https://pypi.org/classifiers/
@@ -145,7 +146,7 @@ test = [
 allow_dirty = true
 commit = false
 commit_args = "--no-verify"
-current_version = "0.20.0"
+current_version = "0.21.0"
 ignore_missing_files = false
 ignore_missing_version = false
 message = "chore(release): bump to `v{new_version}`"
@@ -388,6 +389,7 @@ markers = [
   "elasticsearch: Elasticsearch Tests",
   "gizmosql: GizmoSQL Tests",
   "hardcharger: Hardcharger Tests",
+  "mailpit: Mailpit Tests",
 ]
 testpaths = ["tests"]
 

@@ -2340,7 +2340,7 @@ wheels = [
 
 [[package]]
 name = "pytest-databases"
-version = "0.20.0"
+version = "0.21.0"
 source = { editable = "." }
 dependencies = [
     { name = "docker" },
