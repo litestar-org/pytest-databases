@@ -3,7 +3,7 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
-0.21.0 (unreleased)
+0.21.0 (2026-12-08)
 -------------------
 
 Added
@@ -15,7 +15,13 @@ Added
   ``get_message_headers()``, ``get_message_raw()``, ``delete_messages()``, ``clear()``, and ``wait_for_messages()``;
   ``provide_mailpit_service``, ``is_mailpit_ready``, ``mailpit_service``, function-scoped ``mailpit_inbox``,
   ``mailpit_image``, ``mailpit_smtp_port``, ``mailpit_http_port``, and ``xdist_mailpit_isolation_level`` defaulting to
-  ``"server"``; default image ``axllent/mailpit:latest``) (`gh-206 <https://github.com/litestar-org/pytest-databases/issues/206>`_).
+  ``"server"``; default image ``axllent/mailpit:latest``) (`#207 <https://github.com/litestar-org/pytest-databases/pull/207>`_,
+  `gh-206 <https://github.com/litestar-org/pytest-databases/issues/206>`_).
+
+Changed
+~~~~~~~
+
+* Bumped ``amannn/action-semantic-pull-request`` from ``6.1.2`` to ``6.1.4`` (`#202 <https://github.com/litestar-org/pytest-databases/pull/202>`_).
 
 0.20.0 (2026-12-06)
 -------------------
