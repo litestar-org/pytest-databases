@@ -3,6 +3,20 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+0.21.0 (unreleased)
+-------------------
+
+Added
+~~~~~
+
+* Clientless Mailpit SMTP and email testing container provider in ``pytest_databases.docker.mailpit``
+  (``MailpitService`` with ``smtp_port``, ``http_port``, ``smtp_url``, ``web_url``, ``api_url``, ``connection_config``,
+  and stdlib REST API helpers ``info()``, ``list_messages()``, ``search_messages()``, ``get_message()``,
+  ``get_message_headers()``, ``get_message_raw()``, ``delete_messages()``, ``clear()``, and ``wait_for_messages()``;
+  ``provide_mailpit_service``, ``is_mailpit_ready``, ``mailpit_service``, function-scoped ``mailpit_inbox``,
+  ``mailpit_image``, ``mailpit_smtp_port``, ``mailpit_http_port``, and ``xdist_mailpit_isolation_level`` defaulting to
+  ``"server"``; default image ``axllent/mailpit:latest``) (`gh-206 <https://github.com/litestar-org/pytest-databases/issues/206>`_).
+
 0.20.0 (2026-12-06)
 -------------------
 

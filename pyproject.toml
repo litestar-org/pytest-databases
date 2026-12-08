@@ -52,6 +52,7 @@ keywords = [
   "flightsql",
   "teradata",
   "hardcharger",
+  "mailpit",
   "sqlite",
 ]
 # options under https://pypi.org/classifiers/
@@ -388,6 +389,7 @@ markers = [
   "elasticsearch: Elasticsearch Tests",
   "gizmosql: GizmoSQL Tests",
   "hardcharger: Hardcharger Tests",
+  "mailpit: Mailpit Tests",
 ]
 testpaths = ["tests"]
 

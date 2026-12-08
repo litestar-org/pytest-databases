@@ -87,7 +87,7 @@ See the [Configuration Guide](https://litestar-org.github.io/pytest-databases/la
 | **Relational SQL** | PostgreSQL (11–18, pgvector, ParadeDB, AlloyDB Omni, Embedded, Logical Replication, PgBouncer), SQLite (Embedded), MySQL, MariaDB, Dolt, Doltgres, Oracle (18c XE, 26ai Free, ADB-Free), SQL Server, IBM Db2, SAP ASE (Sybase), SAP SQL Anywhere |
 | **Distributed & Analytical** | CockroachDB, YugabyteDB, Google Cloud Spanner, Google BigQuery, Snowflake (Embucket), Teradata Vantage, GizmoSQL (Arrow Flight SQL), Hardcharger (DuckDB), DuckDB (Embedded) |
 | **Document, KV & Search** | MongoDB, Redis, Valkey, Dragonfly, KeyDB, Elasticsearch (7, 8, 9) |
-| **Storage, Messaging & Cloud** | MinIO, RustFS, Azure Blob Storage (Azurite), Redpanda, RabbitMQ, Google Cloud Pub/Sub, LocalStack / MiniStack, Floci (AWS, Azure, GCP, OCI), Cloudflare (KV, R2, D1) |
+| **Storage, Messaging & Cloud** | MinIO, RustFS, Azure Blob Storage (Azurite), Redpanda, RabbitMQ, Google Cloud Pub/Sub, LocalStack / MiniStack, Floci (AWS, Azure, GCP, OCI), Cloudflare (KV, R2, D1), Mailpit (SMTP) |
 
 Browse fixture names, images, and usage examples in the [Supported Providers Documentation](https://litestar-org.github.io/pytest-databases/latest/supported-databases/index.html).
 
