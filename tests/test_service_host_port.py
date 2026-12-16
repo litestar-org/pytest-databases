@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 CONTAINER_IMAGE = "busybox:latest"
 CONTAINER_PORT = 1234
-COMMAND = f"sh -c 'nc -lk -p {CONTAINER_PORT}'"
+COMMAND = f"sh -c 'nc -lk -p {CONTAINER_PORT} -e true'"
 
 
 def _pick_free_port() -> int:
@@ -88,3 +88,36 @@ def test_host_port_pinned_conflict_raises(docker_service: DockerService) -> None
             pytest.fail("DockerService.run should have raised APIError for bound host port")
     finally:
         blocker.close()
+
+
+def test_network_alias_dns_resolution(docker_service: DockerService) -> None:
+    """Verify two containers on a session-owned network resolve creation-time DNS aliases."""
+    network_name = docker_service.ensure_network("alias-smoke")
+    with (
+        docker_service.run(
+            image=CONTAINER_IMAGE,
+            container_port=CONTAINER_PORT,
+            name="alias_smoke_server",
+            command=COMMAND,
+            check=_tcp_open,
+            timeout=15,
+            pause=0.2,
+            transient=True,
+            network=network_name,
+            network_aliases=["echo-peer"],
+        ) as server,
+        docker_service.run(
+            image=CONTAINER_IMAGE,
+            container_port=CONTAINER_PORT,
+            name="alias_smoke_client",
+            command=COMMAND,
+            check=_tcp_open,
+            timeout=15,
+            pause=0.2,
+            transient=True,
+            network=network_name,
+        ) as client,
+    ):
+        assert server.container_port == CONTAINER_PORT
+        exit_code, output = client.exec_command(["nc", "-z", "echo-peer", str(CONTAINER_PORT)])
+        assert exit_code == 0, output.decode("utf-8", errors="replace")

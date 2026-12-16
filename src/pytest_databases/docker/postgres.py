@@ -5,7 +5,9 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import math
 import os
+import re
 import shlex
 import tempfile
 import time
@@ -57,6 +59,7 @@ __all__ = (
     "DEFAULT_POSTGRES_STARTUP_TIMEOUT",
     "PGVECTOR_INIT_SQL",
     "ExternalPostgresService",
+    "PostgresReplicationService",
     "PostgresService",
     "PostgresServiceProtocol",
     "PostgresTemplateOptions",
@@ -161,6 +164,9 @@ __all__ = (
     "postgres_logical_service",
     "postgres_password",
     "postgres_port",
+    "postgres_replication_primary_port",
+    "postgres_replication_replica_port",
+    "postgres_replication_service",
     "postgres_service",
     "postgres_startup_timeout",
     "postgres_template_fingerprint_sources",
@@ -173,6 +179,7 @@ __all__ = (
     "provide_external_postgres_service",
     "provide_postgres_connection",
     "provide_postgres_logical_service",
+    "provide_postgres_replication_service",
     "provide_postgres_service",
     "xdist_postgres_isolation_level",
 )
@@ -217,6 +224,43 @@ ALLOYDB_OMNI_INIT_SQL: tuple[str, ...] = (
         "END $$;"
     ),
 )
+_NETWORK_ALIAS_UNSAFE = re.compile(r"[^a-z0-9-]+")
+_POSTGRES_REPLICA_RESERVED_ENV: frozenset[str] = frozenset({
+    "PGDATA",
+    "PGPASSWORD",
+    "POSTGRES_PRIMARY_HOST",
+    "POSTGRES_PRIMARY_PORT",
+    "POSTGRES_REPL_USER",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_DB",
+    "POSTGRES_HOST_AUTH_METHOD",
+})
+_POSTGRES_REPLICA_BOOTSTRAP_OUTER = (
+    'mkdir -p "$PGDATA" && '
+    'chmod 700 "$PGDATA" && '
+    'if [ "$(id -u)" = "0" ]; then '
+    'chown -R postgres:postgres "$PGDATA" && '
+    "if command -v gosu >/dev/null 2>&1; then "
+    'exec gosu postgres sh -eu -c "$1" pg-replica-inner; '
+    "elif command -v su-exec >/dev/null 2>&1; then "
+    'exec su-exec postgres sh -eu -c "$1" pg-replica-inner; '
+    "else "
+    'exec su -s /bin/sh postgres -c "$1"; '
+    "fi; "
+    "fi && "
+    'exec sh -eu -c "$1" pg-replica-inner'
+)
+_POSTGRES_REPLICA_BOOTSTRAP_INNER = (
+    "set -eu && "
+    'chmod 700 "$PGDATA" && '
+    'if [ ! -f "$PGDATA/PG_VERSION" ]; then '
+    'pg_basebackup -h "$POSTGRES_PRIMARY_HOST" -p "$POSTGRES_PRIMARY_PORT" '
+    '-U "$POSTGRES_REPL_USER" -D "$PGDATA" -Fp -Xs -R; '
+    "fi && "
+    "exec postgres -D \"$PGDATA\" -c hot_standby=on -c listen_addresses='*'"
+)
+
 PGVECTOR_INIT_SQL: tuple[str, ...] = (
     (
         "DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS vector; "
@@ -268,6 +312,53 @@ class PostgresService(ServiceContainer, PostgresTemplateSupport):
             sql=sql,
             tuples_only=tuples_only,
         )
+
+
+@dataclasses.dataclass
+class PostgresReplicationService:
+    """Primary and streaming-replica PostgreSQL container pair sharing an isolated network."""
+
+    primary: PostgresService
+    replica: PostgresService
+    network: str
+    replication_user: str
+    replication_password: str
+
+    def wait_for_sync(self, *, timeout: float = 15.0, pause: float = 0.1) -> None:
+        """Wait until ``replica`` replays all WAL generated on ``primary`` up to call time.
+
+        Args:
+            timeout: Maximum seconds to wait for replica WAL replay catch-up.
+            pause: Seconds to sleep between replica replay LSN polls.
+
+        Raises:
+            ValueError: If ``timeout`` or ``pause`` is not a positive finite number.
+            RuntimeError: If querying the WAL LSN on ``primary`` or ``replica`` fails.
+            TimeoutError: If ``replica`` does not catch up before ``timeout`` expires.
+        """
+        timeout_val = _validate_positive_finite(timeout, "timeout")
+        pause_val = _validate_positive_finite(pause, "pause")
+        exit_code, output = self.primary.exec_sql("SELECT pg_current_wal_lsn()", database="postgres", tuples_only=True)
+        lsn = output.decode(errors="replace").strip()
+        if exit_code != 0 or not lsn:
+            msg = f"Failed to read primary WAL LSN (exit {exit_code}): {lsn}"
+            raise RuntimeError(msg)
+        escaped_lsn = lsn.replace("'", "''")
+        check_sql = f"SELECT pg_last_wal_replay_lsn() >= '{escaped_lsn}'::pg_lsn"
+        deadline = time.monotonic() + timeout_val
+        while True:
+            replica_code, replica_out = self.replica.exec_sql(check_sql, database="postgres", tuples_only=True)
+            if replica_code != 0:
+                detail = replica_out.decode(errors="replace").strip()
+                msg = f"Failed to query replica WAL replay LSN (exit {replica_code}): {detail}"
+                raise RuntimeError(msg)
+            if replica_out.strip() == b"t":
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                msg = f"PostgreSQL replica did not replay WAL LSN {lsn} within {timeout_val}s."
+                raise TimeoutError(msg)
+            time.sleep(min(pause_val, deadline - now))
 
 
 @dataclasses.dataclass
@@ -487,6 +578,8 @@ def provide_postgres_service(
     volumes: dict[str, dict[str, str]] | list[str] | None = None,
     tmpfs: dict[str, str] | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
+    network: str | None = None,
+    network_aliases: Sequence[str] | None = None,
 ) -> Generator[PostgresService, None, None]:
     """Start and validate a PostgreSQL-compatible container service.
 
@@ -525,6 +618,8 @@ def provide_postgres_service(
         volumes=volumes,
         tmpfs=tmpfs,
         init_sql=init_sql,
+        network=network,
+        network_aliases=network_aliases,
     ) as service:
         yield service
 
@@ -600,6 +695,178 @@ def provide_postgres_logical_service(
         expected_readiness=b"logical",
     ) as service:
         yield service
+
+
+@contextmanager
+def provide_postgres_replication_service(
+    docker_service: DockerService,
+    image: str = "postgres:18",
+    name: str = "postgres-replication",
+    host: str = "127.0.0.1",
+    user: str = "postgres",
+    password: str = "super-secret",
+    xdist_postgres_isolate: PostgresXdistIsolationLevel = "database",
+    primary_host_port: int | None = None,
+    replica_host_port: int | None = None,
+    timeout: int = DEFAULT_POSTGRES_STARTUP_TIMEOUT,
+    pause: float = 0.5,
+    template: PostgresTemplateOptions | None = None,
+    *,
+    database: str = "pytest_databases",
+    replication_user: str = "replicator",
+    replication_password: str = "replicator-secret",
+    max_wal_senders: int = 8,
+    max_replication_slots: int = 8,
+    env: Mapping[str, str] | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
+    volumes: dict[str, dict[str, str]] | list[str] | None = None,
+    tmpfs: dict[str, str] | None = None,
+    init_sql: str | Path | Sequence[str | Path] | None = None,
+) -> Generator[PostgresReplicationService, None, None]:
+    """Start a PostgreSQL primary and streaming read-replica container pair on an isolated network.
+
+    Launches a primary container configured with ``wal_level=replica``, provisions the replication role and
+    ``pg_hba.conf`` entry once under a file lock, boots a streaming standby via ``pg_basebackup``, provisions
+    ``database`` (plus optional ``template`` or ``init_sql``) on the primary, and waits for WAL sync before
+    yielding.
+
+    Yields:
+        A configured :class:`PostgresReplicationService` instance.
+
+    Raises:
+        ValueError: If credentials, identifiers, WAL GUCs, timing options, or network aliases are invalid.
+    """
+    if not user:
+        msg = "PostgreSQL user must be non-empty."
+        raise ValueError(msg)
+    base_db = validate_identifier(database)
+    safe_repl_user = validate_identifier(replication_user)
+    if not replication_password:
+        msg = "PostgreSQL replication_password must be non-empty."
+        raise ValueError(msg)
+    if (
+        isinstance(max_wal_senders, bool)
+        or max_wal_senders <= 0
+        or isinstance(max_replication_slots, bool)
+        or max_replication_slots <= 0
+    ):
+        msg = "max_wal_senders and max_replication_slots must be positive integers."
+        raise ValueError(msg)
+    _validate_positive_finite(timeout, "timeout")
+    _validate_positive_finite(pause, "pause")
+
+    targets = _resolve_replication_targets(
+        name=name,
+        base_db=base_db,
+        isolate=xdist_postgres_isolate,
+        primary_host_port=primary_host_port,
+        replica_host_port=replica_host_port,
+    )
+    primary_env = _build_postgres_env(user=user, password=password, database=base_db, extra_env=env)
+    effective_user = primary_env.get("POSTGRES_USER", user)
+    if not effective_user:
+        msg = "PostgreSQL user must be non-empty."
+        raise ValueError(msg)
+    effective_password = primary_env.get("POSTGRES_PASSWORD", "")
+
+    network_name = docker_service.ensure_network(targets.network)
+    primary_command = [
+        "postgres",
+        "-c",
+        "wal_level=replica",
+        "-c",
+        f"max_wal_senders={max_wal_senders}",
+        "-c",
+        f"max_replication_slots={max_replication_slots}",
+        "-c",
+        "hot_standby=on",
+        "-c",
+        "listen_addresses=*",
+    ]
+    replica_env = _build_postgres_replica_env(
+        replication_password=replication_password,
+        primary_alias=targets.primary_alias,
+        replication_user=safe_repl_user,
+        extra_env=env,
+    )
+    primary_check = _build_postgres_replication_primary_check(effective_user, effective_password)
+    replica_check = _build_postgres_replication_replica_check(effective_user, effective_password)
+
+    with docker_service.run(
+        image=image,
+        check=primary_check,
+        container_host=host,
+        container_port=5432,
+        name=targets.primary_name,
+        command=primary_command,
+        env=primary_env,
+        timeout=timeout,
+        pause=pause,
+        transient=targets.transient,
+        host_port=targets.primary_host_port,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        volumes=volumes,
+        tmpfs=tmpfs,
+        network=network_name,
+        network_aliases=[targets.primary_alias],
+    ) as primary_raw:
+        _bootstrap_postgres_replication_primary(
+            primary_raw.container,
+            admin_user=effective_user,
+            admin_password=effective_password,
+            replication_user=safe_repl_user,
+            replication_password=replication_password,
+            lock_dir=docker_service.temp_dir,
+        )
+        with docker_service.run(
+            image=image,
+            check=replica_check,
+            container_host=host,
+            container_port=5432,
+            name=targets.replica_name,
+            entrypoint=["sh", "-eu", "-c"],
+            command=[_POSTGRES_REPLICA_BOOTSTRAP_OUTER, "pg-replica-bootstrap", _POSTGRES_REPLICA_BOOTSTRAP_INNER],
+            env=replica_env,
+            timeout=timeout,
+            pause=pause,
+            transient=targets.transient,
+            host_port=targets.replica_host_port,
+            shm_size=shm_size,
+            mem_limit=mem_limit,
+            volumes=volumes,
+            tmpfs=tmpfs,
+            network=network_name,
+            network_aliases=[targets.replica_alias],
+        ) as replica_raw:
+            primary = _initialize_postgres_container_database(
+                primary_raw,
+                user=effective_user,
+                password=effective_password,
+                db_name=targets.db_name,
+                isolate=xdist_postgres_isolate,
+                template=template,
+                init_sql=init_sql,
+            )
+            replica = PostgresService(
+                host=replica_raw.host,
+                port=replica_raw.port,
+                container=replica_raw.container,
+                container_port=replica_raw.container_port,
+                database=targets.db_name,
+                user=effective_user,
+                password=effective_password,
+            )
+            replication_service = PostgresReplicationService(
+                primary=primary,
+                replica=replica,
+                network=network_name,
+                replication_user=safe_repl_user,
+                replication_password=replication_password,
+            )
+            replication_service.wait_for_sync(timeout=timeout)
+            yield replication_service
 
 
 @contextmanager
@@ -1177,6 +1444,16 @@ postgres_logical_port = _make_port_fixture(
     "POSTGRES_LOGICAL_PORT",
     "Return an optional pinned host port for the logical-replication PostgreSQL container.",
 )
+postgres_replication_primary_port = _make_port_fixture(
+    "postgres_replication_primary_port",
+    "POSTGRES_REPLICATION_PRIMARY_PORT",
+    "Return an optional pinned host port for the primary container of postgres_replication_service.",
+)
+postgres_replication_replica_port = _make_port_fixture(
+    "postgres_replication_replica_port",
+    "POSTGRES_REPLICATION_REPLICA_PORT",
+    "Return an optional pinned host port for the replica container of postgres_replication_service.",
+)
 
 
 @pytest.fixture(autouse=False, scope="session")
@@ -1206,6 +1483,42 @@ def postgres_logical_service(
         password=postgres_password,
         xdist_postgres_isolate=xdist_postgres_isolation_level,
         host_port=postgres_logical_port,
+        timeout=postgres_startup_timeout,
+        template=postgres_template_options,
+        database=postgres_database,
+    ) as service:
+        yield service
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_replication_service(
+    docker_service: DockerService,
+    postgres_image: str,
+    xdist_postgres_isolation_level: PostgresXdistIsolationLevel,
+    postgres_host: str,
+    postgres_user: str,
+    postgres_password: str,
+    postgres_database: str,
+    postgres_replication_primary_port: int | None,
+    postgres_replication_replica_port: int | None,
+    postgres_template_options: PostgresTemplateOptions,
+    postgres_startup_timeout: int,
+) -> Generator[PostgresReplicationService, None, None]:
+    """Provide a primary and streaming-replica PostgreSQL service pair sharing an isolated network.
+
+    Yields:
+        Active :class:`PostgresReplicationService` instance.
+    """
+    with provide_postgres_replication_service(
+        docker_service,
+        image=postgres_image,
+        name="postgres-replication",
+        host=postgres_host,
+        user=postgres_user,
+        password=postgres_password,
+        xdist_postgres_isolate=xdist_postgres_isolation_level,
+        primary_host_port=postgres_replication_primary_port,
+        replica_host_port=postgres_replication_replica_port,
         timeout=postgres_startup_timeout,
         template=postgres_template_options,
         database=postgres_database,
@@ -1823,6 +2136,8 @@ def _provide_postgres_container(
     volumes: dict[str, dict[str, str]] | list[str] | None = None,
     tmpfs: dict[str, str] | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
+    network: str | None = None,
+    network_aliases: Sequence[str] | None = None,
     readiness_sql: str = "SELECT 1",
     expected_readiness: bytes = b"1",
 ) -> Generator[PostgresService, None, None]:
@@ -1851,6 +2166,8 @@ def _provide_postgres_container(
         mem_limit=mem_limit,
         volumes=volumes,
         tmpfs=tmpfs,
+        network=network,
+        network_aliases=network_aliases,
     ) as service:
         yield _initialize_postgres_container_database(
             service,
@@ -1945,6 +2262,7 @@ def _initialize_postgres_container_database(
         host=service.host,
         port=service.port,
         container=service.container,
+        container_port=service.container_port,
         database=db_name,
         user=user,
         password=password,
@@ -2006,6 +2324,7 @@ def _provision_container_database(
         host=service.host,
         port=service.port,
         container=service.container,
+        container_port=service.container_port,
         database="postgres",
         user=user,
         password=password,
@@ -2169,3 +2488,262 @@ def _last_output_line(output: bytes) -> bytes:
     """Return the final stripped non-empty line from subprocess or container output."""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     return lines[-1] if lines else b""
+
+
+@dataclasses.dataclass(frozen=True)
+class _PostgresReplicationTargets:
+    """Resolved network, container names, DNS aliases, database name, and ports for streaming replication."""
+
+    network: str
+    primary_name: str
+    replica_name: str
+    primary_alias: str
+    replica_alias: str
+    db_name: str
+    transient: bool
+    primary_host_port: int | None
+    replica_host_port: int | None
+
+
+def _validate_positive_finite(value: object, name: str) -> float:
+    """Validate that ``value`` is a positive finite non-bool number and return it as ``float``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        msg = f"{name} must be a positive finite number."
+        raise ValueError(msg)
+    return float(value)
+
+
+def _sanitize_network_alias(name: str) -> str:
+    """Normalize ``name`` into an RFC-1123 container network DNS alias."""
+    normalized = _NETWORK_ALIAS_UNSAFE.sub("-", name.strip().lower()).strip("-")
+    normalized = normalized[:63].rstrip("-")
+    if not normalized:
+        msg = f"Invalid network alias derived from {name!r}"
+        raise ValueError(msg)
+    return normalized
+
+
+def _resolve_replication_targets(
+    *,
+    name: str,
+    base_db: str,
+    isolate: PostgresXdistIsolationLevel,
+    primary_host_port: int | None,
+    replica_host_port: int | None,
+) -> _PostgresReplicationTargets:
+    """Resolve network, container names, DNS aliases, database name, and host ports for xdist isolation."""
+    worker_num = get_xdist_worker_num()
+    resolved_network, db_name = _resolve_postgres_targets(name, base_db, isolate)
+    _sanitize_network_alias(resolved_network)
+    transient = isolate == "server"
+    if transient and worker_num is not None:
+        primary_name = f"{name}-primary_{worker_num}"
+        replica_name = f"{name}-replica_{worker_num}"
+        effective_primary_port = None
+        effective_replica_port = None
+    else:
+        primary_name = f"{name}-primary"
+        replica_name = f"{name}-replica"
+        effective_primary_port = primary_host_port
+        effective_replica_port = replica_host_port
+    return _PostgresReplicationTargets(
+        network=resolved_network,
+        primary_name=primary_name,
+        replica_name=replica_name,
+        primary_alias=_sanitize_network_alias(primary_name),
+        replica_alias=_sanitize_network_alias(replica_name),
+        db_name=db_name,
+        transient=transient,
+        primary_host_port=effective_primary_port,
+        replica_host_port=effective_replica_port,
+    )
+
+
+def _build_postgres_replication_primary_check(
+    user: str,
+    password: str,
+) -> Callable[[ServiceContainer], bool]:
+    """Build primary readiness probe checking TCP reachability before ``SELECT 1``."""
+
+    def check(_service: ServiceContainer) -> bool:
+        if not tcp_port_open(_service.host, _service.port):
+            return False
+        exit_code, output = exec_psql(
+            _service.container,
+            user=user,
+            password=password,
+            database="postgres",
+            sql="SELECT 1",
+            tuples_only=True,
+        )
+        return exit_code == 0 and output.strip() == b"1"
+
+    return check
+
+
+def _build_postgres_replication_replica_check(
+    user: str,
+    password: str,
+) -> Callable[[ServiceContainer], bool]:
+    """Build replica readiness probe verifying TCP reachability and active WAL streaming."""
+
+    def check(_service: ServiceContainer) -> bool:
+        if not tcp_port_open(_service.host, _service.port):
+            return False
+        exit_code, output = exec_psql(
+            _service.container,
+            user=user,
+            password=password,
+            database="postgres",
+            sql="SELECT pg_is_in_recovery() AND EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming')",
+            tuples_only=True,
+        )
+        return exit_code == 0 and output.strip() == b"t"
+
+    return check
+
+
+def _build_postgres_replica_env(
+    *,
+    replication_password: str,
+    primary_alias: str,
+    replication_user: str,
+    extra_env: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Build replica container environment stripping reserved init keys and wiring primary connection env."""
+    replica_env: dict[str, str] = (
+        {key: value for key, value in extra_env.items() if key not in _POSTGRES_REPLICA_RESERVED_ENV}
+        if extra_env
+        else {}
+    )
+    replica_env.update({
+        "PGDATA": "/var/lib/postgresql/replica-data",
+        "PGPASSWORD": replication_password,
+        "POSTGRES_PRIMARY_HOST": primary_alias,
+        "POSTGRES_PRIMARY_PORT": "5432",
+        "POSTGRES_REPL_USER": replication_user,
+    })
+    return replica_env
+
+
+def _ensure_postgres_replication_role(
+    container: Container,
+    *,
+    admin_user: str,
+    admin_password: str,
+    replication_user: str,
+    replication_password: str,
+) -> None:
+    """Create or update the PostgreSQL ``REPLICATION LOGIN`` role on the primary container."""
+    escaped_password = replication_password.replace("'", "''")
+    exists_code, exists_out = exec_psql(
+        container,
+        user=admin_user,
+        password=admin_password,
+        database="postgres",
+        sql=f"SELECT 1 FROM pg_roles WHERE rolname = '{replication_user}'",
+        tuples_only=True,
+    )
+    if exists_code != 0:
+        detail = exists_out.decode(errors="replace").strip()
+        msg = f"Failed to inspect PostgreSQL replication role {replication_user!r}: {detail}"
+        raise RuntimeError(msg)
+    role_verb = "ALTER ROLE" if exists_out.strip() == b"1" else "CREATE ROLE"
+    role_sql = f"{role_verb} \"{replication_user}\" WITH REPLICATION LOGIN PASSWORD '{escaped_password}';"
+    role_code, role_out = exec_psql(
+        container,
+        user=admin_user,
+        password=admin_password,
+        database="postgres",
+        sql=role_sql,
+    )
+    if role_code != 0:
+        detail = role_out.decode(errors="replace").strip()
+        msg = f"Failed to configure PostgreSQL replication role {replication_user!r}: {detail}"
+        raise RuntimeError(msg)
+
+
+def _ensure_postgres_hba_rule(
+    container: Container,
+    *,
+    admin_user: str,
+    admin_password: str,
+    replication_user: str,
+) -> None:
+    """Append the replication ``pg_hba.conf`` entry if missing and reload PostgreSQL config."""
+    hba_code, hba_out = exec_psql(
+        container,
+        user=admin_user,
+        password=admin_password,
+        database="postgres",
+        sql="SHOW hba_file;",
+        tuples_only=True,
+    )
+    hba_file = hba_out.decode(errors="replace").strip()
+    if hba_code != 0 or not hba_file:
+        msg = f"Failed to resolve PostgreSQL pg_hba.conf path: {hba_file}"
+        raise RuntimeError(msg)
+    hba_rule = f"host replication {replication_user} all md5"
+    hba_script = 'if ! grep -Fqx -- "$2" "$1"; then printf "%s\\n" "$2" >> "$1"; fi'
+    try:
+        hba_res = container.exec_run(["sh", "-eu", "-c", hba_script, "pg-hba-update", hba_file, hba_rule])
+    except APIError as exc:
+        msg = f"Failed to update pg_hba.conf at {hba_file!r}: {exc}"
+        raise RuntimeError(msg) from exc
+    hba_rc = hba_res.exit_code if hba_res.exit_code is not None else -1
+    if hba_rc != 0:
+        detail = exec_output_to_bytes(hba_res.output).decode(errors="replace").strip()
+        msg = f"Failed to update pg_hba.conf at {hba_file!r} (exit {hba_rc}): {detail}"
+        raise RuntimeError(msg)
+    reload_code, reload_out = exec_psql(
+        container,
+        user=admin_user,
+        password=admin_password,
+        database="postgres",
+        sql="SELECT pg_reload_conf();",
+        tuples_only=True,
+    )
+    if reload_code != 0:
+        detail = reload_out.decode(errors="replace").strip()
+        msg = f"Failed to reload PostgreSQL configuration: {detail}"
+        raise RuntimeError(msg)
+
+
+def _bootstrap_postgres_replication_primary(
+    container: Container,
+    *,
+    admin_user: str,
+    admin_password: str,
+    replication_user: str,
+    replication_password: str,
+    lock_dir: Path | str | None,
+) -> None:
+    """Create or update the replication role and ``pg_hba.conf`` entry once per primary container."""
+    fingerprint = compute_fingerprint(
+        replication_user.encode("utf-8"),
+        replication_password.encode("utf-8"),
+        admin_user.encode("utf-8"),
+    )
+
+    def _configure() -> None:
+        _ensure_postgres_replication_role(
+            container,
+            admin_user=admin_user,
+            admin_password=admin_password,
+            replication_user=replication_user,
+            replication_password=replication_password,
+        )
+        _ensure_postgres_hba_rule(
+            container,
+            admin_user=admin_user,
+            admin_password=admin_password,
+            replication_user=replication_user,
+        )
+
+    run_container_init_once(
+        container,
+        "postgres:replication_primary",
+        fingerprint,
+        _configure,
+        lock_dir=lock_dir,
+    )

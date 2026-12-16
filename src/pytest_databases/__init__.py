@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pytest_databases._service import (
     MANAGED_LABEL,
+    NETWORK_LABEL,
     OWNER_LABEL,
     SERVICE_LABEL,
     ContainerService,
@@ -12,6 +13,7 @@ from pytest_databases._service import (
     derive_session_owner_id,
     has_active_owner_sessions,
     register_plugins,
+    remove_owned_networks,
     resolve_postgres_backend,
     should_keep_containers,
     should_skip_unavailable_runtime,
@@ -37,6 +39,7 @@ from pytest_databases.types import (
 
 __all__ = (
     "MANAGED_LABEL",
+    "NETWORK_LABEL",
     "OWNER_LABEL",
     "SERVICE_LABEL",
     "ContainerRuntimeConfig",
@@ -56,6 +59,7 @@ __all__ = (
     "exec_container_command",
     "has_active_owner_sessions",
     "register_plugins",
+    "remove_owned_networks",
     "resolve_postgres_backend",
     "send_http_request",
     "should_keep_containers",

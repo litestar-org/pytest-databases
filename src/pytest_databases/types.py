@@ -133,6 +133,7 @@ class ServiceContainer:
     container: Container
     host: str
     port: int
+    container_port: int | None = dataclasses.field(default=None, kw_only=True)
 
     def copy_to(
         self,

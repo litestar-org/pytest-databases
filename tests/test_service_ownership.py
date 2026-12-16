@@ -3,27 +3,33 @@
 from __future__ import annotations
 
 import textwrap
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 import filelock
 import pytest
+from docker.errors import APIError
 
 import pytest_databases
 from pytest_databases import (
     MANAGED_LABEL,
+    NETWORK_LABEL,
     OWNER_LABEL,
     SERVICE_LABEL,
     ContainerService,
     DockerService,
+    ServiceContainer,
     derive_session_owner_id,
     docker,
     has_active_owner_sessions,
     helpers,
     register_plugins,
+    remove_owned_networks,
     resolve_postgres_backend,
     should_keep_containers,
     should_skip_unavailable_runtime,
+    stop_all_containers,
     stop_owned_containers,
 )
 from pytest_databases._service import (
@@ -36,6 +42,8 @@ from pytest_databases._service import (
     _session_lock_dir,
     container_runtime,
 )
+from pytest_databases.docker.mysql import MySQLService
+from pytest_databases.docker.postgres import PostgresService
 from pytest_databases.runtime import ContainerRuntimeConfig, RuntimeResolutionError, RuntimeType
 from tests.conftest import unwrap_fixture
 
@@ -62,11 +70,50 @@ class FakeContainers:
         return MagicMock()
 
 
-class FakeClient:
-    """Mock DockerClient with controlled container collections."""
+class FakeNetworks:
+    """Mock network collection for testing network creation and reaping."""
 
-    def __init__(self, containers: FakeContainers | None = None) -> None:
+    def __init__(
+        self,
+        listed: list[Any] | None = None,
+        *,
+        call_log: list[str] | None = None,
+        create_error: BaseException | None = None,
+    ) -> None:
+        self.listed = listed or []
+        self.list_calls: list[dict[str, Any]] = []
+        self.create_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self._call_log = call_log
+        self._create_error = create_error
+
+    def list(self, **kwargs: Any) -> list[Any]:
+        """Record list invocation and return canned network list."""
+        if self._call_log is not None:
+            self._call_log.append("networks.list")
+        self.list_calls.append(kwargs)
+        return self.listed
+
+    def create(self, *args: Any, **kwargs: Any) -> object:
+        """Record create invocation and return a stub network object."""
+        if self._call_log is not None:
+            self._call_log.append("networks.create")
+        self.create_calls.append((args, kwargs))
+        if self._create_error is not None:
+            raise self._create_error
+        return SimpleNamespace(name=args[0] if args else "")
+
+
+class FakeClient:
+    """Mock DockerClient with controlled container and optional network collections."""
+
+    def __init__(
+        self,
+        containers: FakeContainers | None = None,
+        networks: FakeNetworks | None = None,
+    ) -> None:
         self.containers = containers or FakeContainers()
+        if networks is not None:
+            self.networks = networks
         self.close_calls = 0
 
     def close(self) -> None:
@@ -574,3 +621,173 @@ def test_container_service_standalone_and_public_exports(
 
     assert not managed_tmp.exists()
     assert client.close_calls == 1
+
+
+def test_service_container_port_and_subclass_compatibility() -> None:
+    """Verify ServiceContainer.container_port defaults to None and preserves subclass signatures."""
+    container = MagicMock()
+    default_svc = ServiceContainer(container, "127.0.0.1", 35432)
+    assert default_svc.container_port is None
+
+    explicit_svc = ServiceContainer(container, "127.0.0.1", 35432, container_port=5432)
+    assert explicit_svc.container_port == 5432
+
+    pg_default = PostgresService(container, "127.0.0.1", 35432, "app", "secret", "postgres")
+    assert pg_default.container_port is None
+    pg_explicit = PostgresService(container, "127.0.0.1", 35432, "app", "secret", "postgres", container_port=5432)
+    assert pg_explicit.container_port == 5432
+
+    mysql_default = MySQLService(container, "127.0.0.1", 33306, "app", "user", "secret")
+    assert mysql_default.container_port is None
+    mysql_explicit = MySQLService(container, "127.0.0.1", 33306, "app", "user", "secret", container_port=3306)
+    assert mysql_explicit.container_port == 3306
+
+
+def test_ensure_network_creates_labeled_scoped_network(tmp_path: Path) -> None:
+    """Verify ensure_network creates an owner-labeled network under a per-network FileLock."""
+    networks = FakeNetworks()
+    service = make_service(tmp_path, client=FakeClient(networks=networks), owner_id="owner1234567")
+
+    scoped_name = service.ensure_network(" pytest_databases_pg-repl ", driver="bridge", internal=True)
+
+    assert scoped_name == "pytest_databases_pg-repl_owner1234567"
+    assert networks.list_calls == [{"names": ["pytest_databases_pg-repl_owner1234567"]}]
+    assert networks.create_calls == [
+        (
+            ("pytest_databases_pg-repl_owner1234567",),
+            {
+                "driver": "bridge",
+                "internal": True,
+                "labels": {
+                    MANAGED_LABEL: "true",
+                    OWNER_LABEL: "owner1234567",
+                    NETWORK_LABEL: "pg-repl",
+                },
+            },
+        )
+    ]
+    assert (tmp_path / "pytest_databases_pg-repl_owner1234567.net.lock").exists()
+
+
+def test_ensure_network_rejects_substring_match_and_handles_idempotency(tmp_path: Path) -> None:
+    """Verify ensure_network requires exact name matches, handles 409 races, and propagates 500 errors."""
+    owner_id = "owner1234567"
+    scoped_name = f"pytest_databases_pg-repl_{owner_id}"
+
+    substring_networks = FakeNetworks(listed=[SimpleNamespace(name=f"{scoped_name}_other")])
+    service = make_service(tmp_path, client=FakeClient(networks=substring_networks), owner_id=owner_id)
+    assert service.ensure_network("pg-repl") == scoped_name
+    assert len(substring_networks.create_calls) == 1
+
+    exact_networks = FakeNetworks(listed=[SimpleNamespace(name=scoped_name)])
+    exact_service = make_service(tmp_path, client=FakeClient(networks=exact_networks), owner_id=owner_id)
+    assert exact_service.ensure_network("pg-repl") == scoped_name
+    assert exact_networks.create_calls == []
+
+    race_networks = FakeNetworks(
+        create_error=APIError("already exists", response=MagicMock(status_code=409)),
+    )
+    race_service = make_service(tmp_path, client=FakeClient(networks=race_networks), owner_id=owner_id)
+    assert race_service.ensure_network("pg-repl") == scoped_name
+
+    err_networks = FakeNetworks(
+        create_error=APIError("daemon failure", response=MagicMock(status_code=500)),
+    )
+    err_service = make_service(tmp_path, client=FakeClient(networks=err_networks), owner_id=owner_id)
+    with pytest.raises(APIError):
+        err_service.ensure_network("pg-repl")
+
+
+@pytest.mark.parametrize(
+    "raw_name",
+    ["", "   ", "pytest_databases_", " pytest_databases_  "],
+)
+def test_network_name_validation_rejects_empty_names(tmp_path: Path, raw_name: str) -> None:
+    """Verify network_name, network_labels, and ensure_network reject blank or prefix-only names."""
+    networks = FakeNetworks()
+    service = make_service(tmp_path, client=FakeClient(networks=networks))
+
+    with pytest.raises(ValueError, match="Network name must not be empty"):
+        service.network_name(raw_name)
+    with pytest.raises(ValueError, match="Network name must not be empty"):
+        service.network_labels(raw_name)
+    with pytest.raises(ValueError, match="Network name must not be empty"):
+        service.ensure_network(raw_name)
+
+    assert networks.list_calls == []
+    assert networks.create_calls == []
+
+
+def test_stop_owned_and_all_containers_reap_networks_after_containers() -> None:
+    """Verify stop_owned_containers and stop_all_containers remove labeled networks after stopping containers."""
+    call_log: list[str] = []
+
+    class _OrderedContainer:
+        status = "running"
+
+        def kill(self) -> None:
+            call_log.append("container.kill")
+
+        def remove(self, **_kwargs: Any) -> None:
+            call_log.append("container.remove")
+
+    class _OrderedNetwork:
+        def remove(self) -> None:
+            call_log.append("network.remove")
+
+    owned_containers = FakeContainers([_OrderedContainer()])
+    owned_networks = FakeNetworks([_OrderedNetwork()], call_log=call_log)
+    owned_client = FakeClient(owned_containers, owned_networks)
+    stop_owned_containers(cast("Any", owned_client), "owner-abc")
+
+    assert call_log == ["container.kill", "container.remove", "networks.list", "network.remove"]
+    assert owned_networks.list_calls == [{"filters": {"label": f"{OWNER_LABEL}=owner-abc"}}]
+
+    call_log.clear()
+    all_containers = FakeContainers([_OrderedContainer()])
+    all_networks = FakeNetworks([_OrderedNetwork()], call_log=call_log)
+    all_client = FakeClient(all_containers, all_networks)
+    stop_all_containers(cast("Any", all_client))
+
+    assert call_log == ["container.kill", "container.remove", "networks.list", "network.remove"]
+    assert all_networks.list_calls == [{"filters": {"label": MANAGED_LABEL}}]
+
+
+def test_remove_owned_networks_retries_endpoint_detach_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify remove_owned_networks retries 403/409 endpoint-detach errors, ignores 404, and propagates 500."""
+    sleeps: list[float] = []
+    monkeypatch.setattr("pytest_databases._service.time.sleep", sleeps.append)
+
+    net_403_then_ok = MagicMock()
+    net_403_then_ok.remove.side_effect = [
+        APIError("active endpoints", response=MagicMock(status_code=403)),
+        None,
+    ]
+    net_404 = MagicMock()
+    net_404.remove.side_effect = APIError("not found", response=MagicMock(status_code=404))
+    net_409_exhausted = MagicMock()
+    net_409_exhausted.remove.side_effect = APIError("conflict", response=MagicMock(status_code=409))
+
+    client = FakeClient(networks=FakeNetworks([net_403_then_ok, net_404, net_409_exhausted]))
+    remove_owned_networks(cast("Any", client), "owner-xyz")
+
+    assert net_403_then_ok.remove.call_count == 2
+    assert net_404.remove.call_count == 1
+    assert net_409_exhausted.remove.call_count == 3
+    assert sleeps == [0.05, 0.05, 0.1]
+
+    net_500 = MagicMock()
+    net_500.remove.side_effect = APIError("server error", response=MagicMock(status_code=500))
+    failing_client = FakeClient(networks=FakeNetworks([net_500]))
+    with pytest.raises(APIError):
+        remove_owned_networks(cast("Any", failing_client), "owner-xyz")
+
+
+def test_network_exports_in_all() -> None:
+    """Verify NETWORK_LABEL and remove_owned_networks are exported by package and _service."""
+    assert "NETWORK_LABEL" in pytest_databases.__all__
+    assert "remove_owned_networks" in pytest_databases.__all__
+    assert NETWORK_LABEL == "pytest_databases.network"
+    assert remove_owned_networks is pytest_databases.remove_owned_networks
