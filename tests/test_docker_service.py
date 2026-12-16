@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.server
 import io
 import shutil
@@ -14,13 +15,16 @@ import threading
 import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
+import filelock
 import pytest
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 
+import pytest_databases
 from pytest_databases import (
     ContainerService,
+    ServiceReadinessTimeoutError,
     copy_from_container,
     copy_to_container,
     create_s3_bucket,
@@ -566,15 +570,17 @@ def test_container_service_lifecycle_and_helper_branches(
     ) as svc_handle:
         assert svc_handle.port == 35432
     existing_container.exec_run.assert_called_once_with(["echo", "ok"])
-    existing_container.stop.assert_called_once()
+    existing_container.kill.assert_called_once_with()
+    existing_container.remove.assert_called_once_with(force=True)
+    existing_container.stop.assert_not_called()
 
     resp_404 = MagicMock(status_code=404)
-    existing_container.stop.side_effect = APIError("gone", response=resp_404)
+    existing_container.kill.side_effect = APIError("gone", response=resp_404)
     with service.run("postgres:latest", 5432, "transient_404", transient=True, check=lambda _s: True):
         pass
 
     resp_500 = MagicMock(status_code=500)
-    existing_container.stop.side_effect = APIError("boom", response=resp_500)
+    existing_container.kill.side_effect = APIError("boom", response=resp_500)
     with (
         pytest.raises(APIError),
         service.run("postgres:latest", 5432, "transient_500", transient=True, check=lambda _s: True),
@@ -1284,7 +1290,8 @@ def test_transient_run_cleans_up_container_on_pre_yield_failure(tmp_path: Path) 
     ):
         pass
 
-    failing.stop.assert_called_once_with()
+    failing.kill.assert_called_once_with()
+    failing.stop.assert_not_called()
     failing.remove.assert_called_once_with(force=True)
 
 
@@ -1374,3 +1381,317 @@ def test_http_uppercase_scheme_and_s3_clamped_sleep(monkeypatch: pytest.MonkeyPa
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("status", ["created", "exited", "dead", "stopped"])
+def test_run_container_409_recovers_non_running_orphan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    """Verify HTTP 409 removes non-running orphan containers once even when host_port is pinned."""
+    sleeps: list[float] = []
+    monkeypatch.setattr("pytest_databases._service.time.sleep", sleeps.append)
+    mock_client = MagicMock()
+    orphan = MagicMock(status=status)
+    healthy = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "15432"}]})
+    conflict = APIError("Conflict", response=MagicMock(status_code=409))
+    mock_client.containers.get.return_value = orphan
+    mock_client.containers.run.side_effect = [conflict, healthy]
+    service = make_service(tmp_path, mock_client)
+
+    with service.run("postgres:latest", 5432, "orphan_409", host_port=15432, check=lambda _s: True) as svc:
+        assert svc.port == 15432
+
+    mock_client.containers.get.assert_called_once_with(service.container_name("pytest_databases_orphan_409"))
+    orphan.remove.assert_called_once_with(force=True)
+    assert mock_client.containers.run.call_count == 2
+    assert sleeps == [0.05]
+
+
+def test_run_container_409_auto_removed_orphan_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify HTTP 409 retries once when the orphan finishes auto-removing before containers.get."""
+    sleeps: list[float] = []
+    monkeypatch.setattr("pytest_databases._service.time.sleep", sleeps.append)
+    mock_client = MagicMock()
+    healthy = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "33500"}]})
+    conflict = APIError("Conflict", response=MagicMock(status_code=409))
+    mock_client.containers.get.side_effect = NotFound("gone")
+    mock_client.containers.run.side_effect = [conflict, healthy]
+    service = make_service(tmp_path, mock_client)
+
+    with service.run("postgres:latest", 5432, "auto_removed", check=lambda _s: True) as svc:
+        assert svc.port == 33500
+
+    assert mock_client.containers.run.call_count == 2
+    assert sleeps == [0.05]
+
+
+@pytest.mark.parametrize("status", ["running", "restarting", "paused", None])
+def test_run_container_409_protects_live_or_unknown_containers(
+    tmp_path: Path,
+    status: str | None,
+) -> None:
+    """Verify HTTP 409 never removes running, restarting, paused, or unknown-status containers."""
+    mock_client = MagicMock()
+    live = MagicMock(status=status)
+    conflict = APIError("Conflict", response=MagicMock(status_code=409))
+    mock_client.containers.get.return_value = live
+    mock_client.containers.run.side_effect = conflict
+    service = make_service(tmp_path, mock_client)
+
+    with (
+        pytest.raises(APIError),
+        service.run("postgres:latest", 5432, "live_409", check=lambda _s: True),
+    ):
+        pass
+
+    live.remove.assert_not_called()
+    assert mock_client.containers.run.call_count == 1
+
+
+def test_run_container_409_caps_recovery_and_preserves_port_retry_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 409 recovery triggers at most once and does not consume dynamic port retries."""
+    monkeypatch.setattr("pytest_databases._service.time.sleep", lambda _s: None)
+    mock_client = MagicMock()
+    orphan = MagicMock(status="exited")
+    conflict = APIError("Conflict", response=MagicMock(status_code=409))
+    mock_client.containers.get.return_value = orphan
+    mock_client.containers.run.side_effect = [conflict, conflict]
+    service = make_service(tmp_path, mock_client)
+
+    with (
+        pytest.raises(APIError),
+        service.run("postgres:latest", 5432, "repeat_409", check=lambda _s: True),
+    ):
+        pass
+    assert mock_client.containers.run.call_count == 2
+    orphan.remove.assert_called_once_with(force=True)
+
+    mock_client.containers.run.reset_mock()
+    orphan.remove.reset_mock()
+    port_err = APIError("bind: address already in use")
+    healthy = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "33510"}]})
+    mock_client.containers.run.side_effect = [conflict, port_err, port_err, healthy]
+    with service.run("postgres:latest", 5432, "orphan_then_ports", check=lambda _s: True) as svc:
+        assert svc.port == 33510
+    assert mock_client.containers.run.call_count == 4
+
+
+def test_non_xdist_per_service_filelock_serializes_threads(tmp_path: Path) -> None:
+    """Verify non-xdist ContainerService.run serializes concurrent callers with per-service FileLock."""
+    mock_client = MagicMock()
+    state: dict[str, Any] = {"containers": []}
+    entered_run = threading.Event()
+    observed_lock_held = threading.Event()
+    allow_finish = threading.Event()
+    created = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35500"}]})
+
+    def _list_containers(**_kwargs: Any) -> list[Any]:
+        return list(state["containers"])
+
+    def _run_container(*_args: Any, **_kwargs: Any) -> Any:
+        entered_run.set()
+        assert allow_finish.wait(timeout=5)
+        state["containers"] = [created]
+        return created
+
+    mock_client.containers.list.side_effect = _list_containers
+    mock_client.containers.run.side_effect = _run_container
+    service = make_service(tmp_path, mock_client)
+    assert service._is_xdist is False
+
+    lock_path = tmp_path / "pytest_databases_shared_lock_svc.lock"
+
+    def _first() -> Any:
+        with service.run("postgres:latest", 5432, "shared_lock_svc", check=lambda _s: True) as svc:
+            return svc.container
+
+    def _second() -> Any:
+        assert entered_run.wait(timeout=5)
+        probe = filelock.FileLock(lock_path)
+        with pytest.raises(filelock.Timeout):
+            probe.acquire(timeout=0)
+        observed_lock_held.set()
+        with service.run("postgres:latest", 5432, "shared_lock_svc", check=lambda _s: True) as svc:
+            return svc.container
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(_first)
+        second_future = executor.submit(_second)
+        assert observed_lock_held.wait(timeout=5)
+        allow_finish.set()
+        results = [first_future.result(timeout=5), second_future.result(timeout=5)]
+
+    assert results == [created, created]
+    assert mock_client.containers.run.call_count == 1
+    assert lock_path.exists()
+
+
+def test_distinct_services_nest_without_deadlock_in_non_xdist(tmp_path: Path) -> None:
+    """Verify nesting ContainerService.run across distinct service names uses separate lock files."""
+    mock_client = MagicMock()
+    container_a = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35601"}]})
+    container_b = MagicMock(status="running", ports={"6379/tcp": [{"HostPort": "35602"}]})
+    mock_client.containers.run.side_effect = [container_a, container_b]
+    service = make_service(tmp_path, mock_client)
+
+    with (
+        service.run("postgres:latest", 5432, "svc_a", check=lambda _s: True) as svc_a,
+        service.run("redis:latest", 6379, "svc_b", check=lambda _s: True) as svc_b,
+    ):
+        assert svc_a.port == 35601
+        assert svc_b.port == 35602
+
+    assert (tmp_path / "pytest_databases_svc_a.lock").exists()
+    assert (tmp_path / "pytest_databases_svc_b.lock").exists()
+
+
+def test_wait_for_log_bounded_tail_polling_and_reused_scrolled_banner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify steady-state wait_for_log polls tail=200 and reused containers fall back once to full logs."""
+    monkeypatch.setattr("pytest_databases._service.time.sleep", lambda _s: None)
+    ready_c = MagicMock(status="running")
+    ready_c.logs.side_effect = [b"booting", b"server ready"]
+    svc_obj = ServiceContainer(container=ready_c, host="127.0.0.1", port=5432)
+    _wait_for_readiness(svc_obj, "svc", "server ready", None, timeout=1, pause=0.01, reused=False)
+    assert ready_c.logs.call_args_list == [call(tail=200), call(tail=200)]
+
+    mock_client = MagicMock()
+    reused_c = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35700"}]})
+    runtime_tail = b"\n".join(f"runtime line {idx}".encode() for idx in range(200))
+    full_logs = b"server ready\n" + b"\n".join(f"runtime line {idx}".encode() for idx in range(250))
+
+    def _reused_logs(*, tail: int | None = None) -> bytes:
+        if tail == 200:
+            return runtime_tail
+        return full_logs
+
+    reused_c.logs.side_effect = _reused_logs
+    service = make_service(tmp_path, mock_client)
+    mock_client.containers.list.return_value = [reused_c]
+
+    with service.run("postgres:latest", 5432, "reused_banner", wait_for_log="server ready") as svc:
+        assert svc.port == 35700
+
+    assert reused_c.logs.call_args_list == [call(tail=200), call()]
+
+
+def test_wait_for_log_final_full_log_check_before_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify wait_for_log checks full logs once when reaching timeout before raising."""
+    monkeypatch.setattr("pytest_databases._service.time.sleep", lambda _s: None)
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr("pytest_databases._service.time.time", lambda: next(ticks))
+    container = MagicMock(status="running")
+
+    def _logs(*, tail: int | None = None) -> bytes:
+        if tail == 200:
+            return b"runtime noise"
+        return b"server ready\nruntime noise"
+
+    container.logs.side_effect = _logs
+    svc = ServiceContainer(container=container, host="127.0.0.1", port=5432)
+
+    _wait_for_readiness(svc, "svc", "server ready", None, timeout=1, pause=0.01, reused=False)
+    assert container.logs.call_args_list == [call(tail=200), call()]
+
+
+def test_readiness_timeout_raises_service_readiness_timeout_error_with_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify wait_for_log and check timeouts raise ServiceReadinessTimeoutError with tail logs or fallback."""
+    monkeypatch.setattr("pytest_databases._service.time.sleep", lambda _s: None)
+    log_c = MagicMock(status="running")
+    log_c.logs.return_value = b"booting line 1\nbooting line 2"
+    svc = ServiceContainer(container=log_c, host="127.0.0.1", port=5432)
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr("pytest_databases._service.time.time", lambda: next(ticks))
+
+    with pytest.raises(ServiceReadinessTimeoutError) as exc_info:
+        _wait_for_readiness(svc, "svc", "server ready", None, timeout=1, pause=0.01)
+
+    assert isinstance(exc_info.value, TimeoutError)
+    assert isinstance(exc_info.value, ValueError)
+    assert "failed to come online within 1s" in str(exc_info.value)
+    assert "booting line 2" in str(exc_info.value)
+    assert log_c.logs.call_args_list == [call(tail=200), call(), call(tail=50)]
+
+    check_c = MagicMock(status="running")
+    check_c.logs.side_effect = DockerException("socket closed")
+    check_svc = ServiceContainer(container=check_c, host="127.0.0.1", port=5432)
+    ticks2 = iter([0.0, 2.0])
+    monkeypatch.setattr("pytest_databases._service.time.time", lambda: next(ticks2))
+
+    with pytest.raises(ServiceReadinessTimeoutError) as check_exc_info:
+        _wait_for_readiness(check_svc, "svc", None, lambda _s: False, timeout=1, pause=0.01)
+
+    assert isinstance(check_exc_info.value, TimeoutError)
+    assert isinstance(check_exc_info.value, ValueError)
+    assert "<no logs available>" in str(check_exc_info.value)
+
+
+def test_service_readiness_timeout_error_exports() -> None:
+    """Verify ServiceReadinessTimeoutError is exported in package and _service __all__."""
+    assert "ServiceReadinessTimeoutError" in pytest_databases.__all__
+    assert "ServiceReadinessTimeoutError" in service_mod.__all__
+    assert issubclass(pytest_databases.ServiceReadinessTimeoutError, TimeoutError)
+    assert issubclass(pytest_databases.ServiceReadinessTimeoutError, ValueError)
+
+
+@pytest.mark.parametrize("status_code", [404, 409])
+def test_transient_teardown_tolerates_404_and_409_on_kill_and_still_removes(
+    tmp_path: Path,
+    status_code: int,
+) -> None:
+    """Verify transient teardown still calls remove(force=True) when kill() raises 404 or 409."""
+    mock_client = MagicMock()
+    container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35800"}]})
+    container.kill.side_effect = APIError("not running", response=MagicMock(status_code=status_code))
+    mock_client.containers.run.return_value = container
+    service = make_service(tmp_path, mock_client)
+
+    with service.run("postgres:latest", 5432, "transient_tolerant", transient=True, check=lambda _s: True):
+        pass
+
+    container.kill.assert_called_once_with()
+    container.remove.assert_called_once_with(force=True)
+    container.stop.assert_not_called()
+
+
+@pytest.mark.parametrize("failing_method", ["kill", "remove"])
+def test_transient_teardown_propagates_500_errors(tmp_path: Path, failing_method: str) -> None:
+    """Verify transient teardown propagates non-404/409 APIError from kill() or remove()."""
+    mock_client = MagicMock()
+    container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35810"}]})
+    getattr(container, failing_method).side_effect = APIError("boom", response=MagicMock(status_code=500))
+    mock_client.containers.run.return_value = container
+    service = make_service(tmp_path, mock_client)
+
+    with (
+        pytest.raises(APIError),
+        service.run("postgres:latest", 5432, "transient_500_err", transient=True, check=lambda _s: True),
+    ):
+        pass
+
+
+def test_transient_teardown_respects_keep_containers(tmp_path: Path) -> None:
+    """Verify transient teardown does not kill, stop, or remove when keep_containers is True."""
+    mock_client = MagicMock()
+    container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35820"}]})
+    mock_client.containers.run.return_value = container
+    service = make_service(tmp_path, mock_client, keep_containers=True)
+
+    with service.run("postgres:latest", 5432, "transient_keep", transient=True, check=lambda _s: True):
+        pass
+
+    container.kill.assert_not_called()
+    container.stop.assert_not_called()
+    container.remove.assert_not_called()

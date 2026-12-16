@@ -46,6 +46,7 @@ __all__ = (
     "SKIP_UNAVAILABLE_RUNTIME_ENV",
     "ContainerService",
     "DockerService",
+    "ServiceReadinessTimeoutError",
     "container_client",
     "container_runtime",
     "container_service",
@@ -73,10 +74,17 @@ POSTGRES_BACKEND_ENV: str = "PYTEST_DATABASES_POSTGRES_BACKEND"
 SESSION_LOCK_DIR_ENV = "PYTEST_DATABASES_SESSION_LOCK_DIR"
 SKIP_UNAVAILABLE_RUNTIME_ENV: str = "PYTEST_DATABASES_SKIP_UNAVAILABLE"
 _VALID_POSTGRES_BACKENDS: frozenset[str] = frozenset({"docker", "embedded"})
+_NON_RUNNING_ORPHAN_STATUSES: frozenset[str] = frozenset({"created", "exited", "dead", "stopped"})
+_WAIT_FOR_LOG_TAIL: int = 200
+_TIMEOUT_LOG_TAIL: int = 50
 _RUNTIME_STASH_KEY = pytest.StashKey[ContainerRuntimeConfig]()
 _REGISTERED_ATEXIT_RUNS: set[tuple[str, str]] = set()
 _COMPLETED_SESSION_RUNS: set[tuple[str, str]] = set()
 _ACTIVE_PROCESS_LEASES: dict[tuple[str, str], list[tuple[filelock.BaseFileLock, Path]]] = {}
+
+
+class ServiceReadinessTimeoutError(TimeoutError, ValueError):
+    """Raised when a container service fails readiness checks before the configured timeout."""
 
 
 class ContainerService(AbstractContextManager):
@@ -328,6 +336,29 @@ class ContainerService(AbstractContextManager):
         """
         return get_container_internal_ip(container, network_name=network_name)
 
+    def _try_remove_orphan_container(self, container_name: str) -> bool:
+        """Inspect and remove a non-running orphan container holding ``container_name``.
+
+        Returns ``True`` when the container has already vanished or was removed, and ``False`` when the container
+        is still running, restarting, paused, or cannot be inspected or removed.
+        """
+        try:
+            orphan = self._client.containers.get(container_name)
+        except NotFound:
+            return True
+        except APIError:
+            return False
+        status = getattr(orphan, "status", None)
+        if status not in _NON_RUNNING_ORPHAN_STATUSES:
+            return False
+        try:
+            orphan.remove(force=True)
+        except NotFound:
+            return True
+        except APIError:
+            return False
+        return True
+
     def run_container(
         self,
         image: str,
@@ -336,6 +367,9 @@ class ContainerService(AbstractContextManager):
         **kwargs: Any,
     ) -> Container:
         """Create a managed container with session ownership labels.
+
+        Recovers once from HTTP 409 name conflicts caused by non-running orphan containers without consuming
+        the dynamic port collision retry budget.
 
         Args:
             image: The container image to run.
@@ -353,26 +387,31 @@ class ContainerService(AbstractContextManager):
         container_name = str(kwargs["name"])
         ports = kwargs.get("ports")
         all_dynamic_ports = isinstance(ports, dict) and bool(ports) and all(v is None for v in ports.values())
-        max_attempts = 3 if all_dynamic_ports else 1
-        for attempt in range(max_attempts):
+        max_port_attempts = 3 if all_dynamic_ports else 1
+        orphan_recovered = False
+        port_attempt = 0
+
+        while True:
             try:
                 return cast("Container", self._client.containers.run(image, *args, **kwargs))
             except APIError as exc:
+                if exc.status_code == 409:
+                    if not orphan_recovered and self._try_remove_orphan_container(container_name):
+                        orphan_recovered = True
+                        time.sleep(0.05)
+                        continue
+                    raise
+
+                self._try_remove_orphan_container(container_name)
                 err_msg = str(exc).lower()
                 is_port_conflict = any(
                     marker in err_msg
                     for marker in ("address already in use", "portmanager.addport", "port is already allocated")
                 )
-                if exc.status_code != 409:
-                    with contextlib.suppress(APIError):
-                        orphan = self._client.containers.get(container_name)
-                        if getattr(orphan, "status", None) != "running":
-                            orphan.remove(force=True)
-                if not is_port_conflict or attempt == max_attempts - 1:
+                if not is_port_conflict or port_attempt >= max_port_attempts - 1:
                     raise
-                time.sleep(0.05 * (attempt + 1))
-        msg = f"Failed to create container {container_name!r}"
-        raise RuntimeError(msg)
+                port_attempt += 1
+                time.sleep(0.05 * port_attempt)
 
     @contextmanager
     def run(
@@ -471,7 +510,7 @@ class ContainerService(AbstractContextManager):
         service_name = f"pytest_databases_{name}"
         container: Container | None = None
         try:
-            container = self._start_or_reuse_container(
+            container, reused = self._start_or_reuse_container(
                 image,
                 command,
                 service_name,
@@ -501,6 +540,7 @@ class ContainerService(AbstractContextManager):
                 timeout,
                 pause,
                 wait_for_health=wait_for_health,
+                reused=reused,
             )
 
             if exec_after_start:
@@ -538,15 +578,19 @@ class ContainerService(AbstractContextManager):
         mem_limit: str | None,
         platform: str | None,
         extra_run_kwargs: dict[str, object],
-    ) -> Container:
-        """Acquire the per-service lock, ensure the image is present, and start or reload the container."""
-        lock = (
-            filelock.FileLock(self._tmp_path / f"{service_name}.lock") if self._is_xdist else contextlib.nullcontext()
-        )
-        with lock:
+    ) -> tuple[Container, bool]:
+        """Acquire the per-service lock, ensure the image is present, and start or reload the container.
+
+        Returns:
+            A ``(container, reused)`` tuple where ``reused`` is ``True`` when an existing managed container was
+            found and reloaded.
+        """
+        safe_service = re.sub(r"[^a-zA-Z0-9_.-]+", "_", service_name)
+        self._tmp_path.mkdir(parents=True, exist_ok=True)
+        with filelock.FileLock(self._tmp_path / f"{safe_service}.lock"):
             container = self._get_container(service_name)
             _ensure_image(self._client, image, platform)
-
+            reused = container is not None
             if container is None:
                 ports_dict: dict[int | str, int | None] = {container_port: host_port}
                 if extra_ports:
@@ -566,7 +610,7 @@ class ContainerService(AbstractContextManager):
                 self._wait_for_port_bindings(container, service_name)
             else:
                 container.reload()
-        return container
+        return container, reused
 
     @staticmethod
     def _wait_for_port_bindings(container: Container, service_name: str) -> None:
@@ -582,14 +626,19 @@ class ContainerService(AbstractContextManager):
             raise ValueError(msg)
 
     def _teardown_transient_container(self, container: Container | None, *, transient: bool) -> None:
-        """Stop and remove a transient container unless containers are kept."""
-        if container is not None and transient and not self._should_keep_containers():
-            try:
-                container.stop()
-                container.remove(force=True)
-            except APIError as exc:
-                if exc.status_code not in {409, 404}:
-                    raise
+        """Kill and remove a transient container immediately unless containers are kept."""
+        if container is None or not transient or self._should_keep_containers():
+            return
+        try:
+            container.kill()
+        except APIError as exc:
+            if exc.status_code not in {404, 409}:
+                raise
+        try:
+            container.remove(force=True)
+        except APIError as exc:
+            if exc.status_code not in {404, 409}:
+                raise
 
     def _run_exec_after_start(
         self,
@@ -1283,6 +1332,15 @@ def _resolve_binding(container: Container, container_port: int, protocol: str) -
     return int(binding[0]["HostPort"])
 
 
+def _read_container_log_tail(container: Container, *, tail: int = _TIMEOUT_LOG_TAIL) -> str:
+    """Read and decode the trailing log lines from ``container``."""
+    try:
+        text = container.logs(tail=tail).decode("utf-8", errors="replace").strip()
+    except (DockerException, OSError):
+        return "<no logs available>"
+    return text or "<no logs available>"
+
+
 def _check_container_alive(container: Container, service_name: str) -> None:
     """Verify that the container has not exited prematurely during startup.
 
@@ -1299,13 +1357,10 @@ def _check_container_alive(container: Container, service_name: str) -> None:
         return
     status = container.status
     if status in {"exited", "dead"}:
-        try:
-            log_preview = container.logs(tail=50).decode("utf-8", errors="replace").strip()
-        except (DockerException, OSError):
-            log_preview = "<no logs available>"
+        log_preview = _read_container_log_tail(container, tail=_TIMEOUT_LOG_TAIL)
         msg = (
             f"Service {service_name!r} container exited prematurely with status {status!r}.\n"
-            f"Container logs (tail 50 lines):\n{log_preview}"
+            f"Container logs (tail {_TIMEOUT_LOG_TAIL} lines):\n{log_preview}"
         )
         raise RuntimeError(msg)
 
@@ -1333,6 +1388,7 @@ def _wait_for_readiness(
     pause: float,
     *,
     wait_for_health: bool = False,
+    reused: bool = False,
 ) -> None:
     """Wait until a service passes its native healthcheck, log check, and check callable.
 
@@ -1344,6 +1400,7 @@ def _wait_for_readiness(
         timeout: Maximum seconds to wait.
         pause: Seconds between polling attempts.
         wait_for_health: Whether to poll native container health status first.
+        reused: Whether ``service.container`` was reused from an earlier start in this session.
     """
     if wait_for_log is not None and not wait_for_log:
         msg = "wait_for_log must not be empty"
@@ -1360,13 +1417,24 @@ def _wait_for_readiness(
 
     if wait_for_log is not None:
         log_bytes = wait_for_log.encode() if isinstance(wait_for_log, str) else wait_for_log
+        checked_full_logs_on_reuse = False
         while True:
             _check_container_alive(service.container, service_name)
-            if log_bytes in service.container.logs():
+            if log_bytes in service.container.logs(tail=_WAIT_FOR_LOG_TAIL):
                 break
+            if reused and not checked_full_logs_on_reuse:
+                checked_full_logs_on_reuse = True
+                if log_bytes in service.container.logs():
+                    break
             if time.time() - started >= timeout:
-                msg = f"Service {service_name!r} failed to come online"
-                raise ValueError(msg)
+                if log_bytes in service.container.logs():
+                    break
+                log_preview = _read_container_log_tail(service.container, tail=_TIMEOUT_LOG_TAIL)
+                msg = (
+                    f"Service {service_name!r} failed to come online within {timeout}s.\n"
+                    f"Container logs (tail {_TIMEOUT_LOG_TAIL} lines):\n{log_preview}"
+                )
+                raise ServiceReadinessTimeoutError(msg)
             time.sleep(pause)
 
     if check is not None:
@@ -1375,8 +1443,12 @@ def _wait_for_readiness(
             if check(service) is True:
                 break
             if time.time() - started >= timeout:
-                msg = f"Service {service_name!r} failed to come online"
-                raise ValueError(msg)
+                log_preview = _read_container_log_tail(service.container, tail=_TIMEOUT_LOG_TAIL)
+                msg = (
+                    f"Service {service_name!r} failed to come online within {timeout}s.\n"
+                    f"Container logs (tail {_TIMEOUT_LOG_TAIL} lines):\n{log_preview}"
+                )
+                raise ServiceReadinessTimeoutError(msg)
             time.sleep(pause)
 
 
