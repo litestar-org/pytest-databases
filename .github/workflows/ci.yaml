@@ -217,11 +217,15 @@ jobs:
       needs.quality.result == 'success' &&
       needs.compatibility-canary.result == 'success'
     needs: [select, quality, compatibility-canary]
+    permissions:
+      contents: read
+      packages: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     continue-on-error: ${{ matrix.python-version == '3.15' }}
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
 
     steps:
@@ -251,9 +255,28 @@ jobs:
           done
           uv sync --frozen --no-dev --group test --python "$PYTHON_VERSION" "${extra_args[@]}"
 
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Pull provider images
         env:
           PROVIDER: ${{ matrix.provider }}
+          CI_IMAGE_MIRROR_REPO: ghcr.io/litestar-org/pytest-databases/ci-mirror
         run: uv run --no-sync python -m scripts.ci.pull_images --provider "$PROVIDER"
 
       - name: Run provider tests with coverage

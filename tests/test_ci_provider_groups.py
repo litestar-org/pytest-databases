@@ -11,7 +11,16 @@ import pytest
 
 from scripts.ci import check_required_jobs, pull_images, select_provider_tests
 from scripts.ci.check_required_jobs import evaluate_required_jobs
-from scripts.ci.pull_images import UnknownProviderError, pull_provider_images
+from scripts.ci.pull_images import (
+    DEFAULT_GHCR_MIRROR_REPO,
+    UnknownProviderError,
+    encode_mirror_tag,
+    mirror_image_reference,
+    pull_provider_images,
+    resolve_pull_candidates,
+    split_image_reference,
+    sync_mirror_images,
+)
 from scripts.ci.run_tests import build_compatibility_command, build_provider_command
 from scripts.ci.select_provider_tests import (
     GIT_EXECUTABLE,
@@ -244,12 +253,14 @@ def test_parse_name_status_and_output_rendering(tmp_path: Path) -> None:
 
 
 def test_pull_provider_images_retries_and_reports_failures() -> None:
-    """Verify pull_provider_images retries transient failures and raises on unknown providers."""
+    """Verify pull_provider_images retries transient failures with jittered backoff and raises on unknown providers."""
     manifest = load_manifest()
     call_counts: dict[str, int] = {}
     sleeps: list[float] = []
 
     def flaky_runner(command: list[str]) -> bool:
+        if command[1:3] == ["image", "inspect"]:
+            return False
         image = command[-1]
         call_counts[image] = call_counts.get(image, 0) + 1
         return call_counts[image] >= 2
@@ -259,10 +270,11 @@ def test_pull_provider_images_retries_and_reports_failures() -> None:
         "minio",
         run_command=flaky_runner,
         sleep=sleeps.append,
+        jitter=lambda span: span,
         attempts=3,
     )
     assert failures == []
-    assert sleeps == [5.0]
+    assert sleeps == [7.5]
 
     with pytest.raises(UnknownProviderError, match="unknown provider"):
         pull_provider_images(manifest, "nonexistent", run_command=flaky_runner)
@@ -1138,6 +1150,256 @@ def test_main_full_provider_and_python_version_filters(capsys: pytest.CaptureFix
     with pytest.raises(SystemExit) as bad_python:
         main(["--full", "--python-version", "3.9"])
     assert bad_python.value.code != 0
+
+
+@pytest.mark.parametrize(
+    ("image", "expected_split", "expected_tag"),
+    [
+        pytest.param("postgres:19", (None, "library/postgres", ":19"), "library--postgres--19", id="official-tagged"),
+        pytest.param(
+            "busybox", (None, "library/busybox", ":latest"), "library--busybox--latest", id="official-default"
+        ),
+        pytest.param(
+            "docker.io/library/redis:latest",
+            (None, "library/redis", ":latest"),
+            "library--redis--latest",
+            id="explicit-docker-io",
+        ),
+        pytest.param(
+            "dolthub/dolt-sql-server:latest",
+            (None, "dolthub/dolt-sql-server", ":latest"),
+            "dolthub--dolt-sql-server--latest",
+            id="org-tagged",
+        ),
+        pytest.param(
+            "eqalpha/keydb",
+            (None, "eqalpha/keydb", ":latest"),
+            "eqalpha--keydb--latest",
+            id="org-default-tag",
+        ),
+        pytest.param(
+            "cgr.dev/chainguard/minio:latest",
+            ("cgr.dev", "chainguard/minio", ":latest"),
+            "chainguard--minio--latest",
+            id="non-docker-hub",
+        ),
+        pytest.param(
+            "localhost:5000/team/app:v1",
+            ("localhost:5000", "team/app", ":v1"),
+            "team--app--v1",
+            id="localhost-port-registry",
+        ),
+    ],
+)
+def test_split_image_reference_and_mirror_tag(
+    image: str,
+    expected_split: tuple[str | None, str, str],
+    expected_tag: str,
+) -> None:
+    """Verify image reference normalization and deterministic GHCR mirror tag encoding."""
+    assert split_image_reference(image) == expected_split
+    assert encode_mirror_tag(image) == expected_tag
+
+
+@pytest.mark.parametrize(
+    ("image", "mirror_repo", "expected_candidates"),
+    [
+        pytest.param(
+            "postgres:19",
+            DEFAULT_GHCR_MIRROR_REPO,
+            [
+                f"{DEFAULT_GHCR_MIRROR_REPO}:library--postgres--19",
+                "mirror.gcr.io/library/postgres:19",
+                "public.ecr.aws/docker/library/postgres:19",
+                "postgres:19",
+            ],
+            id="official-with-ghcr-mirror",
+        ),
+        pytest.param(
+            "elasticsearch:9.5.7",
+            None,
+            [
+                "docker.elastic.co/elasticsearch/elasticsearch:9.5.7",
+                "mirror.gcr.io/library/elasticsearch:9.5.7",
+                "public.ecr.aws/docker/library/elasticsearch:9.5.7",
+                "elasticsearch:9.5.7",
+            ],
+            id="official-with-upstream-alias",
+        ),
+        pytest.param(
+            "gvenzl/oracle-free:23-slim-faststart",
+            DEFAULT_GHCR_MIRROR_REPO,
+            [
+                f"{DEFAULT_GHCR_MIRROR_REPO}:gvenzl--oracle-free--23-slim-faststart",
+                "ghcr.io/gvenzl/oracle-free:23-slim-faststart",
+                "mirror.gcr.io/gvenzl/oracle-free:23-slim-faststart",
+                "gvenzl/oracle-free:23-slim-faststart",
+            ],
+            id="org-with-ghcr-alias-and-mirror",
+        ),
+        pytest.param(
+            "dolthub/dolt-sql-server:latest",
+            None,
+            [
+                "mirror.gcr.io/dolthub/dolt-sql-server:latest",
+                "dolthub/dolt-sql-server:latest",
+            ],
+            id="org-without-alias",
+        ),
+        pytest.param(
+            "cgr.dev/chainguard/minio:latest",
+            DEFAULT_GHCR_MIRROR_REPO,
+            ["cgr.dev/chainguard/minio:latest"],
+            id="non-docker-hub-unchanged",
+        ),
+    ],
+)
+def test_resolve_pull_candidates_orders_mirrors_before_docker_hub(
+    image: str,
+    mirror_repo: str | None,
+    expected_candidates: list[str],
+) -> None:
+    """Verify resolve_pull_candidates tries mirrors before Docker Hub and leaves other registries untouched."""
+    assert resolve_pull_candidates(image, mirror_repo=mirror_repo) == expected_candidates
+
+
+def test_pull_provider_images_tags_mirror_hit_and_skips_local_cache() -> None:
+    """Verify mirrored pulls retag back to the canonical image and already-local images skip pulling."""
+    manifest = _manifest_with(
+        provider_updates={"postgres": {"images": ["postgres:18"]}},
+    )
+    commands: list[list[str]] = []
+
+    def mirror_runner(cmd: list[str]) -> bool:
+        commands.append(cmd)
+        if cmd[1:3] == ["image", "inspect"]:
+            return False
+        if cmd[1] == "pull":
+            return cmd[2] == "mirror.gcr.io/library/postgres:18"
+        return True
+
+    failures = pull_provider_images(
+        manifest,
+        "postgres",
+        run_command=mirror_runner,
+        jitter=lambda _: 0.0,
+        mirror_repo=DEFAULT_GHCR_MIRROR_REPO,
+    )
+    assert failures == []
+    assert commands == [
+        ["docker", "image", "inspect", "postgres:18"],
+        ["docker", "pull", f"{DEFAULT_GHCR_MIRROR_REPO}:library--postgres--18"],
+        ["docker", "pull", "mirror.gcr.io/library/postgres:18"],
+        ["docker", "tag", "mirror.gcr.io/library/postgres:18", "postgres:18"],
+        ["docker", "rmi", "mirror.gcr.io/library/postgres:18"],
+    ]
+
+    cached_commands: list[list[str]] = []
+
+    def cached_runner(cmd: list[str]) -> bool:
+        cached_commands.append(cmd)
+        return cmd[1:3] == ["image", "inspect"]
+
+    assert (
+        pull_provider_images(
+            manifest,
+            "postgres",
+            run_command=cached_runner,
+            mirror_repo=DEFAULT_GHCR_MIRROR_REPO,
+        )
+        == []
+    )
+    assert cached_commands == [["docker", "image", "inspect", "postgres:18"]]
+
+
+def test_sync_mirror_images_skips_current_copies_changed_and_falls_back_to_v2s2(tmp_path: Path) -> None:
+    """Verify sync_mirror_images only mirrors Docker Hub images, skips matching digests, and retries v2s2."""
+    authfile = str(tmp_path / "docker-config.json")
+    manifest = _manifest_with(
+        provider_updates={
+            "minio": {"images": ["cgr.dev/chainguard/minio:latest"]},
+            "postgres": {"images": ["postgres:18"]},
+            "rustfs": {"images": ["rustfs/rustfs:latest"]},
+        },
+    )
+    pg_dest = mirror_image_reference("postgres:18", DEFAULT_GHCR_MIRROR_REPO)
+    rustfs_dest = mirror_image_reference("rustfs/rustfs:latest", DEFAULT_GHCR_MIRROR_REPO)
+    assert pg_dest is not None
+    assert rustfs_dest is not None
+
+    digests: dict[str, str | None] = {
+        pg_dest: "sha256:same",
+        "mirror.gcr.io/library/postgres:18": "sha256:same",
+        rustfs_dest: "sha256:old",
+        "ghcr.io/rustfs/rustfs:latest": "sha256:new",
+    }
+    skopeo_calls: list[list[str]] = []
+
+    def fake_skopeo(cmd: list[str]) -> bool:
+        skopeo_calls.append(cmd)
+        return "--format" in cmd
+
+    copied, skipped, failed = sync_mirror_images(
+        manifest,
+        mirror_repo=DEFAULT_GHCR_MIRROR_REPO,
+        run_command=fake_skopeo,
+        inspect_digest=digests.get,
+        jitter=lambda _: 0.0,
+        attempts=2,
+        authfile=authfile,
+    )
+    assert copied == ["rustfs/rustfs:latest"]
+    assert skipped == ["postgres:18"]
+    assert failed == []
+    assert skopeo_calls == [
+        [
+            "skopeo",
+            "copy",
+            "--all",
+            "--retry-times",
+            "3",
+            "--authfile",
+            authfile,
+            "docker://ghcr.io/rustfs/rustfs:latest",
+            f"docker://{rustfs_dest}",
+        ],
+        [
+            "skopeo",
+            "copy",
+            "--format",
+            "v2s2",
+            "--retry-times",
+            "3",
+            "--authfile",
+            authfile,
+            "docker://ghcr.io/rustfs/rustfs:latest",
+            f"docker://{rustfs_dest}",
+        ],
+    ]
+
+    with pytest.raises(UnknownProviderError, match="unknown provider"):
+        sync_mirror_images(manifest, provider_ids=["missing"], run_command=fake_skopeo, inspect_digest=digests.get)
+
+
+def test_mirror_images_workflow_is_metadata_only_and_tags_within_oci_limit() -> None:
+    """Verify mirror-images.yml routes to metadata-only and every manifest Docker Hub image encodes cleanly."""
+    manifest = load_manifest()
+    selection = select_providers(manifest, [".github/workflows/mirror-images.yml"])
+    assert selection["mode"] == "metadata-only"
+    assert selection["providers"] == []
+
+    encoded_tags: set[str] = set()
+    normalized_refs: set[tuple[str, str]] = set()
+    for provider in manifest["providers"].values():
+        for image in provider["images"]:
+            registry, repo_path, ref_suffix = split_image_reference(image)
+            if registry is not None:
+                continue
+            tag = encode_mirror_tag(image)
+            assert len(tag) <= 128
+            encoded_tags.add(tag)
+            normalized_refs.add((repo_path, ref_suffix))
+    assert len(encoded_tags) == len(normalized_refs) > 0
 
 
 def _synthetic_budget_manifest() -> dict[str, Any]:
