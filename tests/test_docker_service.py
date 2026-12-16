@@ -1695,3 +1695,117 @@ def test_transient_teardown_respects_keep_containers(tmp_path: Path) -> None:
     container.kill.assert_not_called()
     container.stop.assert_not_called()
     container.remove.assert_not_called()
+
+
+def test_run_forwards_network_aliases_and_container_port(tmp_path: Path) -> None:
+    """Verify ContainerService.run forwards network, EndpointConfig aliases, and ServiceContainer.container_port."""
+    mock_client = MagicMock()
+    mock_client.api._version = "1.45"
+    mock_container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35900"}]})
+    mock_client.containers.run.return_value = mock_container
+    service = make_service(tmp_path, mock_client)
+
+    with service.run(
+        image="postgres:latest",
+        container_port=5432,
+        name="pg_net_aliases",
+        network=" net_a ",
+        network_aliases=(" pg-primary ", "db"),
+        check=lambda _s: True,
+    ) as svc:
+        assert svc.container_port == 5432
+
+    _, kwargs = mock_client.containers.run.call_args
+    assert kwargs["network"] == "net_a"
+    assert kwargs["networking_config"] == {"net_a": {"Aliases": ["pg-primary", "db"]}}
+
+
+@pytest.mark.parametrize("network_aliases", [None, []])
+def test_run_with_network_without_aliases_omits_networking_config(
+    tmp_path: Path,
+    network_aliases: list[str] | None,
+) -> None:
+    """Verify network without aliases sets network without adding networking_config."""
+    mock_client = MagicMock()
+    mock_container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35901"}]})
+    mock_client.containers.run.return_value = mock_container
+    service = make_service(tmp_path, mock_client)
+
+    with service.run(
+        image="postgres:latest",
+        container_port=5432,
+        name="pg_net_only",
+        network="net_a",
+        network_aliases=network_aliases,
+        check=lambda _s: True,
+    ):
+        pass
+
+    _, kwargs = mock_client.containers.run.call_args
+    assert kwargs["network"] == "net_a"
+    assert "networking_config" not in kwargs
+
+
+@pytest.mark.parametrize(
+    ("network", "network_aliases", "message"),
+    [
+        (None, ["a"], "network_aliases requires network to be specified"),
+        ("", None, "network must not be empty"),
+        ("   ", None, "network must not be empty"),
+        ("net_a", ["ok", " "], "network_aliases entries must be non-empty strings"),
+        ("net_a", [123], "network_aliases entries must be non-empty strings"),
+        ("net_a", "primary", "network_aliases must be a sequence of strings, not a single str or bytes"),
+        ("net_a", b"primary", "network_aliases must be a sequence of strings, not a single str or bytes"),
+    ],
+)
+def test_network_option_validation_rejects_invalid_inputs(
+    tmp_path: Path,
+    network: str | None,
+    network_aliases: Any,
+    message: str,
+) -> None:
+    """Verify run and run_container reject invalid network and network_aliases values before calling containers.run."""
+    mock_client = MagicMock()
+    service = make_service(tmp_path, mock_client)
+
+    with (
+        pytest.raises(ValueError, match=message),
+        service.run(
+            image="postgres:latest",
+            container_port=5432,
+            name="invalid_net",
+            network=network,
+            network_aliases=network_aliases,
+            check=lambda _s: True,
+        ),
+    ):
+        pass
+
+    with pytest.raises(ValueError, match=message):
+        service.run_container(
+            "postgres:latest",
+            service_name="invalid_net",
+            network=network,
+            network_aliases=network_aliases,
+        )
+
+    mock_client.containers.run.assert_not_called()
+
+
+def test_run_container_rejects_whitespace_kwarg_network_and_network_mode_conflict(tmp_path: Path) -> None:
+    """Verify run_container validates kwargs['network'] and rejects network + network_mode combinations."""
+    mock_client = MagicMock()
+    service = make_service(tmp_path, mock_client)
+    kw_bad_net: dict[str, Any] = {"network": "   "}
+    kw_conflict: dict[str, Any] = {"network": "net_a", "network_mode": "host"}
+
+    with pytest.raises(ValueError, match="network must not be empty"):
+        service.run_container("postgres:latest", service_name="bad_kw_net", **kw_bad_net)
+
+    with pytest.raises(ValueError, match="network and network_mode cannot be used together"):
+        service.run_container("postgres:latest", service_name="conflict_arg", network="net_a", network_mode="host")
+
+    with pytest.raises(ValueError, match="network and network_mode cannot be used together"):
+        service.run_container("postgres:latest", service_name="conflict_kw", **kw_conflict)
+
+    mock_client.containers.run.assert_not_called()

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import filelock
 import pytest
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
+from docker.types import EndpointConfig
 
 from pytest_databases.helpers import TRUE_VALUES, exec_output_to_bytes, get_xdist_worker_id
 from pytest_databases.runtime import (
@@ -30,7 +31,7 @@ from pytest_databases.runtime import (
 from pytest_databases.types import PostgresBackend, ServiceContainer, get_container_internal_ip
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Sequence
     from types import TracebackType
 
     from docker import DockerClient
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "MANAGED_LABEL",
+    "NETWORK_LABEL",
     "OWNER_LABEL",
     "POSTGRES_BACKEND_ENV",
     "SERVICE_LABEL",
@@ -59,6 +61,7 @@ __all__ = (
     "pytest_addoption",
     "pytest_sessionfinish",
     "register_plugins",
+    "remove_owned_networks",
     "resolve_postgres_backend",
     "should_keep_containers",
     "should_skip_unavailable_runtime",
@@ -70,6 +73,7 @@ __all__ = (
 OWNER_LABEL = "pytest_databases.owner"
 SERVICE_LABEL = "pytest_databases.service"
 MANAGED_LABEL = "pytest_databases"
+NETWORK_LABEL = "pytest_databases.network"
 POSTGRES_BACKEND_ENV: str = "PYTEST_DATABASES_POSTGRES_BACKEND"
 SESSION_LOCK_DIR_ENV = "PYTEST_DATABASES_SESSION_LOCK_DIR"
 SKIP_UNAVAILABLE_RUNTIME_ENV: str = "PYTEST_DATABASES_SKIP_UNAVAILABLE"
@@ -286,6 +290,117 @@ class ContainerService(AbstractContextManager):
             SERVICE_LABEL: logical_name,
         }
 
+    @staticmethod
+    def _normalize_network_name(name: str) -> str:
+        """Normalize a logical network name and reject empty values."""
+        logical_name = name.strip().removeprefix("pytest_databases_").strip()
+        if not logical_name:
+            msg = "Network name must not be empty"
+            raise ValueError(msg)
+        return logical_name
+
+    def network_name(self, name: str) -> str:
+        """Generate a session-scoped container network name.
+
+        Args:
+            name: The logical network identifier.
+
+        Returns:
+            A unique network name scoped by owner.
+        """
+        logical_name = self._normalize_network_name(name)
+        return f"pytest_databases_{logical_name}_{self._owner_id}"
+
+    def network_labels(self, name: str) -> dict[str, str]:
+        """Generate metadata labels including ownership for network tracking.
+
+        Args:
+            name: The logical network identifier.
+
+        Returns:
+            Dictionary of network metadata labels.
+        """
+        logical_name = self._normalize_network_name(name)
+        return {
+            MANAGED_LABEL: "true",
+            OWNER_LABEL: self._owner_id,
+            NETWORK_LABEL: logical_name,
+        }
+
+    def ensure_network(
+        self,
+        name: str,
+        *,
+        driver: str = "bridge",
+        internal: bool = False,
+    ) -> str:
+        """Create or reuse a session-owned container network under a per-network lock.
+
+        Args:
+            name: Logical network identifier.
+            driver: Network driver name (defaults to ``"bridge"``).
+            internal: Whether to restrict external network access.
+
+        Returns:
+            The resolved session-scoped network name.
+        """
+        scoped_name = self.network_name(name)
+        labels = self.network_labels(name)
+        self._tmp_path.mkdir(parents=True, exist_ok=True)
+        safe_net = re.sub(r"[^a-zA-Z0-9_.-]+", "_", scoped_name)
+        with filelock.FileLock(self._tmp_path / f"{safe_net}.net.lock"):
+            existing = self._client.networks.list(names=[scoped_name])
+            if any(getattr(net, "name", None) == scoped_name for net in existing):
+                return scoped_name
+            try:
+                self._client.networks.create(
+                    scoped_name,
+                    driver=driver,
+                    internal=internal,
+                    labels=labels,
+                )
+            except APIError as exc:
+                if exc.status_code != 409:
+                    raise
+        return scoped_name
+
+    @staticmethod
+    def _normalize_network_options(
+        network: str | None,
+        network_aliases: Sequence[str] | None,
+        *,
+        network_mode: object = None,
+    ) -> tuple[str | None, list[str]]:
+        """Validate and normalize ``network`` and ``network_aliases`` options."""
+        normalized_network: str | None
+        if network is not None:
+            if not isinstance(network, str) or not network.strip():
+                msg = "network must not be empty"
+                raise ValueError(msg)
+            normalized_network = network.strip()
+        else:
+            normalized_network = None
+
+        if normalized_network is not None and network_mode is not None:
+            msg = "network and network_mode cannot be used together"
+            raise ValueError(msg)
+
+        cleaned_aliases: list[str] = []
+        if network_aliases is not None:
+            if isinstance(network_aliases, (str, bytes)):
+                msg = "network_aliases must be a sequence of strings, not a single str or bytes"
+                raise ValueError(msg)
+            for alias in network_aliases:
+                if not isinstance(alias, str) or not alias.strip():
+                    msg = "network_aliases entries must be non-empty strings"
+                    raise ValueError(msg)
+                cleaned_aliases.append(alias.strip())
+            if cleaned_aliases and normalized_network is None:
+                msg = "network_aliases requires network to be specified"
+                raise ValueError(msg)
+
+        return normalized_network, cleaned_aliases
+
     def resolve_service_host(self, container_host: str = "127.0.0.1") -> str:
         """Resolve the reachable host for container port communication.
 
@@ -364,6 +479,8 @@ class ContainerService(AbstractContextManager):
         image: str,
         *args: Any,
         service_name: str,
+        network: str | None = None,
+        network_aliases: Sequence[str] | None = None,
         **kwargs: Any,
     ) -> Container:
         """Create a managed container with session ownership labels.
@@ -375,11 +492,28 @@ class ContainerService(AbstractContextManager):
             image: The container image to run.
             *args: Positional arguments forwarded to containers.run.
             service_name: The logical service identifier.
+            network: Optional container network name to attach at creation time.
+            network_aliases: Optional DNS aliases to register on ``network``.
             **kwargs: Keyword arguments forwarded to containers.run.
 
         Returns:
             The created container instance.
         """
+        effective_network = network if network is not None else kwargs.get("network")
+        normalized_network, cleaned_aliases = self._normalize_network_options(
+            effective_network,
+            network_aliases,
+            network_mode=kwargs.get("network_mode"),
+        )
+        if normalized_network is not None:
+            kwargs["network"] = normalized_network
+            if cleaned_aliases:
+                raw_version = getattr(getattr(self._client, "api", None), "_version", None)
+                api_version = raw_version if isinstance(raw_version, str) and raw_version else "1.44"
+                kwargs["networking_config"] = {
+                    normalized_network: EndpointConfig(api_version, aliases=cleaned_aliases),
+                }
+
         kwargs["labels"] = self.container_labels(service_name)
         if not kwargs.get("name"):
             kwargs["name"] = self.container_name(service_name)
@@ -447,6 +581,8 @@ class ContainerService(AbstractContextManager):
         user: str | int | None = None,
         tmpfs: dict[str, str] | None = None,
         extra_hosts: dict[str, str] | None = None,
+        network: str | None = None,
+        network_aliases: Sequence[str] | None = None,
     ) -> Generator[ServiceContainer, None, None]:
         """Start and manage an ephemeral container service lifecycle.
 
@@ -481,6 +617,8 @@ class ContainerService(AbstractContextManager):
             user: Optional container user or numeric ``uid[:gid]`` override.
             tmpfs: Optional container tmpfs mount mapping (for example ``{"/run": "size=64m"}``).
             extra_hosts: Optional extra ``/etc/hosts`` hostname-to-IP mappings.
+            network: Optional container network name to join at creation time.
+            network_aliases: Optional DNS aliases to attach on ``network``.
 
         Yields:
             A ServiceContainer handle with host and port bindings.
@@ -491,6 +629,7 @@ class ContainerService(AbstractContextManager):
         if check is None and wait_for_log is None and not wait_for_health:
             msg = "Must set at least check, wait_for_log, or wait_for_health"
             raise ValueError(msg)
+        normalized_network, cleaned_aliases = self._normalize_network_options(network, network_aliases)
 
         extra_run_kwargs = self._build_extra_run_kwargs(
             platform=platform,
@@ -522,6 +661,8 @@ class ContainerService(AbstractContextManager):
                 mem_limit=mem_limit,
                 platform=platform,
                 extra_run_kwargs=extra_run_kwargs,
+                network=normalized_network,
+                network_aliases=cleaned_aliases or None,
             )
 
             host_port_val = _resolve_binding(container, container_port, protocol)
@@ -530,6 +671,7 @@ class ContainerService(AbstractContextManager):
                 container=container,
                 host=resolved_host,
                 port=host_port_val,
+                container_port=container_port,
             )
 
             _wait_for_readiness(
@@ -578,6 +720,8 @@ class ContainerService(AbstractContextManager):
         mem_limit: str | None,
         platform: str | None,
         extra_run_kwargs: dict[str, object],
+        network: str | None = None,
+        network_aliases: Sequence[str] | None = None,
     ) -> tuple[Container, bool]:
         """Acquire the per-service lock, ensure the image is present, and start or reload the container.
 
@@ -599,6 +743,8 @@ class ContainerService(AbstractContextManager):
                     image,
                     command,
                     service_name=service_name,
+                    network=network,
+                    network_aliases=network_aliases,
                     detach=True,
                     remove=True,
                     ports=ports_dict,
@@ -965,23 +1111,35 @@ def get_docker_client() -> DockerClient:
     return resolve_container_runtime().create_client()
 
 
+def remove_owned_networks(client: DockerClient, owner_id: str) -> None:
+    """Remove all networks owned by a specific session owner ID.
+
+    Args:
+        client: The Docker client to issue network removal calls against.
+        owner_id: The session owner identifier.
+    """
+    _remove_networks_by_filter(client, {"label": f"{OWNER_LABEL}={owner_id}"})
+
+
 def stop_owned_containers(client: DockerClient, owner_id: str) -> None:
-    """Stop all containers owned by a specific session owner ID.
+    """Stop all containers and remove all networks owned by a specific session owner ID.
 
     Args:
         client: The Docker client to issue stop and remove calls against.
         owner_id: The session owner identifier.
     """
     _stop_containers_by_filter(client, {"label": f"{OWNER_LABEL}={owner_id}"})
+    remove_owned_networks(client, owner_id)
 
 
 def stop_all_containers(client: DockerClient) -> None:
-    """Stop all containers managed by pytest_databases.
+    """Stop all containers and remove all networks managed by pytest_databases.
 
     Args:
         client: The Docker client to issue stop and remove calls against.
     """
     _stop_containers_by_filter(client, {"label": MANAGED_LABEL})
+    _remove_networks_by_filter(client, {"label": MANAGED_LABEL})
 
 
 def wait_for_container_health(
@@ -1190,6 +1348,26 @@ def _stop_containers_by_filter(client: DockerClient, filters: dict[str, str | li
             _stop_single_container(container)
         except APIError as exc:
             if exc.status_code not in {404, 409}:
+                raise
+
+
+def _remove_networks_by_filter(client: DockerClient, filters: dict[str, str | list[str] | bool]) -> None:
+    """Remove all container networks matching ``filters``."""
+    networks_api = getattr(client, "networks", None)
+    if networks_api is None:
+        return
+    for network in networks_api.list(filters=filters):
+        for attempt in range(3):
+            try:
+                network.remove()
+                break
+            except APIError as exc:
+                if exc.status_code == 404:
+                    break
+                if exc.status_code in {403, 409}:
+                    if attempt < 2:
+                        time.sleep(0.05 * (attempt + 1))
+                    continue
                 raise
 
 

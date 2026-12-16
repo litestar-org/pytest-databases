@@ -132,6 +132,65 @@ The same helpers are available on :class:`~pytest_databases.docker.postgres.Post
 matched literally, ``*_staging`` databases are kept). It also drops databases that other workers are still using, so
 call it only at the end of a session.
 
+Streaming Read Replicas
+-----------------------
+
+Use ``postgres_replication_service`` (:class:`~pytest_databases.docker.postgres.PostgresReplicationService`) to test
+read/write splitting and streaming replication lag without any third-party client drivers. The fixture creates a
+session-owned network, starts a primary server with ``wal_level=replica`` (``max_wal_senders=8``,
+``max_replication_slots=8``, ``hot_standby=on``), bootstraps a read-only standby via ``pg_basebackup``, provisions the
+target database (plus any ``postgres_template_options`` or ``init_sql``) on ``primary``, and waits for initial WAL sync:
+
+.. code-block:: python
+
+    from pytest_databases.docker.postgres import PostgresReplicationService
+
+    pytest_plugins = ["pytest_databases.docker.postgres"]
+
+
+    def test_postgres_streaming_replication(
+        postgres_replication_service: PostgresReplicationService,
+    ) -> None:
+        create_code, _ = postgres_replication_service.primary.exec_sql(
+            "CREATE TABLE items (id int PRIMARY KEY, name text); "
+            "INSERT INTO items (id, name) VALUES (1, 'widget');",
+        )
+        assert create_code == 0
+
+        postgres_replication_service.wait_for_sync()
+
+        read_code, output = postgres_replication_service.replica.exec_sql(
+            "SELECT name FROM items WHERE id = 1",
+            tuples_only=True,
+        )
+        assert read_code == 0
+        assert output.strip() == b"widget"
+
+        write_code, _ = postgres_replication_service.replica.exec_sql(
+            "INSERT INTO items (id, name) VALUES (2, 'blocked')",
+        )
+        assert write_code != 0
+
+:class:`~pytest_databases.docker.postgres.PostgresReplicationService` exposes ``primary`` and ``replica``
+(:class:`~pytest_databases.docker.postgres.PostgresService` instances with ``container_port=5432``), ``network`` (the
+session-scoped container network name), ``replication_user``, ``replication_password``, and
+:meth:`~pytest_databases.docker.postgres.PostgresReplicationService.wait_for_sync`
+(``wait_for_sync(*, timeout=15.0, pause=0.1)``), which reads ``pg_current_wal_lsn()`` on ``primary`` and polls
+``pg_last_wal_replay_lsn()`` on ``replica`` until WAL replay catches up.
+
+Under ``pytest-xdist``, ``postgres_replication_service`` honors ``xdist_postgres_isolation_level``:
+
+* ``"database"`` (the default) and ``"template"``: workers share one primary/replica container pair and session network
+  while each worker receives its own database (``<postgres_database>_<worker>``); template setup and ``init_sql`` run
+  on ``primary`` and sync to ``replica`` before yielding.
+* ``"server"``: each worker runs its own transient primary/replica pair and isolated network (with pinned port fixtures
+  ignored under ``pytest-xdist`` workers so parallel workers never collide).
+
+Pin host ports with ``postgres_replication_primary_port`` (env ``POSTGRES_REPLICATION_PRIMARY_PORT``) and
+``postgres_replication_replica_port`` (env ``POSTGRES_REPLICATION_REPLICA_PORT``), or build custom replication fixtures
+with :func:`~pytest_databases.docker.postgres.provide_postgres_replication_service`. Standalone fixtures calling
+:func:`~pytest_databases.docker.postgres.provide_postgres_service` also accept ``network`` and ``network_aliases``.
+
 Attaching to an External PostgreSQL Server
 ------------------------------------------
 
@@ -167,6 +226,9 @@ Available Fixtures
 * ``postgres_template_lock_dir``: Directory for the template lock file (``None`` means the system temp directory).
 * ``postgres_template_options``: A :class:`~pytest_databases.docker.postgres.PostgresTemplateOptions` combining the four fixtures above; every family service requests it.
 * ``postgres_service``: A fixture that provides a :class:`~pytest_databases.docker.postgres.PostgresService` instance (with ``dsn``, ``connection_config``, and ``exec_sql()``).
+* ``postgres_replication_primary_port``: Optional pinned host port for the primary container of ``postgres_replication_service`` (default ``None``, env ``POSTGRES_REPLICATION_PRIMARY_PORT``).
+* ``postgres_replication_replica_port``: Optional pinned host port for the replica container of ``postgres_replication_service`` (default ``None``, env ``POSTGRES_REPLICATION_REPLICA_PORT``).
+* ``postgres_replication_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresReplicationService` primary and streaming read-replica pair.
 * ``postgres_connection``: Deprecated fixture that yields a ``psycopg.Connection``.
 
 The following version-specific fixtures are also available. Each has its own
@@ -257,6 +319,7 @@ PostgreSQL services can be configured using environment variables:
 * ``ALLOYDB_OMNI_SHM_SIZE`` / ``ALLOYDB_OMNI_COMMAND`` / ``ALLOYDB_OMNI_LEGACY_COMMAND``: Shared memory size (``"512m"``) and postmaster command overrides for AlloyDB Omni
 * ``PYTEST_DATABASES_POSTGRES_BACKEND``: Default backend selector for ``postgres_any_service`` (``"docker"`` or ``"embedded"``)
 * ``POSTGRES_PORT`` / ``POSTGRES_NN_PORT`` / ``PGVECTOR_PORT`` / ``PGVECTOR_NN_PORT`` / ``PARADEDB_PORT`` / ``PARADEDB_NN_PORT`` / ``ALLOYDB_OMNI_PORT`` / ``ALLOYDB_OMNI_NN_PORT``: Pin a specific host-side port for the matching service fixture. When unset, the container runtime allocates a free ephemeral port.
+* ``POSTGRES_REPLICATION_PRIMARY_PORT`` / ``POSTGRES_REPLICATION_REPLICA_PORT``: Pin host-side ports for the ``postgres_replication_service`` primary and replica containers.
 
 Service API
 -----------

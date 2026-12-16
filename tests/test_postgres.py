@@ -18,6 +18,7 @@ from pytest_databases.docker.postgres import (
     ALLOYDB_OMNI_LEGACY_PRELOAD_LIBRARIES,
     ALLOYDB_OMNI_PRELOAD_LIBRARIES,
     PGVECTOR_INIT_SQL,
+    PostgresReplicationService,
     PostgresService,
     PostgresTemplateOptions,
     build_alloydb_omni_command,
@@ -27,6 +28,7 @@ from pytest_databases.docker.postgres import (
     provide_external_postgres_service,
     provide_postgres_connection,
     provide_postgres_logical_service,
+    provide_postgres_replication_service,
     provide_postgres_service,
 )
 from pytest_databases.helpers import ensure_template, resolve_template_name, tcp_port_open
@@ -44,7 +46,14 @@ def test_plugin_imports_without_psycopg(pytester: pytest.Pytester) -> None:
         pytester,
         "pytest_databases.docker.postgres",
         ("psycopg", "psycopg_pool"),
-        expected_attrs=("PostgresService", "provide_postgres_service", "postgres_service"),
+        expected_attrs=(
+            "PostgresService",
+            "PostgresReplicationService",
+            "provide_postgres_service",
+            "provide_postgres_replication_service",
+            "postgres_service",
+            "postgres_replication_service",
+        ),
     )
 
 
@@ -167,7 +176,7 @@ def test_deprecated_postgres_connection_warns(monkeypatch: pytest.MonkeyPatch) -
 def test_provide_postgres_service_readiness_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``provide_postgres_service`` configures a 60s readiness timeout for container startup."""
     fake_container = MagicMock()
-    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=fake_container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=fake_container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -213,7 +222,7 @@ def test_provide_postgres_service_readiness_probes_host_port(
     """Verify readiness needs the in-container ``psql`` check and a reachable published host port."""
     fake_container = MagicMock()
     fake_container.exec_run.return_value = SimpleNamespace(exit_code=exit_code, output=output)
-    fake_service = SimpleNamespace(host="127.0.0.1", port=55432, container=fake_container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=55432, container=fake_container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -574,7 +583,7 @@ def test_provide_postgres_service_template_isolation(
 ) -> None:
     """Verify ``"template"`` isolation builds the configured template and clones the service database from it."""
     container = RecordingContainer(_no_template_yet)
-    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -612,6 +621,7 @@ def test_provide_postgres_service_template_isolation(
         not in {
             "provide_postgres_service",
             "provide_postgres_logical_service",
+            "provide_postgres_replication_service",
             "provide_external_postgres_service",
             "postgres_any_service",
         }
@@ -633,11 +643,12 @@ def test_family_services_template_count() -> None:
         not in {
             "provide_postgres_service",
             "provide_postgres_logical_service",
+            "provide_postgres_replication_service",
             "provide_external_postgres_service",
             "postgres_any_service",
         }
     ]
-    assert len(service_fixtures) == 28
+    assert len(service_fixtures) == 29
 
 
 def test_xdist_isolate_template(pytester: pytest.Pytester) -> None:
@@ -722,7 +733,7 @@ def test_create_worker_database_and_provide_postgres_xdist_modes(
 
     container.exec_run.side_effect = None
     container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"1\n")
-    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -762,7 +773,11 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     from unittest.mock import MagicMock, patch
     import pytest
     from pytest_databases.docker import postgres as postgres_mod
-    from pytest_databases.docker.postgres import ExternalPostgresService, PostgresService
+    from pytest_databases.docker.postgres import (
+        ExternalPostgresService,
+        PostgresReplicationService,
+        PostgresService,
+    )
 
     pytest_plugins = ["pytest_databases.docker.postgres"]
 
@@ -770,7 +785,9 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     def docker_service():
         svc = MagicMock()
         ctx = MagicMock()
-        ctx.__enter__.return_value = SimpleNamespace(host="127.0.0.1", port=50051, container=MagicMock())
+        ctx.__enter__.return_value = SimpleNamespace(
+            host="127.0.0.1", port=50051, container=MagicMock(), container_port=5432
+        )
         ctx.__exit__.return_value = False
         svc.run.return_value = ctx
         return svc
@@ -781,9 +798,38 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             host=kwargs.get("host", "127.0.0.1"),
             port=kwargs.get("port") or 5432,
             container=MagicMock(),
+            container_port=5432,
             database=kwargs.get("database", "pytest_databases"),
             user=kwargs.get("user", "postgres"),
             password=kwargs.get("password", "super-secret"),
+        )
+
+    @contextmanager
+    def _fake_provide_replication_service(*args, **kwargs):
+        primary = PostgresService(
+            host=kwargs.get("host", "127.0.0.1"),
+            port=kwargs.get("primary_host_port") or 5432,
+            container=MagicMock(),
+            container_port=5432,
+            database=kwargs.get("database", "pytest_databases"),
+            user=kwargs.get("user", "postgres"),
+            password=kwargs.get("password", "super-secret"),
+        )
+        replica = PostgresService(
+            host=kwargs.get("host", "127.0.0.1"),
+            port=kwargs.get("replica_host_port") or 5433,
+            container=MagicMock(),
+            container_port=5432,
+            database=kwargs.get("database", "pytest_databases"),
+            user=kwargs.get("user", "postgres"),
+            password=kwargs.get("password", "super-secret"),
+        )
+        yield PostgresReplicationService(
+            primary=primary,
+            replica=replica,
+            network="pytest_databases_postgres-replication_test",
+            replication_user=kwargs.get("replication_user", "replicator"),
+            replication_password=kwargs.get("replication_password", "replicator-secret"),
         )
 
     @contextmanager
@@ -804,6 +850,7 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
         with (
             patch.object(postgres_mod, "provide_postgres_service", _fake_provide_service),
             patch.object(postgres_mod, "provide_postgres_logical_service", _fake_provide_service),
+            patch.object(postgres_mod, "provide_postgres_replication_service", _fake_provide_replication_service),
             patch.object(postgres_mod, "provide_external_postgres_service", _fake_provide_external),
             patch.object(postgres_mod, "provide_postgres_connection", _fake_provide_conn),
         ):
@@ -813,6 +860,7 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
                 ):
                     if name in {
                         "ExternalPostgresService",
+                        "PostgresReplicationService",
                         "PostgresService",
                         "PostgresServiceProtocol",
                         "PostgresTemplateOptions",
@@ -822,6 +870,7 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
                         "provide_default_postgres_session",
                         "provide_external_postgres_service",
                         "provide_postgres_logical_service",
+                        "provide_postgres_replication_service",
                         "provide_postgres_service",
                         "provide_postgres_connection",
                     }:
@@ -850,7 +899,7 @@ def test_provide_postgres_service_env_resources_and_init_sql(
 
     container = RecordingContainer()
     container.id = "pgcontainer123456"  # type: ignore[attr-defined]
-    fake_service = SimpleNamespace(host="127.0.0.1", port=15432, container=container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15432, container=container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -946,7 +995,9 @@ def test_provide_postgres_service_error_branches(
 
     container = RecordingContainer(_respond)
     run_ctx = MagicMock()
-    run_ctx.__enter__.return_value = SimpleNamespace(host="127.0.0.1", port=5432, container=container)
+    run_ctx.__enter__.return_value = SimpleNamespace(
+        host="127.0.0.1", port=5432, container=container, container_port=5432
+    )
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
     docker_service.run.return_value = run_ctx
@@ -1141,7 +1192,7 @@ def test_provide_postgres_and_external_template_init_sql_skip_duplicate_post_clo
     monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: 1)
 
     container = RecordingContainer(_no_template_yet)
-    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -1439,7 +1490,7 @@ def test_provide_postgres_service_env_credential_override_and_tmpfs(monkeypatch:
     monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: None)
     monkeypatch.setattr(postgres_mod, "tcp_port_open", lambda *_a, **_kw: True)
     container = RecordingContainer()
-    fake_service = SimpleNamespace(host="127.0.0.1", port=15432, container=container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15432, container=container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -1502,7 +1553,7 @@ def test_provide_postgres_logical_service_unit(monkeypatch: pytest.MonkeyPatch) 
         return SimpleNamespace(exit_code=0, output=b"1\n" if sql == "SELECT 1" else b"")
 
     container = RecordingContainer(_respond)
-    fake_service = SimpleNamespace(host="127.0.0.1", port=15433, container=container)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15433, container=container, container_port=5432)
     run_ctx = MagicMock()
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
@@ -1534,3 +1585,476 @@ def test_provide_postgres_logical_service_unit(monkeypatch: pytest.MonkeyPatch) 
         provide_postgres_logical_service(docker_service, max_replication_slots=0),
     ):
         pass
+
+
+def test_provide_postgres_service_forwards_network_and_container_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``provide_postgres_service`` forwards network options and ``container_port``."""
+    monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: None)
+    container = RecordingContainer()
+    fake_service = SimpleNamespace(host="127.0.0.1", port=25432, container=container, container_port=5432)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    docker_service = MagicMock()
+    docker_service.run.return_value = run_ctx
+
+    with provide_postgres_service(
+        docker_service,
+        image="postgres:18",
+        name="postgres",
+        host="127.0.0.1",
+        user="postgres",
+        password="pw",
+        xdist_postgres_isolate="database",
+        network="pytest_databases_net_test",
+        network_aliases=["pg-primary"],
+    ) as service:
+        assert service.container_port == 5432
+
+    run_kwargs = docker_service.run.call_args.kwargs
+    assert run_kwargs["network"] == "pytest_databases_net_test"
+    assert run_kwargs["network_aliases"] == ["pg-primary"]
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "expected_alias"),
+    [
+        pytest.param("Postgres_Primary_1", "postgres-primary-1", id="mixed-case-underscore"),
+        pytest.param("--My.Host--", "my-host", id="trim-separators"),
+        pytest.param("a" * 62 + "-b" * 10, "a" * 62, id="truncate-63-strip-trailing-hyphen"),
+    ],
+)
+def test_sanitize_network_alias_valid(raw_name: str, expected_alias: str) -> None:
+    """Verify RFC-1123 network alias normalization."""
+    assert postgres_mod._sanitize_network_alias(raw_name) == expected_alias
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "pattern"),
+    [
+        pytest.param({"user": ""}, "user must be non-empty", id="empty-user"),
+        pytest.param({"env": {"POSTGRES_USER": ""}}, "user must be non-empty", id="empty-env-user"),
+        pytest.param({"database": "bad-db"}, "Invalid PostgreSQL database identifier", id="invalid-database"),
+        pytest.param(
+            {"replication_user": "bad;role"},
+            "Invalid PostgreSQL database identifier",
+            id="invalid-replication-user",
+        ),
+        pytest.param({"replication_password": ""}, "replication_password must be non-empty", id="empty-repl-password"),
+        pytest.param({"max_wal_senders": 0}, "positive integers", id="zero-wal-senders"),
+        pytest.param({"max_wal_senders": True}, "positive integers", id="bool-wal-senders"),
+        pytest.param({"max_replication_slots": 0}, "positive integers", id="zero-repl-slots"),
+        pytest.param({"timeout": 0}, "positive finite number", id="zero-timeout"),
+        pytest.param({"timeout": True}, "positive finite number", id="bool-timeout"),
+        pytest.param({"pause": float("nan")}, "positive finite number", id="nan-pause"),
+        pytest.param({"pause": float("inf")}, "positive finite number", id="inf-pause"),
+        pytest.param({"name": "___"}, "Invalid network alias", id="invalid-alias-source"),
+    ],
+)
+def test_provide_postgres_replication_service_validation_errors(
+    kwargs: dict[str, Any],
+    pattern: str,
+) -> None:
+    """Verify invalid replication configuration raises ``ValueError`` before touching ``docker_service``."""
+    docker_service = MagicMock()
+    with (
+        pytest.raises(ValueError, match=pattern),
+        provide_postgres_replication_service(docker_service, **kwargs),
+    ):
+        pass
+    docker_service.ensure_network.assert_not_called()
+    docker_service.run.assert_not_called()
+
+
+class _FakeReplicationContainer:
+    """Fake container recording ``psql`` and ``sh`` calls for replication unit tests."""
+
+    def __init__(self, cid: str) -> None:
+        self.id = cid
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def exec_run(self, cmd: list[str], environment: dict[str, str] | None = None) -> Any:
+        self.calls.append((cmd, environment))
+        if cmd[0] == "sh":
+            return SimpleNamespace(exit_code=0, output=b"")
+        sql = cmd[-1]
+        if sql == "SHOW hba_file;":
+            return SimpleNamespace(exit_code=0, output=b"/var/lib/postgresql/data/pg_hba.conf\n")
+        if "FROM pg_roles" in sql or "FROM pg_database WHERE datname =" in sql:
+            return SimpleNamespace(exit_code=0, output=b"")
+        if sql == "SELECT pg_current_wal_lsn()":
+            return SimpleNamespace(exit_code=0, output=b"0/16A2D88\n")
+        if "pg_last_wal_replay_lsn()" in sql or "pg_stat_wal_receiver" in sql:
+            return SimpleNamespace(exit_code=0, output=b"t\n")
+        if sql == "SELECT 1":
+            return SimpleNamespace(exit_code=0, output=b"1\n")
+        return SimpleNamespace(exit_code=0, output=b"")
+
+
+def _make_fake_replication_harness(tmp_path: Path) -> SimpleNamespace:
+    primary_container = _FakeReplicationContainer("primary-ctr-id")
+    replica_container = _FakeReplicationContainer("replica-ctr-id")
+    primary_raw = SimpleNamespace(host="127.0.0.1", port=25432, container=primary_container, container_port=5432)
+    replica_raw = SimpleNamespace(host="127.0.0.1", port=25433, container=replica_container, container_port=5432)
+    run_calls: list[dict[str, Any]] = []
+    lifecycle_events: list[str] = []
+
+    def fake_run(**kwargs: Any) -> Any:
+        run_calls.append(kwargs)
+        role = "primary" if len(run_calls) == 1 else "replica"
+        target_svc = primary_raw if role == "primary" else replica_raw
+
+        @contextmanager
+        def _ctx() -> Any:
+            lifecycle_events.append(f"enter:{role}")
+            try:
+                yield target_svc
+            finally:
+                lifecycle_events.append(f"exit:{role}")
+
+        return _ctx()
+
+    docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
+    docker_service.ensure_network.side_effect = lambda net: f"pytest_databases_{net}_owner"
+    docker_service.run.side_effect = fake_run
+    return SimpleNamespace(
+        docker_service=docker_service,
+        primary_container=primary_container,
+        replica_container=replica_container,
+        primary_raw=primary_raw,
+        replica_raw=replica_raw,
+        run_calls=run_calls,
+        lifecycle_events=lifecycle_events,
+    )
+
+
+@pytest.mark.parametrize(
+    ("isolate", "worker_env"),
+    [
+        pytest.param("database", None, id="database-serial"),
+        pytest.param("database", "gw0", id="database-xdist"),
+        pytest.param("template", None, id="template-serial"),
+        pytest.param("template", "gw0", id="template-xdist"),
+        pytest.param("server", None, id="server-serial"),
+        pytest.param("server", "gw0", id="server-xdist"),
+    ],
+)
+def test_provide_postgres_replication_service_unit_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    isolate: PostgresXdistIsolationLevel,
+    worker_env: str | None,
+) -> None:
+    """Verify replication container wiring, xdist isolation, probe order, bootstrap, and teardown order."""
+    if worker_env is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker_env)
+
+    probe_ports_open = False
+    tcp_probes: list[tuple[str, int]] = []
+
+    def fake_tcp_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
+        del timeout
+        tcp_probes.append((host, port))
+        return probe_ports_open
+
+    monkeypatch.setattr(postgres_mod, "tcp_port_open", fake_tcp_port_open)
+    harness = _make_fake_replication_harness(tmp_path)
+
+    worker_suffix = "_0" if worker_env is not None else ""
+    expected_net = f"pg_repl{worker_suffix}" if isolate == "server" else "pg_repl"
+    expected_primary_name = f"pg_repl-primary{worker_suffix}" if isolate == "server" else "pg_repl-primary"
+    expected_replica_name = f"pg_repl-replica{worker_suffix}" if isolate == "server" else "pg_repl-replica"
+    expected_db = f"appdb{worker_suffix}" if isolate != "server" else "appdb"
+
+    with provide_postgres_replication_service(
+        harness.docker_service,
+        name="pg_repl",
+        database="appdb",
+        primary_host_port=35432,
+        replica_host_port=35433,
+        xdist_postgres_isolate=isolate,
+        template=PostgresTemplateOptions(name="tpl", setup="CREATE TABLE items (id int);", lock_dir=tmp_path),
+        env={
+            "POSTGRES_USER": "custom_u",
+            "POSTGRES_PASSWORD": "custom_pw",
+            "PGDATA": "/bad",
+            "PGPASSWORD": "bad",
+            "POSTGRES_PRIMARY_HOST": "bad",
+            "POSTGRES_PRIMARY_PORT": "9999",
+            "POSTGRES_REPL_USER": "bad",
+            "POSTGRES_DB": "bad",
+            "POSTGRES_HOST_AUTH_METHOD": "trust",
+            "PGAPPNAME": "keep-me",
+        },
+        shm_size="128m",
+        mem_limit="512m",
+        init_sql="CREATE TABLE extra (id int);",
+    ) as repl_svc:
+        assert repl_svc.network == f"pytest_databases_{expected_net}_owner"
+        assert (repl_svc.primary.user, repl_svc.primary.password, repl_svc.primary.database) == (
+            "custom_u",
+            "custom_pw",
+            expected_db,
+        )
+        assert (repl_svc.replica.user, repl_svc.replica.password, repl_svc.replica.database) == (
+            "custom_u",
+            "custom_pw",
+            expected_db,
+        )
+        assert repl_svc.primary.container_port == 5432
+        assert repl_svc.replica.container_port == 5432
+
+        before_p = len(harness.primary_container.calls)
+        before_r = len(harness.replica_container.calls)
+        assert harness.run_calls[0]["check"](harness.primary_raw) is False
+        assert harness.run_calls[1]["check"](harness.replica_raw) is False
+        assert len(harness.primary_container.calls) == before_p
+        assert len(harness.replica_container.calls) == before_r
+
+        probe_ports_open = True
+        assert harness.run_calls[0]["check"](harness.primary_raw) is True
+        assert harness.run_calls[1]["check"](harness.replica_raw) is True
+        assert tcp_probes[-2:] == [("127.0.0.1", 25432), ("127.0.0.1", 25433)]
+
+    assert harness.lifecycle_events == ["enter:primary", "enter:replica", "exit:replica", "exit:primary"]
+    harness.docker_service.ensure_network.assert_called_once_with(expected_net)
+
+    primary_run, replica_run = harness.run_calls
+    assert primary_run["name"] == expected_primary_name
+    assert replica_run["name"] == expected_replica_name
+    assert "_None" not in primary_run["name"]
+    assert "_None" not in replica_run["name"]
+    assert primary_run["network_aliases"] == [expected_primary_name.replace("_", "-")]
+    assert replica_run["network_aliases"] == [expected_replica_name.replace("_", "-")]
+    assert primary_run["transient"] is (isolate == "server")
+    assert replica_run["transient"] is (isolate == "server")
+    assert primary_run["host_port"] == (None if isolate == "server" and worker_env is not None else 35432)
+    assert replica_run["host_port"] == (None if isolate == "server" and worker_env is not None else 35433)
+
+    assert primary_run["command"] == [
+        "postgres",
+        "-c",
+        "wal_level=replica",
+        "-c",
+        "max_wal_senders=8",
+        "-c",
+        "max_replication_slots=8",
+        "-c",
+        "hot_standby=on",
+        "-c",
+        "listen_addresses=*",
+    ]
+    assert replica_run["entrypoint"] == ["sh", "-eu", "-c"]
+    assert replica_run["command"] == [
+        postgres_mod._POSTGRES_REPLICA_BOOTSTRAP_OUTER,
+        "pg-replica-bootstrap",
+        postgres_mod._POSTGRES_REPLICA_BOOTSTRAP_INNER,
+    ]
+    assert "chmod 700" in postgres_mod._POSTGRES_REPLICA_BOOTSTRAP_OUTER
+    assert "pg_basebackup" in postgres_mod._POSTGRES_REPLICA_BOOTSTRAP_INNER
+    assert replica_run["env"] == {
+        "PGAPPNAME": "keep-me",
+        "PGDATA": "/var/lib/postgresql/replica-data",
+        "PGPASSWORD": "replicator-secret",
+        "POSTGRES_PRIMARY_HOST": expected_primary_name.replace("_", "-"),
+        "POSTGRES_PRIMARY_PORT": "5432",
+        "POSTGRES_REPL_USER": "replicator",
+    }
+
+    primary_sql = [cmd[-1] for cmd, _env in harness.primary_container.calls if cmd[0] == "psql"]
+    assert any('CREATE ROLE "replicator" WITH REPLICATION LOGIN PASSWORD' in sql for sql in primary_sql)
+    assert "SHOW hba_file;" in primary_sql
+    assert "SELECT pg_reload_conf();" in primary_sql
+    assert "SELECT pg_current_wal_lsn()" in primary_sql
+    assert [cmd for cmd, _env in harness.primary_container.calls if cmd[0] == "sh"] == [
+        [
+            "sh",
+            "-eu",
+            "-c",
+            'if ! grep -Fqx -- "$2" "$1"; then printf "%s\\n" "$2" >> "$1"; fi',
+            "pg-hba-update",
+            "/var/lib/postgresql/data/pg_hba.conf",
+            "host replication replicator all md5",
+        ]
+    ]
+    replica_sql = [cmd[-1] for cmd, _env in harness.replica_container.calls if cmd[0] == "psql"]
+    assert (
+        "SELECT pg_is_in_recovery() AND EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming')"
+        in replica_sql
+    )
+    assert "SELECT pg_last_wal_replay_lsn() >= '0/16A2D88'::pg_lsn" in replica_sql
+
+
+def test_postgres_replication_service_fixture_forwards_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``postgres_replication_service`` forwards port, template, and isolation fixtures."""
+    captured: list[dict[str, Any]] = []
+
+    @contextmanager
+    def _spy_provide(*args: Any, **kwargs: Any) -> Any:
+        del args
+        captured.append(kwargs)
+        yield MagicMock()
+
+    monkeypatch.setattr(postgres_mod, "provide_postgres_replication_service", _spy_provide)
+    fixture_fn = unwrap_fixture(postgres_mod.postgres_replication_service)
+    tpl = PostgresTemplateOptions(name="repl_tpl")
+    gen = fixture_fn(
+        docker_service=MagicMock(),
+        postgres_image="postgres:18",
+        xdist_postgres_isolation_level="database",
+        postgres_host="127.0.0.1",
+        postgres_user="postgres",
+        postgres_password="secret",
+        postgres_database="pytest_databases",
+        postgres_replication_primary_port=45432,
+        postgres_replication_replica_port=45433,
+        postgres_template_options=tpl,
+        postgres_startup_timeout=75,
+    )
+    next(gen)
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    assert len(captured) == 1
+    assert captured[0]["primary_host_port"] == 45432
+    assert captured[0]["replica_host_port"] == 45433
+    assert captured[0]["template"] is tpl
+    assert captured[0]["timeout"] == 75
+
+
+def test_postgres_replication_service_wait_for_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``PostgresReplicationService.wait_for_sync`` catch-up, error handling, timeout, and validation."""
+    monkeypatch.setattr(postgres_mod.time, "sleep", lambda _s: None)
+    primary_container = MagicMock()
+    replica_container = MagicMock()
+    primary_svc = PostgresService(
+        host="127.0.0.1",
+        port=5432,
+        container=primary_container,
+        container_port=5432,
+        database="postgres",
+        user="postgres",
+        password="pw",
+    )
+    replica_svc = PostgresService(
+        host="127.0.0.1",
+        port=5433,
+        container=replica_container,
+        container_port=5432,
+        database="postgres",
+        user="postgres",
+        password="pw",
+    )
+    repl = PostgresReplicationService(
+        primary=primary_svc,
+        replica=replica_svc,
+        network="net",
+        replication_user="replicator",
+        replication_password="secret",
+    )
+
+    primary_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"0/2000100\n")
+    replica_container.exec_run.side_effect = [
+        SimpleNamespace(exit_code=0, output=b"f\n"),
+        SimpleNamespace(exit_code=0, output=b"t\n"),
+    ]
+    repl.wait_for_sync(timeout=5.0, pause=0.05)
+    assert replica_container.exec_run.call_count == 2
+
+    primary_container.exec_run.return_value = SimpleNamespace(exit_code=1, output=b"primary err")
+    with pytest.raises(RuntimeError, match="Failed to read primary WAL LSN"):
+        repl.wait_for_sync()
+
+    primary_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"0/2000100\n")
+    replica_container.exec_run.side_effect = [SimpleNamespace(exit_code=1, output=b"replica err")]
+    with pytest.raises(RuntimeError, match="Failed to query replica WAL replay LSN"):
+        repl.wait_for_sync()
+
+    replica_container.exec_run.side_effect = None
+    replica_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"f\n")
+    ticks = iter([0.0, 0.2, 2.5])
+    monkeypatch.setattr(postgres_mod.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(TimeoutError, match="0/2000100"):
+        repl.wait_for_sync(timeout=1.0, pause=0.05)
+
+
+@pytest.mark.parametrize(
+    ("timeout", "pause"),
+    [
+        pytest.param(0, 0.1, id="zero-timeout"),
+        pytest.param(-1.0, 0.1, id="negative-timeout"),
+        pytest.param(True, 0.1, id="bool-timeout"),
+        pytest.param(float("nan"), 0.1, id="nan-timeout"),
+        pytest.param(float("inf"), 0.1, id="inf-timeout"),
+        pytest.param(1.0, 0, id="zero-pause"),
+        pytest.param(1.0, False, id="bool-pause"),
+        pytest.param(1.0, float("nan"), id="nan-pause"),
+    ],
+)
+def test_postgres_replication_wait_for_sync_invalid_args(timeout: Any, pause: Any) -> None:
+    """Verify ``wait_for_sync`` rejects non-positive, non-finite, or boolean timing arguments."""
+    svc = PostgresService(
+        host="127.0.0.1",
+        port=5432,
+        container=MagicMock(),
+        container_port=5432,
+        database="postgres",
+        user="postgres",
+        password="pw",
+    )
+    repl = PostgresReplicationService(
+        primary=svc,
+        replica=svc,
+        network="net",
+        replication_user="replicator",
+        replication_password="secret",
+    )
+    with pytest.raises(ValueError, match="positive finite number"):
+        repl.wait_for_sync(timeout=timeout, pause=pause)
+
+
+def test_postgres_replication_live(pytester: pytest.Pytester) -> None:
+    """Verify ``postgres_replication_service`` replicates writes from primary to read-only replica."""
+    pytester.makepyfile("""
+from pytest_databases.docker.postgres import PostgresReplicationService
+
+pytest_plugins = ["pytest_databases.docker.postgres"]
+
+
+def test_streaming_replication(postgres_replication_service: PostgresReplicationService) -> None:
+    p_code, p_out = postgres_replication_service.primary.exec_sql(
+        "SELECT pg_is_in_recovery()",
+        tuples_only=True,
+    )
+    assert (p_code, p_out.strip()) == (0, b"f")
+
+    r_code, r_out = postgres_replication_service.replica.exec_sql(
+        "SELECT pg_is_in_recovery()",
+        tuples_only=True,
+    )
+    assert (r_code, r_out.strip()) == (0, b"t")
+
+    c_code, c_out = postgres_replication_service.primary.exec_sql(
+        "CREATE TABLE repl_items (id int PRIMARY KEY, label text); "
+        "INSERT INTO repl_items (id, label) VALUES (1, 'replicated');"
+    )
+    assert c_code == 0, c_out
+
+    postgres_replication_service.wait_for_sync()
+
+    s_code, s_out = postgres_replication_service.replica.exec_sql(
+        "SELECT label FROM repl_items WHERE id = 1",
+        tuples_only=True,
+    )
+    assert (s_code, s_out.strip()) == (0, b"replicated")
+
+    w_code, _w_out = postgres_replication_service.replica.exec_sql(
+        "INSERT INTO repl_items (id, label) VALUES (2, 'blocked');"
+    )
+    assert w_code != 0
+""")
+    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
+    result.assert_outcomes(passed=1)

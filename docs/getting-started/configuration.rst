@@ -50,22 +50,75 @@ Container Ownership and Teardown
 
 Each session derives an owner ID from the pytest root path. Containers are named
 ``pytest_databases_<service>_<owner>`` and carry the labels ``pytest_databases``, ``pytest_databases.owner`` (the owner
-ID) and ``pytest_databases.service``. At session start and end, ``pytest-databases`` only removes containers whose
-``pytest_databases.owner`` label matches the current session, so separate checkouts never stop each other's
-containers. Each active session also holds an advisory OS file lease under its owner ID: if two local ``pytest``
-processes run against the same checkout at the same time, shared containers remain running until the final active
-session exits, while stale leases from crashed processes or processes terminated with ``SIGKILL`` are released by the
-kernel and cleaned up on the next run.
+ID) and ``pytest_databases.service``. Container creation and reuse in
+:class:`~pytest_databases._service.ContainerService` are serialized unconditionally by a per-service
+``filelock.FileLock`` inside ``temp_dir``, protecting both ``pytest-xdist`` workers and non-xdist or threaded runs.
+When :meth:`~pytest_databases._service.ContainerService.run_container` hits an HTTP ``409`` name conflict, it inspects
+the existing container once and force-removes non-running orphans (``created``, ``exited``, ``dead``, or ``stopped``)
+before retrying, while leaving ``running``, ``restarting``, or ``paused`` containers untouched and re-raising the
+``409`` error.
+
+At session start and end, ``pytest-databases`` only removes containers and networks whose ``pytest_databases.owner``
+label matches the current session, so separate checkouts never stop each other's containers. Transient containers
+(``transient=True``) are immediately killed and force-removed on context exit rather than waiting for a grace period,
+unless ``--keep-containers`` is active. Each active session also holds an advisory OS file lease under its owner ID: if
+two local ``pytest`` processes run against the same checkout at the same time, shared containers remain running until
+the final active session exits, while stale leases from crashed processes or processes terminated with ``SIGKILL`` are
+released by the kernel and cleaned up on the next run.
 
 * ``PYTEST_DATABASES_NAMESPACE``: suffix appended to the owner ID. Set it to run two sessions from the same checkout
   at the same time without sharing containers.
 * ``--keep-containers`` or ``PYTEST_DATABASES_KEEP_CONTAINERS`` (``1``, ``true``, ``yes``, ``on``, ...): leave the
   containers running after the session. The next session with the same owner ID reuses them.
 
-``pytest_databases.has_active_owner_sessions(owner_id)`` inspects whether another live session currently holds a lease
-for ``owner_id``. ``pytest_databases.stop_owned_containers(client, owner_id)`` and
-``pytest_databases.stop_all_containers(client)`` remove containers by hand; the latter removes every container labelled
-``pytest_databases`` regardless of owner.
+:func:`~pytest_databases._service.has_active_owner_sessions` (``pytest_databases.has_active_owner_sessions(owner_id)``)
+inspects whether another live session currently holds a lease for ``owner_id``.
+:func:`~pytest_databases._service.stop_owned_containers` (``pytest_databases.stop_owned_containers(client, owner_id)``)
+stops owned containers and automatically reaps owned networks via
+:func:`~pytest_databases._service.remove_owned_networks`
+(``pytest_databases.remove_owned_networks(client, owner_id)``), retrying briefly if endpoints are still detaching.
+:func:`~pytest_databases._service.stop_all_containers` (``pytest_databases.stop_all_containers(client)``) removes every
+container and network labelled ``pytest_databases`` regardless of owner.
+
+Container Networks and Readiness
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Multi-container fixtures share session-scoped Docker or Podman networks created via
+:meth:`~pytest_databases._service.ContainerService.ensure_network` (``ensure_network(name, *, driver="bridge",
+internal=False) -> str``). ``ensure_network`` acquires a per-network ``filelock.FileLock`` inside ``temp_dir``,
+matches existing networks by exact name, and applies ``pytest_databases=true``, ``pytest_databases.owner``, and
+``pytest_databases.network`` (:data:`~pytest_databases._service.NETWORK_LABEL`) so owned networks are cleaned up
+automatically alongside containers.
+
+Both :meth:`~pytest_databases._service.ContainerService.run` and
+:meth:`~pytest_databases._service.ContainerService.run_container` accept ``network`` and ``network_aliases`` to attach
+containers at creation time and register DNS aliases via ``EndpointConfig`` before the container entrypoint starts.
+``network_aliases`` requires ``network`` to be set, and ``network`` cannot be combined with ``network_mode``:
+
+.. code-block:: python
+
+   from pytest_databases._service import ContainerService
+
+   def start_paired_services(container_service: ContainerService) -> str:
+       network_name = container_service.ensure_network("app-mesh")
+       with container_service.run(
+           image="postgres:18",
+           container_port=5432,
+           name="mesh-primary",
+           wait_for_log="database system is ready to accept connections",
+           network=network_name,
+           network_aliases=["primary-db"],
+       ):
+           return network_name
+
+During ``wait_for_log`` readiness checks, :meth:`~pytest_databases._service.ContainerService.run` polls the trailing
+``200`` log lines (``logs(tail=200)``) instead of fetching full container logs on every iteration. When reusing an
+existing container (for example under ``--keep-containers`` or across ``pytest-xdist`` workers), a first tail miss
+falls back once to the full container log, and a final full-log check runs before timing out. If ``wait_for_log`` or
+``check`` still does not pass within ``timeout`` seconds, ``run()`` raises
+:class:`~pytest_databases._service.ServiceReadinessTimeoutError` (also exported as
+``pytest_databases.ServiceReadinessTimeoutError``), which inherits from both ``TimeoutError`` and ``ValueError`` (keeping
+``except ValueError`` handlers compatible) and includes the trailing ``50`` lines of container logs.
 
 Custom Container Options and File Transfers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -73,12 +126,17 @@ Custom Container Options and File Transfers
 ``container_service`` (aliased as ``docker_service``) exposes ``temp_dir`` (:attr:`~pytest_databases._service.ContainerService.temp_dir`), a session-scoped temporary :class:`pathlib.Path` for cross-worker ``filelock.FileLock`` coordination and session state files.
 
 Custom fixtures calling ``container_service.run(...)`` can pass ``user``, ``tmpfs``, ``extra_hosts``, ``volumes``,
-``shm_size``, ``mem_limit``, ``entrypoint``, ``command``, ``privileged``, ``ipc_mode``, ``cap_add``, ``devices`` and
-``hostname`` directly to the container runtime. When ``exec_after_start`` is set on a shared container, it runs once
-per container under a cross-worker file lock and raises ``RuntimeError`` if the command exits with a non-zero status.
+``shm_size``, ``mem_limit``, ``entrypoint``, ``command``, ``privileged``, ``ipc_mode``, ``cap_add``, ``devices``,
+``hostname``, ``network`` and ``network_aliases`` directly to the container runtime. When ``exec_after_start`` is set on
+a shared container, it runs once per container under a cross-worker file lock and raises ``RuntimeError`` if the command
+exits with a non-zero status.
 
-Every container-backed service inherits from :class:`~pytest_databases.types.ServiceContainer`, which exposes stdlib
-tar-archive transfer and command helpers without requiring ``docker cp`` or host client CLIs:
+Every container-backed service inherits from :class:`~pytest_databases.types.ServiceContainer`, which exposes ``host``,
+the published host ``port``, the keyword-only :attr:`~pytest_databases.types.ServiceContainer.container_port`
+(``int | None = None``) internal port, and stdlib tar-archive transfer and command helpers without requiring
+``docker cp`` or host client CLIs. :meth:`~pytest_databases._service.ContainerService.run`,
+:class:`~pytest_databases.docker.postgres.PostgresService`, and :class:`~pytest_databases.docker.mysql.MySQLService`
+populate ``container_port``, while other provider dataclasses keep ``container_port=None`` until wired:
 
 * ``service.copy_to(source, destination_dir, *, arcname=None, mode=None, uid=None, gid=None)``
   (:func:`~pytest_databases.types.copy_to_container`): upload a host file or directory into the running container,
