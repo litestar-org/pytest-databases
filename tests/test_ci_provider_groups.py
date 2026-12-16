@@ -49,8 +49,9 @@ def test_live_manifest_validates_against_repository_inventory() -> None:
     manifest = load_manifest()
     validate_manifest(manifest, project_root=PROJECT_ROOT)
     assert manifest["supported_python_versions"] == ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    assert len(manifest["providers"]) == 37
-    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 73
+    assert len(manifest["providers"]) == 38
+    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 74
+    assert manifest["providers"]["maildotnull"]["images"] == ["maildotnull/maildotnull:0.1.18"]
     assert manifest["providers"]["minio"]["images"] == ["cgr.dev/chainguard/minio:latest"]
     assert manifest["providers"]["spanner"]["images"] == ["gcr.io/cloud-spanner-emulator/emulator:latest"]
     assert manifest["providers"]["bigquery"]["images"] == ["ghcr.io/goccy/bigquery-emulator:0.8.1"]

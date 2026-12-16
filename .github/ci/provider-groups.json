@@ -59,6 +59,7 @@
     "tests/test_gizmosql.py::test_plugin_imports_without_adbc_driver_flightsql",
     "tests/test_hardcharger.py::test_plugin_imports_without_adbc_driver_hardcharger",
     "tests/test_localstack.py::test_plugin_imports_without_aws_clients",
+    "tests/test_maildotnull.py::test_plugin_imports_without_email_clients",
     "tests/test_mailpit.py::test_plugin_imports_without_smtp_clients",
     "tests/test_mariadb.py::test_plugin_imports_without_mariadb",
     "tests/test_minio.py::test_plugin_imports_without_minio",
@@ -206,6 +207,12 @@
       "test_paths": ["tests/test_localstack.py"],
       "images": ["ministackorg/ministack:latest"],
       "docs_globs": ["docs/supported-databases/localstack.rst"]
+    },
+    "maildotnull": {
+      "source_globs": ["src/pytest_databases/docker/maildotnull.py"],
+      "test_paths": ["tests/test_maildotnull.py"],
+      "images": ["maildotnull/maildotnull:0.1.18"],
+      "docs_globs": ["docs/supported-databases/maildotnull.rst"]
     },
     "mailpit": {
       "source_globs": ["src/pytest_databases/docker/mailpit.py"],

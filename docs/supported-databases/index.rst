@@ -229,6 +229,11 @@ Object Storage, Messaging, and Cloud Emulators
      - ``cloudflare_service``
      - ``database``
      - :doc:`cloudflare`
+   * - MailDotNull (HTTP & SMTP)
+     - ``pytest_databases.docker.maildotnull``
+     - ``maildotnull_service`` / ``maildotnull_inbox``
+     - ``server``
+     - :doc:`maildotnull`
    * - Mailpit (SMTP)
      - ``pytest_databases.docker.mailpit``
      - ``mailpit_service`` / ``mailpit_inbox``
@@ -274,4 +279,5 @@ Object Storage, Messaging, and Cloud Emulators
    localstack
    floci
    cloudflare
+   maildotnull
    mailpit
