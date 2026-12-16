@@ -27,6 +27,7 @@
     ".github/release.yml",
     ".github/workflows/ci-full.yml",
     ".github/workflows/docs.yml",
+    ".github/workflows/mirror-images.yml",
     ".github/workflows/pr-title.yaml",
     ".github/workflows/release.yaml",
     ".gitignore",
