@@ -35,9 +35,9 @@ Available Fixtures
 
 * ``elasticsearch_service_memory_limit``: Memory limit for the Elasticsearch container (default: ``1g``).
 * ``elasticsearch_service``: Provides an Elasticsearch service (aliases ``elasticsearch_8_service``).
-* ``elasticsearch_7_image``, ``elasticsearch_7_service``: Elasticsearch 7.x container service.
-* ``elasticsearch_8_image``, ``elasticsearch_8_service``: Elasticsearch 8.x container service.
-* ``elasticsearch_9_image``, ``elasticsearch_9_service``: Elasticsearch 9.x container service.
+* ``elasticsearch_7_image``, ``elasticsearch_7_service``: Elasticsearch 7.x container service (default: ``elasticsearch:7.17.28``).
+* ``elasticsearch_8_image``, ``elasticsearch_8_service``: Elasticsearch 8.x container service (default: ``elasticsearch:8.19.26``).
+* ``elasticsearch_9_image``, ``elasticsearch_9_service``: Elasticsearch 9.x container service (default: ``elasticsearch:9.5.7``).
 
 Service API
 -----------

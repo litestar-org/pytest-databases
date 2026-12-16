@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pytest_databases.docker import floci
+from pytest_databases.docker.azure_blob import AZURE_API_VERSION
 from pytest_databases.docker.floci import (
     DEFAULT_FLOCI_AWS_IMAGE,
     DEFAULT_FLOCI_AZ_IMAGE,
@@ -31,12 +32,16 @@ from pytest_databases.docker.floci import (
     FlociGCPService,
     FlociOCIService,
     check_floci_health,
+    ensure_az_container,
     ensure_gcs_bucket,
     ensure_oci_bucket,
     floci_aws_default_bucket_name,
+    floci_az_default_container_name,
     floci_gcp_compat_proxy,
     floci_gcp_default_bucket_name,
+    floci_gcp_project,
     floci_oci_default_bucket_name,
+    floci_resource_prefix,
     provide_floci_container,
     provide_floci_gcp_service,
 )
@@ -131,19 +136,20 @@ FLOCI_LIVE_CASES = {
         assert status == 200
     """,
     "azure": """
-    from pytest_databases.docker.azure_blob import azurite_container_exists, ensure_azurite_container
+    from pytest_databases.docker.azure_blob import azurite_container_exists
 
     def test_cloud(floci_az_service) -> None:
         service = floci_az_service
         assert check_floci_health(service.host, service.port, "/_floci/health")["status"] == "UP"
-        options = {
-            "account_url": service.blob_endpoint,
-            "account_name": service.account_name,
-            "account_key": service.account_key,
-            "container_name": f"{service.resource_prefix}container",
-        }
-        assert ensure_azurite_container(**options)
-        assert azurite_container_exists(**options)
+        container_name = f"{service.resource_prefix}container"
+        service.ensure_container(container_name)
+        service.ensure_container(container_name)
+        assert azurite_container_exists(
+            account_url=service.blob_endpoint,
+            account_name=service.account_name,
+            account_key=service.account_key,
+            container_name=container_name,
+        )
     """,
     "gcp": """
     from pytest_databases.helpers import http_request
@@ -376,6 +382,71 @@ def test_floci_aws_service_ensure_bucket_loopback() -> None:
     assert recorded[0][2]["authorization"].startswith("AWS4-HMAC-SHA256 ")
 
 
+def test_ensure_az_container_and_floci_azure_service_loopback(monkeypatch: MonkeyPatch) -> None:
+    """Verify ensure_az_container and FlociAzureService.ensure_container handle 201, 409, errors, and IPv6."""
+    recorded: list[tuple[str, str, dict[str, str]]] = []
+    next_response: tuple[int, dict[str, str], bytes] = (201, {}, b"")
+
+    def handle_req(method: str, path: str, headers: dict[str, str], _body: bytes) -> tuple[int, dict[str, str], bytes]:
+        recorded.append((method, path, headers))
+        return next_response
+
+    with _floci_loopback_server(handle_req) as port:
+        assert ensure_az_container("127.0.0.1", port, "my-container") is True
+        assert recorded[-1][0] == "PUT"
+        assert recorded[-1][1] == "/devstoreaccount1/my-container?restype=container"
+        assert recorded[-1][2]["content-length"] == "0"
+        assert recorded[-1][2]["x-ms-version"] == AZURE_API_VERSION
+        assert recorded[-1][2]["x-ms-date"]
+        assert recorded[-1][2]["authorization"].startswith("SharedKey devstoreaccount1:")
+
+        next_response = (409, {"X-Ms-Error-Code": "ContainerAlreadyExists"}, b"<Error/>")
+        assert ensure_az_container("127.0.0.1", port, "my-container") is False
+
+        service = FlociAzureService(
+            container=MagicMock(),
+            host="127.0.0.1",
+            port=port,
+            endpoint_url=f"http://127.0.0.1:{port}",
+            resource_prefix="pytest-databases-",
+            account_name="devstoreaccount1",
+            account_key=floci._AZURITE_DEFAULT_KEY,
+        )
+        next_response = (201, {}, b"")
+        service.ensure_container("my-container")
+        next_response = (409, {"x-ms-error-code": "ContainerAlreadyExists"}, b"")
+        service.ensure_container("my-container")
+        assert len(recorded) == 4
+
+        next_response = (409, {"x-ms-error-code": "ContainerBeingDeleted"}, b"being deleted")
+        with pytest.raises(RuntimeError, match=r"HTTP 409.*being deleted"):
+            ensure_az_container("127.0.0.1", port, "my-container")
+
+        next_response = (409, {}, b"conflict without header")
+        with pytest.raises(RuntimeError, match=r"HTTP 409.*conflict without header"):
+            ensure_az_container("127.0.0.1", port, "my-container")
+
+        next_response = (403, {}, b"forbidden")
+        with pytest.raises(RuntimeError, match=r"HTTP 403.*forbidden"):
+            ensure_az_container("127.0.0.1", port, "my-container")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    with pytest.raises(RuntimeError, match="Failed to create Azure Blob container"):
+        ensure_az_container("127.0.0.1", closed_port, "my-container", timeout=0.5)
+
+    captured_urls: list[str] = []
+
+    def fake_send_http_request(url: str, **_kwargs: Any) -> tuple[int, dict[str, str], bytes]:
+        captured_urls.append(url)
+        return 201, {}, b""
+
+    monkeypatch.setattr(floci, "send_http_request", fake_send_http_request)
+    assert ensure_az_container("::1", 4577, "my-container") is True
+    assert captured_urls == ["http://[::1]:4577/devstoreaccount1/my-container?restype=container"]
+
+
 def _make_fake_gcs_upstream(captured_upstream: list[tuple[str, str, dict[str, str], bytes]], unicode_key: str) -> Any:
     """Return a fake upstream GCS HTTP handler recording requests and serving XML/JSON payloads."""
 
@@ -581,6 +652,28 @@ def test_floci_service_dataclasses(monkeypatch: MonkeyPatch) -> None:
         account_key="secret",
     )
     assert az.blob_endpoint == "http://127.0.0.1:4577/devstoreaccount1"
+    expected_conn = (
+        "DefaultEndpointsProtocol=http;"
+        "AccountName=devstoreaccount1;"
+        "AccountKey=secret;"
+        "BlobEndpoint=http://127.0.0.1:4577/devstoreaccount1;"
+    )
+    assert az.connection_string == expected_conn
+    assert az.fsspec_kwargs == {
+        "account_name": "devstoreaccount1",
+        "account_key": "secret",
+        "connection_string": expected_conn,
+    }
+    assert az.obstore_kwargs == {
+        "account_name": "devstoreaccount1",
+        "account_key": "secret",
+        "endpoint": "http://127.0.0.1:4577/devstoreaccount1",
+        "client_options": {"allow_http": True},
+    }
+    assert DEFAULT_FLOCI_AWS_IMAGE == "floci/floci:2.7.0"
+    assert DEFAULT_FLOCI_AZ_IMAGE == "floci/floci-az:0.19.0"
+    assert DEFAULT_FLOCI_GCP_IMAGE == "floci/floci-gcp:0.15.0"
+    assert DEFAULT_FLOCI_OCI_IMAGE == "floci/floci-oci:0.9.0"
 
 
 def test_floci_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
@@ -594,6 +687,7 @@ def test_floci_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
         "FLOCI_GCP_PROJECT",
         "FLOCI_OCI_NAMESPACE",
         "FLOCI_OCI_COMPARTMENT_ID",
+        "FLOCI_RESOURCE_PREFIX",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -601,7 +695,8 @@ def test_floci_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
     assert unwrap_fixture(floci.floci_oci_image)() == DEFAULT_FLOCI_OCI_IMAGE
     assert unwrap_fixture(floci.floci_aws_image)() == DEFAULT_FLOCI_AWS_IMAGE
     assert unwrap_fixture(floci.floci_az_image)() == DEFAULT_FLOCI_AZ_IMAGE
-    assert unwrap_fixture(floci.floci_gcp_project)() == "pytest-databases"
+    assert unwrap_fixture(floci.floci_gcp_project)("database") == "pytest-databases"
+    assert unwrap_fixture(floci.floci_resource_prefix)("database") == "pytest-databases-"
     assert unwrap_fixture(floci_gcp_compat_proxy)() is True
     assert unwrap_fixture(floci.floci_oci_namespace)() == "floci-local"
     assert unwrap_fixture(floci.floci_oci_compartment_id)() == DEFAULT_FLOCI_OCI_COMPARTMENT_ID
@@ -617,8 +712,73 @@ def test_floci_gcp_project_is_worker_scoped(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.delenv("FLOCI_RESOURCE_PREFIX", raising=False)
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw3")
 
-    assert unwrap_fixture(floci.floci_gcp_project)() == "pytest-databases-3"
-    assert unwrap_fixture(floci.floci_resource_prefix)() == "pytest-databases-3-"
+    assert unwrap_fixture(floci.floci_gcp_project)("database") == "pytest-databases-3"
+    assert unwrap_fixture(floci.floci_resource_prefix)("database") == "pytest-databases-3-"
+
+
+@pytest.mark.parametrize(
+    ("prefix_env", "project_env", "worker", "isolation_level", "expected_prefix", "expected_project"),
+    [
+        (None, None, None, "database", "pytest-databases-", "pytest-databases"),
+        (None, None, "gw2", "database", "pytest-databases-2-", "pytest-databases-2"),
+        (None, None, "gw2", "server", "pytest-databases-2-", "pytest-databases-2"),
+        ("", "", "gw2", "database", "pytest-databases-2-", "pytest-databases-2"),
+        ("myapp-", "my-proj", None, "database", "myapp-", "my-proj"),
+        ("myapp-", "my-proj", "gw2", "database", "myapp-2-", "my-proj-2"),
+        ("myapp", "my-proj", "gw2", "database", "myapp-2-", "my-proj-2"),
+        ("myapp-", "my-proj", "gw2", "server", "myapp-", "my-proj"),
+        ("myapp", "my-proj", "gw2", "server", "myapp", "my-proj"),
+    ],
+)
+def test_floci_resource_prefix_and_gcp_project_env_xdist_matrix(
+    monkeypatch: MonkeyPatch,
+    prefix_env: str | None,
+    project_env: str | None,
+    worker: str | None,
+    isolation_level: str,
+    expected_prefix: str,
+    expected_project: str,
+) -> None:
+    """Verify xdist worker suffixing under database vs server isolation with and without env overrides."""
+    if prefix_env is None:
+        monkeypatch.delenv("FLOCI_RESOURCE_PREFIX", raising=False)
+    else:
+        monkeypatch.setenv("FLOCI_RESOURCE_PREFIX", prefix_env)
+    if project_env is None:
+        monkeypatch.delenv("FLOCI_GCP_PROJECT", raising=False)
+    else:
+        monkeypatch.setenv("FLOCI_GCP_PROJECT", project_env)
+    if worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+
+    assert unwrap_fixture(floci_resource_prefix)(isolation_level) == expected_prefix
+    assert unwrap_fixture(floci_gcp_project)(isolation_level) == expected_project
+
+
+def test_floci_server_isolation_override_keeps_env_overrides_inprocess(
+    pytester: pytest.Pytester, monkeypatch: MonkeyPatch
+) -> None:
+    """Overriding xdist_floci_isolation_level to server preserves FLOCI_RESOURCE_PREFIX and FLOCI_GCP_PROJECT."""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+    monkeypatch.setenv("FLOCI_RESOURCE_PREFIX", "myapp-")
+    monkeypatch.setenv("FLOCI_GCP_PROJECT", "my-proj")
+    pytester.makepyfile("""
+    import pytest
+
+    pytest_plugins = ["pytest_databases.docker.floci"]
+
+    @pytest.fixture(scope="session")
+    def xdist_floci_isolation_level() -> str:
+        return "server"
+
+    def test_unsuffixed_env_overrides(floci_resource_prefix: str, floci_gcp_project: str) -> None:
+        assert floci_resource_prefix == "myapp-"
+        assert floci_gcp_project == "my-proj"
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
+    result.assert_outcomes(passed=1)
 
 
 @pytest.mark.parametrize("cloud", sorted(FLOCI_LIVE_CASES))
@@ -670,6 +830,7 @@ def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             assert request.getfixturevalue("floci_oci_service").host == "127.0.0.1"
             assert request.getfixturevalue("floci_aws_service").host == "127.0.0.1"
             assert request.getfixturevalue("floci_az_service").host == "127.0.0.1"
+            assert request.getfixturevalue("floci_az_default_container_name") == "pytest-databases-az"
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
@@ -735,21 +896,26 @@ def test_floci_default_bucket_name_fixtures(monkeypatch: MonkeyPatch) -> None:
     """Verify worker-isolated default bucket fixtures derive from ``floci_resource_prefix`` and honor env overrides."""
     for env_var in (
         "FLOCI_AWS_DEFAULT_BUCKET_NAME",
+        "FLOCI_AZ_DEFAULT_CONTAINER_NAME",
         "FLOCI_GCP_DEFAULT_BUCKET_NAME",
         "FLOCI_OCI_DEFAULT_BUCKET_NAME",
     ):
         monkeypatch.delenv(env_var, raising=False)
 
     assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-") == "pytest-databases-s3"
+    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-") == "pytest-databases-az"
     assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-") == "pytest-databases-gcs"
     assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-") == "pytest-databases-oci"
     assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-s3"
+    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-2-") == "pytest-databases-2-az"
     assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-gcs"
     assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-oci"
 
     monkeypatch.setenv("FLOCI_AWS_DEFAULT_BUCKET_NAME", "custom-s3")
+    monkeypatch.setenv("FLOCI_AZ_DEFAULT_CONTAINER_NAME", "custom-az")
     monkeypatch.setenv("FLOCI_GCP_DEFAULT_BUCKET_NAME", "custom-gcs")
     monkeypatch.setenv("FLOCI_OCI_DEFAULT_BUCKET_NAME", "custom-oci")
     assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-") == "custom-s3"
+    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-") == "custom-az"
     assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-") == "custom-gcs"
     assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-") == "custom-oci"

@@ -144,12 +144,14 @@ def xdist_rustfs_isolation_level() -> XdistIsolationLevel:
 @pytest.fixture(scope="session")
 def rustfs_default_bucket_name(xdist_rustfs_isolation_level: XdistIsolationLevel) -> str:
     """Default bucket name provisioned on startup, isolated per ``pytest-xdist`` worker."""
-    if env_bucket := os.getenv("RUSTFS_DEFAULT_BUCKET_NAME"):
-        return env_bucket
+    env_bucket = os.getenv("RUSTFS_DEFAULT_BUCKET_NAME")
+    base_bucket = env_bucket or "pytest-databases"
     worker_num = get_xdist_worker_num()
-    if worker_num is not None and xdist_rustfs_isolation_level in {"database", "server"}:
-        return f"pytest-databases-{worker_num}"
-    return "pytest-databases"
+    if worker_num is not None and (
+        xdist_rustfs_isolation_level == "database" or (xdist_rustfs_isolation_level == "server" and not env_bucket)
+    ):
+        return f"{base_bucket}-{worker_num}"
+    return base_bucket
 
 
 @pytest.fixture(scope="session")

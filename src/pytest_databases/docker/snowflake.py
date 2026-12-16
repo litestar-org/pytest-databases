@@ -20,12 +20,15 @@ import urllib.request
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from pytest_databases import helpers
 from pytest_databases.helpers import (
     TRUE_VALUES,
+    container_file_lock,
     get_xdist_worker_num,
     http_get_ok,
     http_request,
@@ -76,6 +79,7 @@ _HOP_BY_HOP_REQUEST_HEADERS = frozenset({
 })
 _HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"transfer-encoding", "content-encoding", "content-length", "connection"})
 _CLIENT_APP_ID = "pytest-databases"
+_DEFAULT_SEED_DATABASE = "embucket"
 
 
 class _InvalidSnowflakeRequestError(ValueError):
@@ -303,17 +307,23 @@ def provide_snowflake_service(
         name = f"{name}_{worker_num}"
         transient = True
 
+    shared_xdist_db = worker_num is not None and xdist_snowflake_isolation_level == "database"
+    seed_database = _DEFAULT_SEED_DATABASE if shared_xdist_db else snowflake_database
+    container_env = {
+        "BUCKET_PORT": str(SNOWFLAKE_HTTP_PORT),
+        "AUTH_DEMO_USER": snowflake_user,
+        "AUTH_DEMO_PASSWORD": snowflake_password,
+        "VOLUME_TYPE": "memory",
+        "VOLUME_DATABASE": seed_database,
+    }
+    volume_ident = _validate_snowflake_identifier(container_env.get("VOLUME_IDENT", _DEFAULT_SEED_DATABASE))
+    effective_seed_database = container_env.get("VOLUME_DATABASE", seed_database)
+
     with container_service.run(
         image=snowflake_image,
         name=name,
         container_port=SNOWFLAKE_HTTP_PORT,
-        env={
-            "BUCKET_PORT": str(SNOWFLAKE_HTTP_PORT),
-            "AUTH_DEMO_USER": snowflake_user,
-            "AUTH_DEMO_PASSWORD": snowflake_password,
-            "VOLUME_TYPE": "memory",
-            "VOLUME_DATABASE": snowflake_database,
-        },
+        env=container_env,
         check=_is_snowflake_ready,
         timeout=90,
         pause=0.5,
@@ -337,8 +347,39 @@ def provide_snowflake_service(
                 warehouse=snowflake_warehouse,
                 role=snowflake_role,
             )
-            if schema_ident.lower() != "public":
-                service.query(f"CREATE SCHEMA IF NOT EXISTS {db_ident}.{schema_ident}")
+            if shared_xdist_db or schema_ident.lower() != "public":
+                raw_temp_dir = getattr(container_service, "temp_dir", None)
+                lock_dir = raw_temp_dir if isinstance(raw_temp_dir, (Path, str)) else None
+                with container_file_lock(
+                    container.container,
+                    "{container_id}_snowflake_bootstrap.lock",
+                    lock_dir=lock_dir,
+                ):
+                    if shared_xdist_db:
+                        bootstrap_token = login_snowflake_emulator(
+                            service_host,
+                            service_port,
+                            user=snowflake_user,
+                            password=snowflake_password,
+                            account=snowflake_account,
+                            database=effective_seed_database,
+                            schema="public",
+                            warehouse=snowflake_warehouse,
+                        )
+                        query_snowflake_emulator(
+                            service_host,
+                            service_port,
+                            f"CREATE DATABASE IF NOT EXISTS {db_ident} EXTERNAL_VOLUME = '{volume_ident}'",
+                            token=bootstrap_token,
+                        )
+                        query_snowflake_emulator(
+                            service_host,
+                            service_port,
+                            f"CREATE SCHEMA IF NOT EXISTS {db_ident}.{schema_ident}",
+                            token=bootstrap_token,
+                        )
+                    else:
+                        service.query(f"CREATE SCHEMA IF NOT EXISTS {db_ident}.{schema_ident}")
             yield service
 
 
@@ -382,18 +423,24 @@ def snowflake_account() -> str:
 
 
 @pytest.fixture(scope="session")
-def snowflake_database() -> str:
-    """Provide the Snowflake database name seeded in the container."""
-    return os.getenv("SNOWFLAKE_DATABASE", "embucket")
+def snowflake_database(xdist_snowflake_isolation_level: XdistIsolationLevel) -> str:
+    """Provide the Snowflake database name; ``<db>_<worker>`` under xdist ``database`` isolation."""
+    base_db = helpers.env_str("SNOWFLAKE_DATABASE", "embucket") or "embucket"
+    worker_num = get_xdist_worker_num()
+    if worker_num is not None and xdist_snowflake_isolation_level == "database":
+        return f"{base_db}_{worker_num}"
+    return base_db
 
 
 @pytest.fixture(scope="session")
 def snowflake_schema(xdist_snowflake_isolation_level: XdistIsolationLevel) -> str:
-    """Provide the Snowflake schema; ``public_<worker>`` under xdist with ``database`` isolation."""
+    """Provide the Snowflake schema; honors ``SNOWFLAKE_SCHEMA``, else ``public_<worker>`` under xdist ``database`` isolation."""
+    if env_schema := os.getenv("SNOWFLAKE_SCHEMA"):
+        return env_schema
     worker_num = get_xdist_worker_num()
     if worker_num is not None and xdist_snowflake_isolation_level == "database":
         return f"public_{worker_num}"
-    return os.getenv("SNOWFLAKE_SCHEMA", "public")
+    return "public"
 
 
 @pytest.fixture(scope="session")

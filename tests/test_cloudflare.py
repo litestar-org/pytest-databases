@@ -481,9 +481,9 @@ def test_cloudflare_contract_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert unwrap_fixture(cloudflare.cloudflare_image)() == DEFAULT_CLOUDFLARE_IMAGE == "node:22-slim"
+    assert unwrap_fixture(cloudflare.cloudflare_image)() == DEFAULT_CLOUDFLARE_IMAGE == "node:24-slim"
     miniflare_version = unwrap_fixture(cloudflare.cloudflare_miniflare_version)()
-    assert miniflare_version == DEFAULT_MINIFLARE_VERSION
+    assert miniflare_version == DEFAULT_MINIFLARE_VERSION == "5.20261210.0"
     assert miniflare_version.startswith("5.")
     assert (
         unwrap_fixture(cloudflare.cloudflare_kv_namespaces)()

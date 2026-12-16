@@ -53,7 +53,7 @@ credentials are involved.
 Available fixtures
 ------------------
 
-* ``pubsub_image``: Google Cloud CLI ``577.0.0-emulators`` image, or the ``PUBSUB_IMAGE`` environment variable.
+* ``pubsub_image``: Google Cloud CLI ``596.0.0-emulators`` image, or the ``PUBSUB_IMAGE`` environment variable.
   Override it to test a newer compatible release.
 * ``pubsub_project``: ``pytest-databases`` outside xdist and ``pytest-databases-<worker>`` under xdist (for example
   ``pytest-databases-0``).

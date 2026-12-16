@@ -132,7 +132,7 @@ def xdist_rabbitmq_isolation_level() -> XdistIsolationLevel:
 @pytest.fixture(scope="session")
 def rabbitmq_image() -> str:
     """Provide the RabbitMQ container image."""
-    return "rabbitmq:4.3-management"
+    return "rabbitmq:4.4-management"
 
 
 @pytest.fixture(scope="session")

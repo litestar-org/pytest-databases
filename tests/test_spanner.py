@@ -11,7 +11,7 @@ import sys
 import threading
 import types
 import urllib.error
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -21,12 +21,18 @@ import pytest
 
 from pytest_databases.docker.spanner import (
     _SPANNER_LOGGER_NAMES,
+    DEFAULT_SPANNER_STARTUP_TIMEOUT,
     SpannerService,
+    _install_closed_stream_guard,
     _send_spanner_request_with_retry,
     bootstrap_spanner_emulator,
     configure_spanner_emulator_client_guards,
     provide_spanner_service,
+    pytest_unconfigure,
+    restore_spanner_closed_stream_guards,
     spanner_connection,
+    spanner_service,
+    spanner_startup_timeout,
 )
 from pytest_databases.types import ServiceContainer
 from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
@@ -35,6 +41,16 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 pytest_plugins = ["pytest_databases.docker.spanner"]
+pytestmark = pytest.mark.usefixtures("_restore_spanner_guards")
+
+
+@pytest.fixture
+def _restore_spanner_guards() -> Generator[None, None, None]:
+    restore_spanner_closed_stream_guards()
+    try:
+        yield
+    finally:
+        restore_spanner_closed_stream_guards()
 
 
 @contextmanager
@@ -461,6 +477,13 @@ def test_configure_spanner_emulator_client_guards_sessions_and_loggers(monkeypat
         assert timedelta(seconds=600) == async_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
         assert target_logger.level == logging.NOTSET
         assert error_logger.level == logging.INFO
+        assert error_logger.callHandlers is not orig_error_call
+
+        post_exit_record = logging.LogRecord("x", logging.WARNING, __file__, 1, "post-exit-msg", (), None)
+        error_logger.callHandlers(post_exit_record)
+        assert "post-exit-msg" in healthy_stream.getvalue()
+
+        pytest_unconfigure(MagicMock())
         assert error_logger.callHandlers == orig_error_call
     finally:
         error_logger.removeHandler(closed_handler)
@@ -468,6 +491,194 @@ def test_configure_spanner_emulator_client_guards_sessions_and_loggers(monkeypat
         parent_logger.setLevel(orig_levels[0])
         target_logger.setLevel(orig_levels[1])
         error_logger.setLevel(orig_levels[2])
+
+
+def _make_mux_record() -> logging.LogRecord:
+    return logging.LogRecord(
+        "google.cloud.spanner_v1.session",
+        logging.WARNING,
+        __file__,
+        1,
+        "Created multiplexed session.",
+        (),
+        None,
+    )
+
+
+def test_configure_spanner_emulator_client_guards_reentrant_refcounting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nested, interleaved, and mixed guard contexts use reference counting and unconfigure idempotently."""
+    monkeypatch.delenv("SPANNER_DISABLE_BUILTIN_METRICS", raising=False)
+    sync_mgr, async_mgr = _register_fake_spanner_modules(monkeypatch)
+    error_logger = logging.getLogger(_SPANNER_LOGGER_NAMES[1])
+    session_logger = logging.getLogger("google.cloud.spanner_v1.session")
+    orig_error_level = error_logger.level
+    orig_session_filters = list(session_logger.filters)
+    error_logger.setLevel(logging.INFO)
+    orig_error_call = error_logger.callHandlers
+    mux_record = _make_mux_record()
+
+    try:
+        with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=True):
+            assert os.environ.get("SPANNER_DISABLE_BUILTIN_METRICS") == "true"
+            assert timedelta(milliseconds=100) == sync_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+            assert error_logger.level == logging.WARNING
+            assert session_logger.filter(mux_record) is False
+
+            with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=True):
+                restore_spanner_closed_stream_guards()
+                assert error_logger.callHandlers is not orig_error_call
+                assert session_logger.filter(mux_record) is False
+
+            assert os.environ.get("SPANNER_DISABLE_BUILTIN_METRICS") == "true"
+            assert timedelta(milliseconds=100) == sync_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+            assert timedelta(milliseconds=100) == async_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+            assert error_logger.level == logging.WARNING
+            assert session_logger.filter(mux_record) is False
+
+        assert "SPANNER_DISABLE_BUILTIN_METRICS" not in os.environ
+        assert timedelta(seconds=300) == sync_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+        assert timedelta(seconds=600) == async_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+        assert error_logger.level == logging.INFO
+        assert list(session_logger.filters) == orig_session_filters
+        assert error_logger.callHandlers is not orig_error_call
+
+        pytest_unconfigure(MagicMock())
+        pytest_unconfigure(MagicMock())
+        assert error_logger.callHandlers == orig_error_call
+
+        with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=False):
+            assert bool(session_logger.filter(mux_record)) is True
+            with configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=True):
+                assert session_logger.filter(mux_record) is False
+            assert bool(session_logger.filter(mux_record)) is True
+            assert os.environ.get("SPANNER_DISABLE_BUILTIN_METRICS") == "true"
+            assert error_logger.level == logging.WARNING
+        assert "SPANNER_DISABLE_BUILTIN_METRICS" not in os.environ
+        assert error_logger.level == logging.INFO
+    finally:
+        error_logger.setLevel(orig_error_level)
+
+
+def test_configure_spanner_emulator_client_guards_interleaved_and_prewrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify out-of-order interleaved exit and already-wrapped logger guard skip."""
+    monkeypatch.delenv("SPANNER_DISABLE_BUILTIN_METRICS", raising=False)
+    sync_mgr, _ = _register_fake_spanner_modules(monkeypatch)
+    error_logger = logging.getLogger(_SPANNER_LOGGER_NAMES[1])
+    session_logger = logging.getLogger("google.cloud.spanner_v1.session")
+    orig_error_level = error_logger.level
+    orig_session_filters = list(session_logger.filters)
+    error_logger.setLevel(logging.INFO)
+    orig_error_call = error_logger.callHandlers
+    mux_record = _make_mux_record()
+
+    try:
+        first_stack = ExitStack()
+        second_stack = ExitStack()
+        try:
+            first_stack.enter_context(configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=False))
+            assert bool(session_logger.filter(mux_record)) is True
+            second_stack.enter_context(configure_spanner_emulator_client_guards(suppress_multiplexed_session_logs=True))
+            assert session_logger.filter(mux_record) is False
+
+            first_stack.close()
+            assert os.environ.get("SPANNER_DISABLE_BUILTIN_METRICS") == "true"
+            assert timedelta(milliseconds=100) == sync_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+            assert error_logger.level == logging.WARNING
+            assert session_logger.filter(mux_record) is False
+
+            second_stack.close()
+            assert "SPANNER_DISABLE_BUILTIN_METRICS" not in os.environ
+            assert timedelta(seconds=300) == sync_mgr._MAINTENANCE_THREAD_POLLING_INTERVAL
+            assert error_logger.level == logging.INFO
+            assert list(session_logger.filters) == orig_session_filters
+        finally:
+            second_stack.close()
+            first_stack.close()
+
+        pytest_unconfigure(MagicMock())
+        assert error_logger.callHandlers == orig_error_call
+
+        pre_wrapped_logger = logging.getLogger(_SPANNER_LOGGER_NAMES[2])
+        orig_pre_wrapped_call = pre_wrapped_logger.callHandlers
+        _install_closed_stream_guard(pre_wrapped_logger)
+        try:
+            with configure_spanner_emulator_client_guards():
+                pass
+            pytest_unconfigure(MagicMock())
+            assert pre_wrapped_logger.callHandlers is not None
+            assert callable(pre_wrapped_logger.callHandlers)
+        finally:
+            setattr(pre_wrapped_logger, "callHandlers", orig_pre_wrapped_call)
+    finally:
+        error_logger.setLevel(orig_error_level)
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected"),
+    [
+        (None, DEFAULT_SPANNER_STARTUP_TIMEOUT),
+        ("120", 120),
+        ("   ", DEFAULT_SPANNER_STARTUP_TIMEOUT),
+        ("0", ValueError),
+        ("-1", ValueError),
+        ("bad", ValueError),
+    ],
+)
+def test_spanner_startup_timeout_fixture_and_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    expected: int | type[ValueError],
+) -> None:
+    """Verify spanner_startup_timeout parsing and timeout forwarding into provide_spanner_service."""
+    if env_value is None:
+        monkeypatch.delenv("SPANNER_STARTUP_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("SPANNER_STARTUP_TIMEOUT", env_value)
+
+    timeout_fn = unwrap_fixture(spanner_startup_timeout)
+    if expected is ValueError:
+        with pytest.raises(ValueError):
+            timeout_fn()
+        return
+
+    resolved = timeout_fn()
+    assert resolved == expected
+
+    monkeypatch.setattr("pytest_databases.docker.spanner.bootstrap_spanner_emulator", lambda *_a, **_kw: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=9010,
+        container=MagicMock(),
+    )
+    mock_docker.run.return_value.__exit__.return_value = False
+    mock_docker.resolve_port.return_value = 9020
+
+    with provide_spanner_service(
+        mock_docker,
+        "emulator:latest",
+        "p",
+        "i",
+        "d",
+        timeout=resolved,
+    ):
+        pass
+    assert mock_docker.run.call_args.kwargs["timeout"] == resolved
+
+    mock_docker.reset_mock()
+    gen = unwrap_fixture(spanner_service)(
+        mock_docker,
+        "database",
+        "emulator:latest",
+        "p",
+        "i",
+        "d",
+        resolved,
+    )
+    next(gen)
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert mock_docker.run.call_args.kwargs["timeout"] == resolved
 
 
 def test_provide_spanner_service_activates_emulator_guards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -502,7 +713,7 @@ def test_provide_spanner_service_activates_emulator_guards(monkeypatch: pytest.M
 def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """Verify all Spanner fixtures execute in-process with mocked docker_service."""
     pytester.makepyfile("""
-    from contextlib import contextmanager
+    from contextlib import ExitStack, contextmanager
     import sys
     from unittest.mock import MagicMock
     import pytest
@@ -542,6 +753,7 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
         spanner_instance_name,
         spanner_database_name,
         spanner_image,
+        spanner_startup_timeout,
         spanner_service,
         spanner_connection,
     ):
@@ -550,6 +762,7 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
         assert spanner_instance_name == "emulator-test-instance"
         assert spanner_database_name == "emulator-test-database"
         assert "cloud-spanner-emulator" in spanner_image
+        assert spanner_startup_timeout == 60
         assert spanner_service.port == 9010
         assert spanner_service.rest_port == 9020
         assert spanner_service.rest_endpoint == "127.0.0.1:9020"

@@ -32,7 +32,7 @@ __all__ = (
     "xdist_redpanda_isolation_level",
 )
 
-DEFAULT_REDPANDA_IMAGE = "docker.redpanda.com/redpandadata/redpanda:v26.1.13"
+DEFAULT_REDPANDA_IMAGE = "docker.redpanda.com/redpandadata/redpanda:v26.3.2"
 REDPANDA_INTERNAL_PORT = 9092
 REDPANDA_EXTERNAL_PORT = 19092
 _KAFKA_METADATA_API_KEY = 3

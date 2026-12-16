@@ -3,7 +3,7 @@ Cloudflare KV, R2, and D1 (Miniflare)
 
 Integration with `Miniflare <https://github.com/cloudflare/workers-sdk/tree/main/packages/miniflare>`_, the local
 simulator behind ``wrangler dev``, for Cloudflare Workers KV, R2, and D1. The container runs Miniflare in a stock
-``node:22-slim`` image with one placeholder Worker that binds every configured KV namespace, R2 bucket, and D1
+``node:24-slim`` image with one placeholder Worker that binds every configured KV namespace, R2 bucket, and D1
 database, and serves two HTTP APIs on port ``8787``:
 
 * The Local Explorer API at ``/cdn-cgi/local/explorer/api``, which answers with the Cloudflare v4 JSON envelope
@@ -123,12 +123,12 @@ certificates and Miniflare in ``/app`` and point ``CLOUDFLARE_IMAGE`` (or the ``
 
 .. code-block:: docker
 
-   FROM node:22-slim
+   FROM node:24-slim
    RUN apt-get update \
        && apt-get install -y --no-install-recommends ca-certificates \
        && rm -rf /var/lib/apt/lists/*
    WORKDIR /app
-   RUN npm install --no-audit --no-fund miniflare@5.20261104.0-beta
+   RUN npm install --no-audit --no-fund miniflare@5.20261210.0
 
 The image must be glibc-based (``workerd`` does not run on Alpine/musl) and provide Node.js 22 or later.
 
@@ -148,10 +148,9 @@ the container.
 Limitations
 -----------
 
-* Only Miniflare 5 serves the Local Explorer and R2 S3 paths; Miniflare 4 routes them to the user Worker. Miniflare 5
-  is published under the npm ``beta`` tag, so ``cloudflare_miniflare_version`` pins ``5.20261104.0-beta`` (env
-  ``CLOUDFLARE_MINIFLARE_VERSION``). The Local Explorer API is marked unsafe and experimental upstream and can change
-  between Miniflare releases.
+* Only Miniflare 5 serves the Local Explorer and R2 S3 paths; Miniflare 4 routes them to the user Worker.
+  ``cloudflare_miniflare_version`` pins the GA ``5.20261210.0`` release (env ``CLOUDFLARE_MINIFLARE_VERSION``). The Local
+  Explorer API is marked unsafe and experimental upstream and can change between Miniflare releases.
 * The first start needs network access (see above) unless a prebuilt image is used.
 * Only KV, R2, and D1 are exposed. The placeholder Worker answers every request with ``ok``; there is no API to deploy
   or run your own Worker code, and Durable Objects, Queues, Workflows, and other bindings are not configured.
@@ -160,7 +159,7 @@ Limitations
 Available Fixtures
 ------------------
 
-* ``cloudflare_image``: Node.js image that runs Miniflare (default ``node:22-slim``, env ``CLOUDFLARE_IMAGE``).
+* ``cloudflare_image``: Node.js image that runs Miniflare (default ``node:24-slim``, env ``CLOUDFLARE_IMAGE``).
 * ``cloudflare_miniflare_version``: Miniflare version installed when the image lacks it (env
   ``CLOUDFLARE_MINIFLARE_VERSION``).
 * ``cloudflare_kv_namespaces``, ``cloudflare_r2_buckets``, ``cloudflare_d1_databases``: resource names (default

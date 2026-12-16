@@ -15,22 +15,22 @@ Infrastructure (``floci/floci-oci``). Each image serves every emulated service o
      - Health path
    * - AWS
      - ``floci_aws_service``
-     - ``floci/floci:2.4.0``
+     - ``floci/floci:2.7.0``
      - ``4566``
      - ``/_floci/health`` (also ``/_localstack/health``)
    * - Azure
      - ``floci_az_service``
-     - ``floci/floci-az:0.16.0``
+     - ``floci/floci-az:0.19.0``
      - ``4577``
      - ``/_floci/health`` (also ``/health``)
    * - GCP
      - ``floci_gcp_service``
-     - ``floci/floci-gcp:0.12.0``
+     - ``floci/floci-gcp:0.15.0``
      - ``4588``
      - ``/_floci-gcp/health``
    * - OCI
      - ``floci_oci_service``
-     - ``floci/floci-oci:0.6.0``
+     - ``floci/floci-oci:0.9.0``
      - ``4599``
      - ``/_floci-oci/health``
 
@@ -117,28 +117,47 @@ Microsoft Azure
 
 Azure emulator (Blob Storage, Queue Storage, Service Bus, Key Vault, Cosmos DB, and more). Blob Storage is path-style
 at ``floci_az_service.blob_endpoint`` (``<endpoint_url>/<account_name>``); any account name and key are accepted.
+Use :meth:`~pytest_databases.docker.floci.FlociAzureService.ensure_container` (returns ``None``, raising
+``RuntimeError`` on failure) or :func:`~pytest_databases.docker.floci.ensure_az_container` (returning ``bool``), and
+pass ``floci_az_service.connection_string``, ``floci_az_service.fsspec_kwargs``, or ``floci_az_service.obstore_kwargs``
+to your Azure Blob client:
+
+.. code-block:: python
+
+   from pytest_databases.docker.floci import FlociAzureService
+
+   pytest_plugins = ["pytest_databases.docker.floci"]
+
+
+   def test_az_container(floci_az_service: FlociAzureService, floci_az_default_container_name: str) -> None:
+       floci_az_service.ensure_container(floci_az_default_container_name)
+       assert floci_az_service.connection_string.startswith("DefaultEndpointsProtocol=http;")
 
 Isolation
 ---------
 
 With the default ``xdist_floci_isolation_level`` (``database``) all pytest-xdist workers share one container per
-cloud; prefix resource names with ``resource_prefix`` (``pytest-databases-<worker>-``) to keep them apart. With
-``server`` each worker starts its own container named ``floci_<cloud>_<worker>``.
+cloud; ``floci_resource_prefix`` (``pytest-databases-<worker>-``) and ``floci_gcp_project``
+(``pytest-databases-<worker>``) append the worker index even when ``FLOCI_RESOURCE_PREFIX`` or ``FLOCI_GCP_PROJECT``
+environment overrides are set. With ``server`` each worker starts its own container named ``floci_<cloud>_<worker>``
+and explicit ``FLOCI_RESOURCE_PREFIX`` or ``FLOCI_GCP_PROJECT`` overrides are kept verbatim.
 
 Available Fixtures
 ------------------
 
-* ``floci_gcp_image``, ``floci_gcp_project``, ``floci_gcp_compat_proxy`` (default ``True``, env ``FLOCI_GCP_COMPAT_PROXY``), ``floci_gcp_service``
+* ``floci_gcp_image``, ``floci_gcp_project``, ``floci_gcp_compat_proxy`` (default ``True``, env ``FLOCI_GCP_COMPAT_PROXY``),
+  ``floci_gcp_default_bucket_name``, ``floci_gcp_service``
 * ``floci_oci_image``, ``floci_oci_namespace``, ``floci_oci_region``, ``floci_oci_compartment_id``,
-  ``floci_oci_service``
+  ``floci_oci_default_bucket_name``, ``floci_oci_service``
 * ``floci_aws_image``, ``floci_aws_region``, ``floci_aws_access_key``, ``floci_aws_secret_key``,
-  ``floci_aws_service``
-* ``floci_az_image``, ``floci_az_account_name``, ``floci_az_account_key``, ``floci_az_service``
+  ``floci_aws_default_bucket_name``, ``floci_aws_service``
+* ``floci_az_image``, ``floci_az_account_name``, ``floci_az_account_key``, ``floci_az_default_container_name``,
+  ``floci_az_service``
 * ``floci_resource_prefix`` and ``xdist_floci_isolation_level``
 
 Each image fixture reads an environment variable (``FLOCI_AWS_IMAGE``, ``FLOCI_AZ_IMAGE``, ``FLOCI_GCP_IMAGE``,
 ``FLOCI_OCI_IMAGE``), as do the other settings (``FLOCI_GCP_PROJECT``, ``FLOCI_OCI_NAMESPACE``,
-``FLOCI_RESOURCE_PREFIX``, ...).
+``FLOCI_AZ_DEFAULT_CONTAINER_NAME``, ``FLOCI_RESOURCE_PREFIX``, ...).
 
 Service API
 -----------

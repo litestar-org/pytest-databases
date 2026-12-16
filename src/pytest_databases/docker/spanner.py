@@ -9,16 +9,23 @@ import importlib
 import json
 import logging
 import os
+import threading
 import time
 import urllib.request
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pytest_databases.helpers import get_xdist_worker_num, raise_for_http_status, send_http_request, tcp_port_open
+from pytest_databases.helpers import (
+    env_positive_int,
+    get_xdist_worker_num,
+    raise_for_http_status,
+    send_http_request,
+    tcp_port_open,
+)
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -30,18 +37,24 @@ if TYPE_CHECKING:
     from pytest_databases.types import XdistIsolationLevel
 
 __all__ = (
+    "DEFAULT_SPANNER_STARTUP_TIMEOUT",
     "SpannerService",
     "bootstrap_spanner_emulator",
     "configure_spanner_emulator_client_guards",
     "provide_spanner_service",
+    "pytest_unconfigure",
+    "restore_spanner_closed_stream_guards",
     "spanner_connection",
     "spanner_database_name",
     "spanner_image",
     "spanner_instance_name",
     "spanner_project",
     "spanner_service",
+    "spanner_startup_timeout",
     "xdist_spanner_isolation_level",
 )
+
+DEFAULT_SPANNER_STARTUP_TIMEOUT = 60
 
 _SPANNER_SESSION_MODULES = (
     "google.cloud.spanner_v1.database_sessions_manager",
@@ -59,6 +72,26 @@ _POLLING_ATTR = "_MAINTENANCE_THREAD_POLLING_INTERVAL"
 _FAST_POLLING_INTERVAL = dt.timedelta(milliseconds=100)
 _STREAM_GUARD_MARKER = "_pytest_databases_stream_guard"
 _MULTIPLEXED_SESSION_LOG_SUBSTRING = "Created multiplexed session."
+_GUARD_LOCK = threading.RLock()
+
+
+@dataclass
+class _SpannerGuardState:
+    had_metrics_env: bool
+    saved_polling: list[tuple[Any, Any]]
+    saved_levels: list[tuple[logging.Logger, int]]
+
+
+@dataclass
+class _SpannerGuardRuntime:
+    guard_refcount: int = 0
+    filter_refcount: int = 0
+    saved_state: _SpannerGuardState | None = None
+    installed_mux_filters: list[tuple[logging.Logger, _MultiplexedSessionLogFilter]] = field(default_factory=list)
+    closed_stream_originals: dict[str, Any] = field(default_factory=dict)
+
+
+_GUARD_RUNTIME = _SpannerGuardRuntime()
 
 
 class _MultiplexedSessionLogFilter(logging.Filter):
@@ -207,6 +240,23 @@ def bootstrap_spanner_emulator(
     _send_spanner_request_with_retry(database_url, database_payload)
 
 
+def restore_spanner_closed_stream_guards() -> None:
+    """Restore original logger ``callHandlers`` methods once no guard contexts remain active."""
+    with _GUARD_LOCK:
+        if _GUARD_RUNTIME.guard_refcount > 0:
+            return
+        for logger_name, orig_call_handlers in list(_GUARD_RUNTIME.closed_stream_originals.items()):
+            logger = logging.getLogger(logger_name)
+            setattr(logger, "callHandlers", orig_call_handlers)
+        _GUARD_RUNTIME.closed_stream_originals.clear()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Unwrap Spanner closed-stream logging guards when pytest exits."""
+    restore_spanner_closed_stream_guards()
+
+
 @contextlib.contextmanager
 def configure_spanner_emulator_client_guards(
     *,
@@ -214,50 +264,71 @@ def configure_spanner_emulator_client_guards(
 ) -> Generator[None, None, None]:
     """Configure optional Google Cloud Spanner Python SDK defaults for local emulator sessions.
 
-    Defaults ``SPANNER_DISABLE_BUILTIN_METRICS="true"`` while active when unset, lowers installed sync and async
-    ``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to 100ms with ``finally`` restoration, clamps
-    session-manager loggers to at least ``logging.WARNING``, optionally drops noisy ``Created multiplexed session.``
-    records via a deduplicated filter, and guards closed pytest capture streams against ``ValueError`` during
-    background teardown.
+    Re-entrant across nested and interleaved callers using reference counting. Defaults
+    ``SPANNER_DISABLE_BUILTIN_METRICS="true"`` while active when unset, lowers installed sync and async
+    ``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to 100ms with restoration on final exit,
+    clamps session-manager loggers to at least ``logging.WARNING``, optionally drops noisy
+    ``Created multiplexed session.`` records via a deduplicated filter, and keeps closed pytest capture stream
+    ``callHandlers`` guards installed until :func:`pytest_unconfigure`.
     """
-    had_metrics_env = "SPANNER_DISABLE_BUILTIN_METRICS" in os.environ
-    if not had_metrics_env:
-        os.environ["SPANNER_DISABLE_BUILTIN_METRICS"] = "true"
-    saved_polling: list[tuple[Any, Any]] = []
-    for mod_name in _SPANNER_SESSION_MODULES:
-        with contextlib.suppress(ImportError):
-            mod = importlib.import_module(mod_name)
-            manager_cls = getattr(mod, "DatabaseSessionsManager", None)
-            if manager_cls is not None and hasattr(manager_cls, _POLLING_ATTR):
-                saved_polling.append((manager_cls, getattr(manager_cls, _POLLING_ATTR)))
-                setattr(manager_cls, _POLLING_ATTR, _FAST_POLLING_INTERVAL)
-    saved_levels: list[tuple[logging.Logger, int, Any]] = []
-    installed_filters: list[tuple[logging.Logger, _MultiplexedSessionLogFilter]] = []
-    for logger_name in _SPANNER_LOGGER_NAMES:
-        logger = logging.getLogger(logger_name)
-        orig_call_handlers = _install_closed_stream_guard(logger)
-        saved_levels.append((logger, logger.level, orig_call_handlers))
-        if logger.getEffectiveLevel() < logging.WARNING:
-            logger.setLevel(logging.WARNING)
-        if suppress_multiplexed_session_logs and not any(
-            isinstance(existing, _MultiplexedSessionLogFilter) for existing in logger.filters
-        ):
-            log_filter = _MultiplexedSessionLogFilter()
-            logger.addFilter(log_filter)
-            installed_filters.append((logger, log_filter))
+    with _GUARD_LOCK:
+        if _GUARD_RUNTIME.guard_refcount == 0:
+            had_metrics_env = "SPANNER_DISABLE_BUILTIN_METRICS" in os.environ
+            if not had_metrics_env:
+                os.environ["SPANNER_DISABLE_BUILTIN_METRICS"] = "true"
+            saved_polling: list[tuple[Any, Any]] = []
+            for mod_name in _SPANNER_SESSION_MODULES:
+                with contextlib.suppress(ImportError):
+                    mod = importlib.import_module(mod_name)
+                    manager_cls = getattr(mod, "DatabaseSessionsManager", None)
+                    if manager_cls is not None and hasattr(manager_cls, _POLLING_ATTR):
+                        saved_polling.append((manager_cls, getattr(manager_cls, _POLLING_ATTR)))
+                        setattr(manager_cls, _POLLING_ATTR, _FAST_POLLING_INTERVAL)
+            saved_levels: list[tuple[logging.Logger, int]] = []
+            for logger_name in _SPANNER_LOGGER_NAMES:
+                logger = logging.getLogger(logger_name)
+                if logger_name not in _GUARD_RUNTIME.closed_stream_originals:
+                    orig_call_handlers = _install_closed_stream_guard(logger)
+                    if orig_call_handlers is not None:
+                        _GUARD_RUNTIME.closed_stream_originals[logger_name] = orig_call_handlers
+                saved_levels.append((logger, logger.level))
+                if logger.getEffectiveLevel() < logging.WARNING:
+                    logger.setLevel(logging.WARNING)
+            _GUARD_RUNTIME.saved_state = _SpannerGuardState(
+                had_metrics_env=had_metrics_env,
+                saved_polling=saved_polling,
+                saved_levels=saved_levels,
+            )
+        if suppress_multiplexed_session_logs:
+            if _GUARD_RUNTIME.filter_refcount == 0:
+                for logger_name in _SPANNER_LOGGER_NAMES:
+                    logger = logging.getLogger(logger_name)
+                    if not any(isinstance(existing, _MultiplexedSessionLogFilter) for existing in logger.filters):
+                        log_filter = _MultiplexedSessionLogFilter()
+                        logger.addFilter(log_filter)
+                        _GUARD_RUNTIME.installed_mux_filters.append((logger, log_filter))
+            _GUARD_RUNTIME.filter_refcount += 1
+        _GUARD_RUNTIME.guard_refcount += 1
     try:
         yield
     finally:
-        for logger, log_filter in reversed(installed_filters):
-            logger.removeFilter(log_filter)
-        for logger, prev_level, orig_call_handlers in reversed(saved_levels):
-            logger.setLevel(prev_level)
-            if orig_call_handlers is not None:
-                setattr(logger, "callHandlers", orig_call_handlers)
-        for manager_cls, prev_interval in reversed(saved_polling):
-            setattr(manager_cls, _POLLING_ATTR, prev_interval)
-        if not had_metrics_env:
-            os.environ.pop("SPANNER_DISABLE_BUILTIN_METRICS", None)
+        with _GUARD_LOCK:
+            if suppress_multiplexed_session_logs:
+                _GUARD_RUNTIME.filter_refcount = max(0, _GUARD_RUNTIME.filter_refcount - 1)
+                if _GUARD_RUNTIME.filter_refcount == 0:
+                    for logger, log_filter in reversed(_GUARD_RUNTIME.installed_mux_filters):
+                        logger.removeFilter(log_filter)
+                    _GUARD_RUNTIME.installed_mux_filters.clear()
+            _GUARD_RUNTIME.guard_refcount = max(0, _GUARD_RUNTIME.guard_refcount - 1)
+            if _GUARD_RUNTIME.guard_refcount == 0 and _GUARD_RUNTIME.saved_state is not None:
+                saved_state = _GUARD_RUNTIME.saved_state
+                _GUARD_RUNTIME.saved_state = None
+                for logger, prev_level in reversed(saved_state.saved_levels):
+                    logger.setLevel(prev_level)
+                for manager_cls, prev_interval in reversed(saved_state.saved_polling):
+                    setattr(manager_cls, _POLLING_ATTR, prev_interval)
+                if not saved_state.had_metrics_env:
+                    os.environ.pop("SPANNER_DISABLE_BUILTIN_METRICS", None)
 
 
 @contextlib.contextmanager
@@ -268,6 +339,8 @@ def provide_spanner_service(
     spanner_instance_name: str,
     spanner_database_name: str,
     isolation_level: XdistIsolationLevel = "database",
+    *,
+    timeout: int = DEFAULT_SPANNER_STARTUP_TIMEOUT,
 ) -> Generator[SpannerService, None, None]:
     """Start and manage a Google Cloud Spanner emulator container.
 
@@ -278,6 +351,7 @@ def provide_spanner_service(
         spanner_instance_name: Instance identifier.
         spanner_database_name: Database identifier.
         isolation_level: Isolation level for xdist workers (database or server).
+        timeout: Maximum seconds to wait for emulator readiness.
 
     Yields:
         A SpannerService handle with host and port bindings.
@@ -300,6 +374,7 @@ def provide_spanner_service(
             extra_ports={9020: None},
             wait_for_log="gRPC server listening at",
             check=_is_spanner_ready,
+            timeout=timeout,
             transient=worker_num is not None and isolation_level == "server",
         ) as service,
     ):
@@ -352,6 +427,12 @@ def spanner_image() -> str:
     return "gcr.io/cloud-spanner-emulator/emulator:latest"
 
 
+@pytest.fixture(scope="session")
+def spanner_startup_timeout() -> int:
+    """Maximum seconds to wait for Spanner emulator readiness, honoring ``SPANNER_STARTUP_TIMEOUT``."""
+    return env_positive_int("SPANNER_STARTUP_TIMEOUT", DEFAULT_SPANNER_STARTUP_TIMEOUT)
+
+
 @pytest.fixture(autouse=False, scope="session")
 def spanner_service(
     docker_service: DockerService,
@@ -360,6 +441,7 @@ def spanner_service(
     spanner_project: str,
     spanner_instance_name: str,
     spanner_database_name: str,
+    spanner_startup_timeout: int,
 ) -> Generator[SpannerService, None, None]:
     """Start and manage a Google Cloud Spanner emulator container.
 
@@ -373,6 +455,7 @@ def spanner_service(
         spanner_instance_name=spanner_instance_name,
         spanner_database_name=spanner_database_name,
         isolation_level=xdist_spanner_isolation_level,
+        timeout=spanner_startup_timeout,
     ) as service:
         yield service
 

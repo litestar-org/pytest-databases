@@ -155,8 +155,9 @@ def test_rabbitmq_container_naming_and_environment(
     container_service = MagicMock()
     container_service.run.side_effect = fake_run
     container_service.resolve_port.return_value = 45672
+    assert unwrap_fixture(rabbitmq.rabbitmq_image)() == "rabbitmq:4.4-management"
     with rabbitmq.provide_rabbitmq_service(
-        container_service, "rabbitmq:4.3-management", "user", "secret", "pytest_databases", isolation_level
+        container_service, "rabbitmq:4.4-management", "user", "secret", "pytest_databases", isolation_level
     ) as service:
         assert service.management_port == 45672
     assert captured["name"] == expected_name

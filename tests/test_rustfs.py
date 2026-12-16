@@ -55,20 +55,41 @@ def test_default_credentials_and_image_are_configured() -> None:
     assert unwrap_fixture(rustfs_image)() == RUSTFS_IMAGE
 
 
-def test_rustfs_default_bucket_name_isolates_xdist_workers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify rustfs_default_bucket_name suffixes the worker index under database and server isolation."""
-    bucket_fn = unwrap_fixture(rustfs_default_bucket_name)
-    monkeypatch.delenv("RUSTFS_DEFAULT_BUCKET_NAME", raising=False)
-    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    assert bucket_fn("database") == "pytest-databases"
+@pytest.mark.parametrize(
+    ("env_bucket", "worker", "isolation_level", "expected"),
+    [
+        (None, None, "database", "pytest-databases"),
+        ("custom-env", None, "database", "custom-env"),
+        (None, "gw1", "database", "pytest-databases-1"),
+        (None, "gw1", "server", "pytest-databases-1"),
+        ("custom-env", "gw1", "database", "custom-env-1"),
+        ("custom-env", "gw1", "server", "custom-env"),
+        ("", "gw2", "database", "pytest-databases-2"),
+    ],
+)
+def test_rustfs_default_bucket_name_isolates_xdist_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    env_bucket: str | None,
+    worker: str | None,
+    isolation_level: str,
+    expected: str,
+) -> None:
+    """Verify rustfs_default_bucket_name suffixes the worker index under database isolation even with env overrides."""
+    if env_bucket is None:
+        monkeypatch.delenv("RUSTFS_DEFAULT_BUCKET_NAME", raising=False)
+    else:
+        monkeypatch.setenv("RUSTFS_DEFAULT_BUCKET_NAME", env_bucket)
+    if worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
 
-    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
-    assert bucket_fn("database") == "pytest-databases-1"
-    assert bucket_fn("server") == "pytest-databases-1"
+    assert unwrap_fixture(rustfs_default_bucket_name)(isolation_level) == expected
 
 
 def test_rustfs_custom_bucket_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify RUSTFS_DEFAULT_BUCKET_NAME environment variable overrides the default bucket."""
+    """Verify RUSTFS_DEFAULT_BUCKET_NAME environment variable overrides the default bucket in serial runs."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.setenv("RUSTFS_DEFAULT_BUCKET_NAME", "custom-env-bucket")
     assert unwrap_fixture(rustfs_default_bucket_name)("database") == "custom-env-bucket"
 
@@ -582,6 +603,7 @@ def test_provide_rustfs_service_readiness_and_xdist(
 
 def test_rustfs_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all RustFS fixtures execute in-process with mocked docker_service."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.setenv("RUSTFS_DEFAULT_BUCKET_NAME", "custom-rustfs-bucket")
     assert unwrap_fixture(rustfs_default_bucket_name)("database") == "custom-rustfs-bucket"
     monkeypatch.delenv("RUSTFS_DEFAULT_BUCKET_NAME", raising=False)

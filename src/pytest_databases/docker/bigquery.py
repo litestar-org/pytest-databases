@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from pytest_databases._service import DockerService
 
 __all__ = (
+    "DEFAULT_BIGQUERY_DATASET",
     "DEFAULT_BIGQUERY_IMAGE",
     "BigQueryService",
     "bigquery_client",
@@ -37,6 +38,7 @@ __all__ = (
     "xdist_bigquery_isolation_level",
 )
 
+DEFAULT_BIGQUERY_DATASET = "test_dataset"
 DEFAULT_BIGQUERY_IMAGE = "ghcr.io/goccy/bigquery-emulator:0.8.1"
 
 
@@ -45,8 +47,8 @@ class BigQueryService(ServiceContainer):
     """Connection metadata for a Google BigQuery emulator container service.
 
     ``dataset`` is the dataset reserved for the current test process. Under ``pytest-xdist`` with ``database``
-    isolation, workers share one emulator and each gets its own dataset (``test-dataset_<worker>``); otherwise it
-    is ``test-dataset``.
+    isolation, workers share one emulator and each gets its own dataset (``test_dataset_<worker>``); otherwise it
+    is ``test_dataset``.
     """
 
     project: str
@@ -161,7 +163,7 @@ def provide_bigquery_service(
         A running :class:`BigQueryService` instance.
     """
     project = "emulator-test-project"
-    default_dataset = "test-dataset"
+    default_dataset = DEFAULT_BIGQUERY_DATASET
     dataset = default_dataset
     container_name = "bigquery"
 
@@ -185,6 +187,7 @@ def provide_bigquery_service(
             "DATASET_NAME": default_dataset,
         },
         container_port=9050,
+        pause=0.5,
         timeout=60,
         transient=worker_num is not None and isolation_level == "server",
         platform=platform_arch,
