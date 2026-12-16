@@ -209,6 +209,7 @@ def test_provide_cockroachdb_service_and_helpers(
 
     check = mock_docker.run.call_args.kwargs["check"]
     assert mock_docker.run.call_args.kwargs["name"] == expected_name
+    assert mock_docker.run.call_args.kwargs["pause"] == pytest.approx(0.5)
     assert check(svc_container) is False
     assert check(svc_container) is True
 
@@ -667,6 +668,7 @@ def test_cockroachdb_tuning_fixtures_and_forwarding(
         next(service_gen)
 
     run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["pause"] == pytest.approx(0.5)
     assert run_kwargs["host_port"] == expected_port
     assert run_kwargs["command"] == expected_cmd
     assert type(run_kwargs["command"]) is type(expected_cmd)

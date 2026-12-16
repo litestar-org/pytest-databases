@@ -196,6 +196,11 @@ __all__ = (
     "postgres_image",
     "postgres_logical_port",
     "postgres_logical_service",
+    "postgres_logical_template_fingerprint_sources",
+    "postgres_logical_template_lock_dir",
+    "postgres_logical_template_name",
+    "postgres_logical_template_options",
+    "postgres_logical_template_setup",
     "postgres_mem_limit",
     "postgres_password",
     "postgres_port",
@@ -222,6 +227,7 @@ __all__ = (
     "xdist_paradedb_isolation_level",
     "xdist_pgvector_isolation_level",
     "xdist_postgres_isolation_level",
+    "xdist_postgres_logical_isolation_level",
 )
 
 DEFAULT_POSTGRES_STARTUP_TIMEOUT: int = 60
@@ -354,7 +360,7 @@ class PostgresService(ServiceContainer, PostgresTemplateSupport):
         Returns:
             The ``psql`` exit code and output.
         """
-        return self.exec_sql(sql, database=database, tuples_only=tuples_only)
+        return self.exec_sql(sql, database=database, tuples_only=tuples_only, timeout=None)
 
 
 @dataclasses.dataclass
@@ -935,6 +941,7 @@ def provide_postgres_replication_service(
                 isolate=xdist_postgres_isolate,
                 template=template,
                 init_sql=init_sql,
+                lock_dir=docker_service.temp_dir,
             )
             replica = PostgresService(
                 host=replica_raw.host,
@@ -1729,17 +1736,27 @@ postgres_replication_replica_port = _make_port_fixture(
 )
 
 
+xdist_postgres_logical_isolation_level = _make_flavor_isolation_fixture("postgres_logical", "logical PostgreSQL")
+(
+    postgres_logical_template_name,
+    postgres_logical_template_setup,
+    postgres_logical_template_lock_dir,
+    postgres_logical_template_fingerprint_sources,
+    postgres_logical_template_options,
+) = _make_flavor_template_fixtures("postgres_logical", "logical PostgreSQL")
+
+
 @pytest.fixture(autouse=False, scope="session")
 def postgres_logical_service(
     docker_service: DockerService,
     postgres_image: str,
-    xdist_postgres_isolation_level: PostgresXdistIsolationLevel,
+    xdist_postgres_logical_isolation_level: PostgresXdistIsolationLevel,
     postgres_host: str,
     postgres_user: str,
     postgres_password: str,
     postgres_database: str,
     postgres_logical_port: int | None,
-    postgres_template_options: PostgresTemplateOptions,
+    postgres_logical_template_options: PostgresTemplateOptions,
     postgres_startup_timeout: int,
     postgres_shm_size: int | str | None,
     postgres_mem_limit: str | None,
@@ -1759,10 +1776,10 @@ def postgres_logical_service(
         host=postgres_host,
         user=postgres_user,
         password=postgres_password,
-        xdist_postgres_isolate=xdist_postgres_isolation_level,
+        xdist_postgres_isolate=xdist_postgres_logical_isolation_level,
         host_port=postgres_logical_port,
         timeout=postgres_startup_timeout,
-        template=postgres_template_options,
+        template=postgres_logical_template_options,
         database=postgres_database,
         gucs=postgres_gucs,
         env=postgres_env,
@@ -1786,6 +1803,10 @@ def postgres_replication_service(
     postgres_replication_replica_port: int | None,
     postgres_template_options: PostgresTemplateOptions,
     postgres_startup_timeout: int,
+    postgres_shm_size: int | str | None,
+    postgres_mem_limit: str | None,
+    postgres_tmpfs: dict[str, str] | None,
+    postgres_env: Mapping[str, str] | None,
 ) -> Generator[PostgresReplicationService, None, None]:
     """Provide a primary and streaming-replica PostgreSQL service pair sharing an isolated network.
 
@@ -1805,6 +1826,10 @@ def postgres_replication_service(
         timeout=postgres_startup_timeout,
         template=postgres_template_options,
         database=postgres_database,
+        env=postgres_env,
+        shm_size=postgres_shm_size,
+        mem_limit=postgres_mem_limit,
+        tmpfs=postgres_tmpfs,
     ) as service:
         yield service
 
@@ -3224,7 +3249,7 @@ def _ensure_postgres_hba_rule(
     if hba_code != 0 or not hba_file:
         msg = f"Failed to resolve PostgreSQL pg_hba.conf path: {hba_file}"
         raise RuntimeError(msg)
-    hba_rule = f"host replication {replication_user} all md5"
+    hba_rule = f"host replication {replication_user} all scram-sha-256"
     hba_script = 'if ! grep -Fqx -- "$2" "$1"; then printf "%s\\n" "$2" >> "$1"; fi'
     try:
         hba_res = container.exec_run(["sh", "-eu", "-c", hba_script, "pg-hba-update", hba_file, hba_rule])

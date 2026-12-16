@@ -226,6 +226,7 @@ def provide_cockroachdb_service(
         command=effective_command,
         env=container_env,
         timeout=timeout,
+        pause=0.5,
         transient=isolation_level == "server",
         host_port=host_port,
         shm_size=shm_size,

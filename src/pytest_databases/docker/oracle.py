@@ -27,6 +27,7 @@ from pytest_databases.helpers import (
     container_file_lock,
     env_command,
     env_port,
+    env_positive_int,
     env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
@@ -2479,7 +2480,7 @@ def _parse_timeout(env_var: str, default: int) -> int:
 
     Args:
         env_var: Environment variable name to read.
-        default: Default timeout in seconds when ``env_var`` is unset.
+        default: Default timeout in seconds when ``env_var`` is unset or whitespace-only.
 
     Returns:
         The parsed positive integer timeout.
@@ -2487,12 +2488,9 @@ def _parse_timeout(env_var: str, default: int) -> int:
     Raises:
         ValueError: If the configured or default value is not a positive integer.
     """
-    raw = os.getenv(env_var)
-    if raw is None:
-        return _validate_positive_timeout(default, name=env_var)
+    validated_default = _validate_positive_timeout(default, name=env_var)
     try:
-        parsed = int(raw)
+        return env_positive_int(env_var, validated_default)
     except ValueError as exc:
-        msg = f"{env_var} must be a positive integer, got {raw!r}"
+        msg = f"{env_var} must be a positive integer, got {os.getenv(env_var)!r}"
         raise ValueError(msg) from exc
-    return _validate_positive_timeout(parsed, name=env_var)

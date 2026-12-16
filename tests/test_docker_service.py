@@ -37,6 +37,7 @@ from pytest_databases import _service as service_mod
 from pytest_databases import helpers as helpers_mod
 from pytest_databases._service import (
     _COMPLETED_SESSION_RUNS,
+    _NON_RUNNING_ORPHAN_STATUSES,
     _REGISTERED_ATEXIT_RUNS,
     _RUNTIME_STASH_KEY,
     SESSION_LOCK_DIR_ENV,
@@ -46,6 +47,7 @@ from pytest_databases._service import (
     _get_base_tmp_path,
     _register_atexit_cleanup,
     _resolve_binding,
+    _session_lock_dir,
     _stop_single_container,
     _wait_for_readiness,
     container_client,
@@ -702,6 +704,7 @@ def test_service_session_fixtures_and_atexit(
     assert _get_base_tmp_path(tpf) == tmp_path
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
 
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
     svc_gen = unwrap_fixture(container_service)(mock_client, rt, tpf, req)
     svc_inst = next(svc_gen)
     dsvc_gen = unwrap_fixture(docker_service)(svc_inst)
@@ -727,7 +730,6 @@ def test_service_session_fixtures_and_atexit(
     with pytest.warns(RuntimeWarning, match="could not clean up session containers"):
         _cleanup_session_containers(req.session, ctrl)
 
-    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
     registered_fns: list[Any] = []
     monkeypatch.setattr("pytest_databases._service.atexit.register", registered_fns.append)
     _REGISTERED_ATEXIT_RUNS.discard(("atexit_owner", "run_1"))
@@ -1214,8 +1216,12 @@ def test_compute_fingerprint_long_inline_sql_without_enametoolong() -> None:
     assert len(digest) == 12
 
 
-def test_exec_after_start_runs_distinct_commands_on_shared_container(tmp_path: Path) -> None:
+def test_exec_after_start_runs_distinct_commands_on_shared_container(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify _run_exec_after_start hashes commands so distinct commands on one container both execute."""
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
     client = MagicMock()
     service = make_service(tmp_path, client)
     container = MagicMock()
@@ -1336,6 +1342,7 @@ def test_readiness_edge_cases_empty_log_late_check_and_none_attrs(
     none_attrs_c.attrs = {"NetworkSettings": {"Networks": {"net1": {"IPAddress": "10.0.0.9"}}}}
     assert svc_none.internal_ip("net1") == "10.0.0.9"
 
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     xdist_svc = make_service(tmp_path, mock_client)
     c_trans = MagicMock(id="trans1234567890")
@@ -1484,8 +1491,12 @@ def test_run_container_409_caps_recovery_and_preserves_port_retry_budget(
     assert mock_client.containers.run.call_count == 4
 
 
-def test_non_xdist_per_service_filelock_serializes_threads(tmp_path: Path) -> None:
+def test_non_xdist_per_service_filelock_serializes_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify non-xdist ContainerService.run serializes concurrent callers with per-service FileLock."""
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
     mock_client = MagicMock()
     state: dict[str, Any] = {"containers": []}
     entered_run = threading.Event()
@@ -1507,7 +1518,7 @@ def test_non_xdist_per_service_filelock_serializes_threads(tmp_path: Path) -> No
     service = make_service(tmp_path, mock_client)
     assert service._is_xdist is False
 
-    lock_path = tmp_path / "pytest_databases_shared_lock_svc.lock"
+    lock_path = _session_lock_dir(service.owner_id) / "pytest_databases_shared_lock_svc.lock"
 
     def _first() -> Any:
         with service.run("postgres:latest", 5432, "shared_lock_svc", check=lambda _s: True) as svc:
@@ -1534,8 +1545,12 @@ def test_non_xdist_per_service_filelock_serializes_threads(tmp_path: Path) -> No
     assert lock_path.exists()
 
 
-def test_distinct_services_nest_without_deadlock_in_non_xdist(tmp_path: Path) -> None:
+def test_distinct_services_nest_without_deadlock_in_non_xdist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify nesting ContainerService.run across distinct service names uses separate lock files."""
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
     mock_client = MagicMock()
     container_a = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "35601"}]})
     container_b = MagicMock(status="running", ports={"6379/tcp": [{"HostPort": "35602"}]})
@@ -1549,8 +1564,154 @@ def test_distinct_services_nest_without_deadlock_in_non_xdist(tmp_path: Path) ->
         assert svc_a.port == 35601
         assert svc_b.port == 35602
 
-    assert (tmp_path / "pytest_databases_svc_a.lock").exists()
-    assert (tmp_path / "pytest_databases_svc_b.lock").exists()
+    lock_dir = _session_lock_dir(service.owner_id)
+    assert (lock_dir / "pytest_databases_svc_a.lock").exists()
+    assert (lock_dir / "pytest_databases_svc_b.lock").exists()
+
+
+@pytest.mark.parametrize("with_session", [False, True])
+def test_lock_dir_uses_session_lock_dir_only_with_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_session: bool,
+) -> None:
+    """Verify _lock_dir uses _session_lock_dir when session is set and tmp_path when session is None."""
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
+    mock_client = MagicMock()
+    session = MagicMock() if with_session else None
+    if session is not None:
+        session.config.rootpath = tmp_path
+        del session.config.workerinput
+    service = ContainerService(
+        client=mock_client,
+        tmp_path=tmp_path,
+        session=session,
+        owner_id="lockdirowner",
+    )
+
+    expected = _session_lock_dir("lockdirowner") if with_session else tmp_path
+    assert service._lock_dir() == expected
+
+
+def test_non_xdist_sessions_sharing_owner_id_serialize_start_and_exec_after_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify distinct non-xdist sessions sharing owner_id serialize startup and run exec_after_start once."""
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
+    mock_client = MagicMock()
+    state: dict[str, Any] = {"containers": []}
+    entered_run = threading.Event()
+    observed_lock_held = threading.Event()
+    allow_finish = threading.Event()
+    created = MagicMock(
+        id="sharedsess123456",
+        status="running",
+        ports={"5432/tcp": [{"HostPort": "35510"}]},
+    )
+    created.exec_run.return_value = (0, b"ok")
+
+    def _list_containers(**_kwargs: Any) -> list[Any]:
+        return list(state["containers"])
+
+    def _run_container(*_args: Any, **_kwargs: Any) -> Any:
+        entered_run.set()
+        assert allow_finish.wait(timeout=5)
+        state["containers"] = [created]
+        return created
+
+    mock_client.containers.list.side_effect = _list_containers
+    mock_client.containers.run.side_effect = _run_container
+
+    tmp_a = tmp_path / "session_a"
+    tmp_b = tmp_path / "session_b"
+    tmp_a.mkdir()
+    tmp_b.mkdir()
+    service_a = make_service(tmp_a, mock_client)
+    service_b = make_service(tmp_b, mock_client)
+    assert service_a._is_xdist is False
+    assert service_b._is_xdist is False
+
+    lock_path = _session_lock_dir(service_a.owner_id) / "pytest_databases_cross_session_svc.lock"
+
+    def _run_a() -> Any:
+        with service_a.run(
+            "postgres:latest",
+            5432,
+            "cross_session_svc",
+            exec_after_start=["sh", "-c", "init.sh"],
+            check=lambda _s: True,
+        ) as svc:
+            return svc.container
+
+    def _run_b() -> Any:
+        assert entered_run.wait(timeout=5)
+        probe = filelock.FileLock(lock_path)
+        with pytest.raises(filelock.Timeout):
+            probe.acquire(timeout=0)
+        observed_lock_held.set()
+        with service_b.run(
+            "postgres:latest",
+            5432,
+            "cross_session_svc",
+            exec_after_start=["sh", "-c", "init.sh"],
+            check=lambda _s: True,
+        ) as svc:
+            return svc.container
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        future_a = executor.submit(_run_a)
+        future_b = executor.submit(_run_b)
+        assert observed_lock_held.wait(timeout=5)
+        allow_finish.set()
+        results = [future_a.result(timeout=5), future_b.result(timeout=5)]
+
+    assert results == [created, created]
+    assert mock_client.containers.run.call_count == 1
+    created.exec_run.assert_called_once_with(["sh", "-c", "init.sh"])
+
+
+def test_non_xdist_exec_after_start_serializes_threads_under_filelock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-xdist _run_exec_after_start serializes concurrent callers under FileLock."""
+    monkeypatch.setenv(SESSION_LOCK_DIR_ENV, str(tmp_path / "session_locks"))
+    mock_client = MagicMock()
+    service = make_service(tmp_path, mock_client)
+    assert service._is_xdist is False
+    container = MagicMock(id="concurrent123456")
+    entered_exec = threading.Event()
+    allow_finish = threading.Event()
+
+    def _exec(_cmd: list[str]) -> tuple[int, bytes]:
+        entered_exec.set()
+        assert allow_finish.wait(timeout=5)
+        return (0, b"ok")
+
+    container.exec_run.side_effect = _exec
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            service._run_exec_after_start,
+            container,
+            "svc_concurrent",
+            ["echo", "once"],
+            transient=False,
+        )
+        assert entered_exec.wait(timeout=5)
+        second = executor.submit(
+            service._run_exec_after_start,
+            container,
+            "svc_concurrent",
+            ["echo", "once"],
+            transient=False,
+        )
+        allow_finish.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+    container.exec_run.assert_called_once_with(["echo", "once"])
 
 
 def test_wait_for_log_bounded_tail_polling_and_reused_scrolled_banner(
@@ -1695,6 +1856,20 @@ def test_transient_teardown_respects_keep_containers(tmp_path: Path) -> None:
     container.kill.assert_not_called()
     container.stop.assert_not_called()
     container.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("status", sorted(_NON_RUNNING_ORPHAN_STATUSES))
+def test_transient_teardown_skips_kill_for_non_running_statuses(tmp_path: Path, status: str) -> None:
+    """Verify transient teardown skips kill() when container status is non-running and still removes it."""
+    mock_client = MagicMock()
+    container = MagicMock(status=status, ports={"5432/tcp": [{"HostPort": "35830"}]})
+    service = make_service(tmp_path, mock_client)
+
+    service._teardown_transient_container(container, transient=True)
+
+    container.kill.assert_not_called()
+    container.stop.assert_not_called()
+    container.remove.assert_called_once_with(force=True)
 
 
 def test_run_forwards_network_aliases_and_container_port(tmp_path: Path) -> None:

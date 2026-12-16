@@ -693,6 +693,7 @@ def test_azure_blob_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
         assert docker_service.captured_kwargs["host_port"] is None
         assert docker_service.captured_kwargs["timeout"] == ab_mod.DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
+        assert docker_service.captured_kwargs["pause"] == pytest.approx(0.5)
         assert docker_service.captured_kwargs["tmpfs"] is None
         assert docker_service.captured_kwargs["mem_limit"] is None
         assert docker_service.captured_kwargs["env"] == {}
@@ -791,6 +792,7 @@ def test_azure_blob_tuning_fixtures_and_forwarding(
     run_kwargs = mock_docker.run.call_args.kwargs
     assert run_kwargs["host_port"] == 10001
     assert run_kwargs["timeout"] == 90
+    assert run_kwargs["pause"] == pytest.approx(0.5)
     assert run_kwargs["tmpfs"] == {"/var/lib/azurite": "size=64m"}
     assert run_kwargs["mem_limit"] == "512m"
     assert run_kwargs["platform"] == "linux/amd64"
@@ -825,6 +827,7 @@ def test_azure_blob_tuning_fixtures_and_forwarding(
     default_kwargs = mock_docker.run.call_args.kwargs
     assert default_kwargs["host_port"] is None
     assert default_kwargs["timeout"] == DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
+    assert default_kwargs["pause"] == pytest.approx(0.5)
     assert default_kwargs["tmpfs"] is None
     assert default_kwargs["mem_limit"] is None
     assert default_kwargs["env"] == {}

@@ -13,11 +13,13 @@ from pytest_databases.docker.gizmosql import (
     DEFAULT_GIZMOSQL_STARTUP_TIMEOUT,
     GizmoSQLService,
     exec_gizmosql,
+    gizmosql_duckdb_port,
     gizmosql_duckdb_service,
     gizmosql_env,
     gizmosql_mem_limit,
     gizmosql_platform,
     gizmosql_port,
+    gizmosql_sqlite_port,
     gizmosql_sqlite_service,
     gizmosql_startup_timeout,
     gizmosql_tmpfs,
@@ -360,6 +362,8 @@ def test_gizmosql_all_fixtures_inprocess(pytester: Pytester, monkeypatch: pytest
     """Verify GizmoSQL config and service fixtures execute in-process with mocked provider."""
     for env_var in (
         "GIZMOSQL_PORT",
+        "GIZMOSQL_DUCKDB_PORT",
+        "GIZMOSQL_SQLITE_PORT",
         "GIZMOSQL_STARTUP_TIMEOUT",
         "GIZMOSQL_MEM_LIMIT",
         "GIZMOSQL_PLATFORM",
@@ -397,6 +401,8 @@ def test_gizmosql_all_fixtures_inprocess(pytester: Pytester, monkeypatch: pytest
             assert request.getfixturevalue("gizmosql_username") == "gizmosql_username"
             assert request.getfixturevalue("gizmosql_password") == "gizmosql_password"
             assert request.getfixturevalue("gizmosql_port") is None
+            assert request.getfixturevalue("gizmosql_duckdb_port") is None
+            assert request.getfixturevalue("gizmosql_sqlite_port") is None
             assert request.getfixturevalue("gizmosql_startup_timeout") == 90
             assert request.getfixturevalue("gizmosql_tmpfs") is None
             assert request.getfixturevalue("gizmosql_mem_limit") is None
@@ -426,6 +432,12 @@ def test_gizmosql_all_fixtures_inprocess(pytester: Pytester, monkeypatch: pytest
         pytest.param("GIZMOSQL_PORT", " 31338 ", gizmosql_port, 31338, id="port-set"),
         pytest.param("GIZMOSQL_PORT", "0", gizmosql_port, ValueError, id="port-zero"),
         pytest.param("GIZMOSQL_PORT", "abc", gizmosql_port, ValueError, id="port-nonint"),
+        pytest.param("GIZMOSQL_SQLITE_PORT", None, gizmosql_sqlite_port, None, id="sqlite-port-unset"),
+        pytest.param("GIZMOSQL_SQLITE_PORT", "   ", gizmosql_sqlite_port, None, id="sqlite-port-blank"),
+        pytest.param("GIZMOSQL_SQLITE_PORT", " 31340 ", gizmosql_sqlite_port, 31340, id="sqlite-port-set"),
+        pytest.param("GIZMOSQL_SQLITE_PORT", "0", gizmosql_sqlite_port, ValueError, id="sqlite-port-zero"),
+        pytest.param("GIZMOSQL_SQLITE_PORT", "70000", gizmosql_sqlite_port, ValueError, id="sqlite-port-high"),
+        pytest.param("GIZMOSQL_SQLITE_PORT", "abc", gizmosql_sqlite_port, ValueError, id="sqlite-port-nonint"),
         pytest.param(
             "GIZMOSQL_STARTUP_TIMEOUT",
             None,
@@ -544,3 +556,92 @@ def test_provide_gizmosql_service_rejects_invalid_timeout(bad_timeout: Any) -> N
     ):
         pass
     mock_docker.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("raw_duckdb_port", "base_port", "expected"),
+    [
+        pytest.param(None, None, None, id="both-unset"),
+        pytest.param("   ", None, None, id="duckdb-blank-base-unset"),
+        pytest.param(None, 31338, 31338, id="fallback-to-gizmosql-port"),
+        pytest.param("   ", 31338, 31338, id="blank-fallback-to-gizmosql-port"),
+        pytest.param(" 31339 ", None, 31339, id="duckdb-port-set"),
+        pytest.param("31339", 31338, 31339, id="duckdb-port-overrides-gizmosql-port"),
+        pytest.param("0", 31338, ValueError, id="duckdb-port-zero"),
+        pytest.param("70000", None, ValueError, id="duckdb-port-high"),
+        pytest.param("bad", None, ValueError, id="duckdb-port-nonint"),
+    ],
+)
+def test_gizmosql_duckdb_port_precedence_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_duckdb_port: str | None,
+    base_port: int | None,
+    expected: object,
+) -> None:
+    """Verify ``gizmosql_duckdb_port`` resolves ``GIZMOSQL_DUCKDB_PORT`` with fallback to ``gizmosql_port``."""
+    if raw_duckdb_port is None:
+        monkeypatch.delenv("GIZMOSQL_DUCKDB_PORT", raising=False)
+    else:
+        monkeypatch.setenv("GIZMOSQL_DUCKDB_PORT", raw_duckdb_port)
+    unwrapped = unwrap_fixture(gizmosql_duckdb_port)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped(base_port)
+        return
+    assert unwrapped(base_port) == expected
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "expected_duckdb_port", "expected_sqlite_port"),
+    [
+        pytest.param({"GIZMOSQL_PORT": "31338"}, 31338, None, id="shared-port-only-pins-duckdb"),
+        pytest.param(
+            {"GIZMOSQL_PORT": "31338", "GIZMOSQL_DUCKDB_PORT": "31339", "GIZMOSQL_SQLITE_PORT": "31340"},
+            31339,
+            31340,
+            id="backend-specific-ports",
+        ),
+    ],
+)
+def test_gizmosql_backend_port_isolation_inprocess(
+    pytester: Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    env_overrides: dict[str, str],
+    expected_duckdb_port: int | None,
+    expected_sqlite_port: int | None,
+) -> None:
+    """Verify pinning ``GIZMOSQL_PORT`` does not collide when both backend services run in one session."""
+    for env_var in ("GIZMOSQL_PORT", "GIZMOSQL_DUCKDB_PORT", "GIZMOSQL_SQLITE_PORT"):
+        monkeypatch.delenv(env_var, raising=False)
+    for env_var, value in env_overrides.items():
+        monkeypatch.setenv(env_var, value)
+    pytester.makepyfile(f"""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock, patch
+    import pytest
+
+    pytest_plugins = ["pytest_databases.docker.gizmosql"]
+
+    @pytest.fixture(scope="session")
+    def docker_service() -> MagicMock:
+        return MagicMock()
+
+    def test_ports(request: pytest.FixtureRequest) -> None:
+        captured = []
+
+        @contextmanager
+        def fake_svc(*args, **kwargs):
+            captured.append((kwargs["backend"], kwargs["host_port"]))
+            yield MagicMock()
+
+        with patch("pytest_databases.docker.gizmosql.provide_gizmosql_service", side_effect=fake_svc):
+            request.getfixturevalue("gizmosql_duckdb_service")
+            request.getfixturevalue("gizmosql_sqlite_service")
+
+        assert captured == [
+            ("duckdb", {expected_duckdb_port!r}),
+            ("sqlite", {expected_sqlite_port!r}),
+        ]
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
+    result.assert_outcomes(passed=1)

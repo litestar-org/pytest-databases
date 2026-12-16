@@ -29,6 +29,7 @@ from pytest_databases.helpers import (
     TRUE_VALUES,
     build_service_url,
     create_s3_bucket,
+    env_port,
     env_positive_int,
     env_str,
     get_xdist_worker_num,
@@ -69,6 +70,7 @@ __all__ = (
     "floci_aws_access_key",
     "floci_aws_default_bucket_name",
     "floci_aws_image",
+    "floci_aws_port",
     "floci_aws_region",
     "floci_aws_secret_key",
     "floci_aws_service",
@@ -76,11 +78,13 @@ __all__ = (
     "floci_az_account_name",
     "floci_az_default_container_name",
     "floci_az_image",
+    "floci_az_port",
     "floci_az_service",
     "floci_env",
     "floci_gcp_compat_proxy",
     "floci_gcp_default_bucket_name",
     "floci_gcp_image",
+    "floci_gcp_port",
     "floci_gcp_project",
     "floci_gcp_service",
     "floci_mem_limit",
@@ -88,6 +92,7 @@ __all__ = (
     "floci_oci_default_bucket_name",
     "floci_oci_image",
     "floci_oci_namespace",
+    "floci_oci_port",
     "floci_oci_region",
     "floci_oci_service",
     "floci_platform",
@@ -649,9 +654,23 @@ def floci_gcp_compat_proxy() -> bool:
 
 
 @pytest.fixture(scope="session")
-def floci_gcp_default_bucket_name(floci_resource_prefix: str) -> str:
+def floci_gcp_port() -> int | None:
+    """Return an optional pinned host TCP port for Floci GCP (``FLOCI_GCP_PORT``)."""
+    return env_port("FLOCI_GCP_PORT")
+
+
+@pytest.fixture(scope="session")
+def floci_gcp_default_bucket_name(
+    floci_resource_prefix: str,
+    xdist_floci_isolation_level: XdistIsolationLevel,
+) -> str:
     """Provide a worker-isolated default GCS bucket name for Floci GCP tests."""
-    return os.getenv("FLOCI_GCP_DEFAULT_BUCKET_NAME", f"{floci_resource_prefix}gcs")
+    return _resolve_floci_default_name(
+        "FLOCI_GCP_DEFAULT_BUCKET_NAME",
+        floci_resource_prefix,
+        "gcs",
+        xdist_floci_isolation_level,
+    )
 
 
 @pytest.fixture(scope="session")
@@ -662,6 +681,7 @@ def floci_gcp_service(
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
     floci_gcp_compat_proxy: bool,
+    floci_gcp_port: int | None,
     floci_startup_timeout: int,
     floci_tmpfs: dict[str, str] | None,
     floci_mem_limit: str | None,
@@ -680,6 +700,7 @@ def floci_gcp_service(
         resource_prefix=floci_resource_prefix,
         isolation_level=xdist_floci_isolation_level,
         compat_proxy=floci_gcp_compat_proxy,
+        host_port=floci_gcp_port,
         timeout=floci_startup_timeout,
         tmpfs=floci_tmpfs,
         mem_limit=floci_mem_limit,
@@ -714,9 +735,23 @@ def floci_oci_compartment_id() -> str:
 
 
 @pytest.fixture(scope="session")
-def floci_oci_default_bucket_name(floci_resource_prefix: str) -> str:
+def floci_oci_port() -> int | None:
+    """Return an optional pinned host TCP port for Floci OCI (``FLOCI_OCI_PORT``)."""
+    return env_port("FLOCI_OCI_PORT")
+
+
+@pytest.fixture(scope="session")
+def floci_oci_default_bucket_name(
+    floci_resource_prefix: str,
+    xdist_floci_isolation_level: XdistIsolationLevel,
+) -> str:
     """Provide a worker-isolated default Object Storage bucket name for Floci OCI tests."""
-    return os.getenv("FLOCI_OCI_DEFAULT_BUCKET_NAME", f"{floci_resource_prefix}oci")
+    return _resolve_floci_default_name(
+        "FLOCI_OCI_DEFAULT_BUCKET_NAME",
+        floci_resource_prefix,
+        "oci",
+        xdist_floci_isolation_level,
+    )
 
 
 @pytest.fixture(scope="session")
@@ -728,6 +763,7 @@ def floci_oci_service(
     floci_oci_compartment_id: str,
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
+    floci_oci_port: int | None,
     floci_startup_timeout: int,
     floci_tmpfs: dict[str, str] | None,
     floci_mem_limit: str | None,
@@ -746,6 +782,7 @@ def floci_oci_service(
         container_port=FLOCI_CONTAINER_PORTS["oci"],
         health_path=FLOCI_HEALTH_PATHS["oci"],
         isolation_level=xdist_floci_isolation_level,
+        host_port=floci_oci_port,
         timeout=floci_startup_timeout,
         tmpfs=floci_tmpfs,
         mem_limit=floci_mem_limit,
@@ -789,9 +826,23 @@ def floci_aws_secret_key() -> str:
 
 
 @pytest.fixture(scope="session")
-def floci_aws_default_bucket_name(floci_resource_prefix: str) -> str:
+def floci_aws_port() -> int | None:
+    """Return an optional pinned host TCP port for Floci AWS (``FLOCI_AWS_PORT``)."""
+    return env_port("FLOCI_AWS_PORT")
+
+
+@pytest.fixture(scope="session")
+def floci_aws_default_bucket_name(
+    floci_resource_prefix: str,
+    xdist_floci_isolation_level: XdistIsolationLevel,
+) -> str:
     """Provide a worker-isolated default S3 bucket name for Floci AWS tests."""
-    return os.getenv("FLOCI_AWS_DEFAULT_BUCKET_NAME", f"{floci_resource_prefix}s3")
+    return _resolve_floci_default_name(
+        "FLOCI_AWS_DEFAULT_BUCKET_NAME",
+        floci_resource_prefix,
+        "s3",
+        xdist_floci_isolation_level,
+    )
 
 
 @pytest.fixture(scope="session")
@@ -803,6 +854,7 @@ def floci_aws_service(
     floci_aws_secret_key: str,
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
+    floci_aws_port: int | None,
     floci_startup_timeout: int,
     floci_tmpfs: dict[str, str] | None,
     floci_mem_limit: str | None,
@@ -821,6 +873,7 @@ def floci_aws_service(
         container_port=FLOCI_CONTAINER_PORTS["aws"],
         health_path=FLOCI_HEALTH_PATHS["aws"],
         isolation_level=xdist_floci_isolation_level,
+        host_port=floci_aws_port,
         timeout=floci_startup_timeout,
         tmpfs=floci_tmpfs,
         mem_limit=floci_mem_limit,
@@ -858,9 +911,23 @@ def floci_az_account_key() -> str:
 
 
 @pytest.fixture(scope="session")
-def floci_az_default_container_name(floci_resource_prefix: str) -> str:
+def floci_az_port() -> int | None:
+    """Return an optional pinned host TCP port for Floci Azure (``FLOCI_AZ_PORT``)."""
+    return env_port("FLOCI_AZ_PORT")
+
+
+@pytest.fixture(scope="session")
+def floci_az_default_container_name(
+    floci_resource_prefix: str,
+    xdist_floci_isolation_level: XdistIsolationLevel,
+) -> str:
     """Provide a worker-isolated default Blob Storage container name for Floci Azure tests."""
-    return os.getenv("FLOCI_AZ_DEFAULT_CONTAINER_NAME", f"{floci_resource_prefix}az")
+    return _resolve_floci_default_name(
+        "FLOCI_AZ_DEFAULT_CONTAINER_NAME",
+        floci_resource_prefix,
+        "az",
+        xdist_floci_isolation_level,
+    )
 
 
 @pytest.fixture(scope="session")
@@ -871,6 +938,7 @@ def floci_az_service(
     floci_az_account_key: str,
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
+    floci_az_port: int | None,
     floci_startup_timeout: int,
     floci_tmpfs: dict[str, str] | None,
     floci_mem_limit: str | None,
@@ -889,6 +957,7 @@ def floci_az_service(
         container_port=FLOCI_CONTAINER_PORTS["azure"],
         health_path=FLOCI_HEALTH_PATHS["azure"],
         isolation_level=xdist_floci_isolation_level,
+        host_port=floci_az_port,
         timeout=floci_startup_timeout,
         tmpfs=floci_tmpfs,
         mem_limit=floci_mem_limit,
@@ -1205,6 +1274,22 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
             self._send_upstream_failure(502, str(exc))
             return
         self._write_normalized_response(status, resp_headers, resp_body)
+
+
+def _resolve_floci_default_name(
+    env_var: str,
+    floci_resource_prefix: str,
+    suffix: str,
+    isolation_level: XdistIsolationLevel,
+) -> str:
+    """Resolve a default Floci bucket or container name with worker isolation on env overrides."""
+    env_value = env_str(env_var)
+    if env_value is not None:
+        worker_num = get_xdist_worker_num()
+        if worker_num is not None and isolation_level == "database":
+            return f"{env_value}-{worker_num}"
+        return env_value
+    return f"{floci_resource_prefix}{suffix}"
 
 
 def _post_json(url: str, payload: dict[str, Any], *, existing: dict[str, Any], timeout: float) -> dict[str, Any]:

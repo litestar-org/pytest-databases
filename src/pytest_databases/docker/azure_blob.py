@@ -379,6 +379,7 @@ def provide_azure_blob_service(
         check=check,
         container_port=10000,
         timeout=timeout,
+        pause=0.5,
         host_port=host_port,
         tmpfs=tmpfs,
         mem_limit=mem_limit,

@@ -38,13 +38,17 @@ from pytest_databases.docker.floci import (
     ensure_gcs_bucket,
     ensure_oci_bucket,
     floci_aws_default_bucket_name,
+    floci_aws_port,
     floci_az_default_container_name,
+    floci_az_port,
     floci_env,
     floci_gcp_compat_proxy,
     floci_gcp_default_bucket_name,
+    floci_gcp_port,
     floci_gcp_project,
     floci_mem_limit,
     floci_oci_default_bucket_name,
+    floci_oci_port,
     floci_platform,
     floci_resource_prefix,
     floci_startup_timeout,
@@ -206,17 +210,33 @@ def test_plugin_imports_without_cloud_sdks(pytester: pytest.Pytester) -> None:
         (
             "floci_aws_service",
             "aws",
-            {"floci_aws_image": "a", "floci_aws_region": "r", "floci_aws_access_key": "k", "floci_aws_secret_key": "s"},
+            {
+                "floci_aws_image": "a",
+                "floci_aws_region": "r",
+                "floci_aws_access_key": "k",
+                "floci_aws_secret_key": "s",
+                "floci_aws_port": None,
+            },
         ),
         (
             "floci_az_service",
             "azure",
-            {"floci_az_image": "a", "floci_az_account_name": "n", "floci_az_account_key": "k"},
+            {
+                "floci_az_image": "a",
+                "floci_az_account_name": "n",
+                "floci_az_account_key": "k",
+                "floci_az_port": None,
+            },
         ),
         (
             "floci_gcp_service",
             "gcp",
-            {"floci_gcp_image": "a", "floci_gcp_project": "p", "floci_gcp_compat_proxy": False},
+            {
+                "floci_gcp_image": "a",
+                "floci_gcp_project": "p",
+                "floci_gcp_compat_proxy": False,
+                "floci_gcp_port": None,
+            },
         ),
         (
             "floci_oci_service",
@@ -226,6 +246,7 @@ def test_plugin_imports_without_cloud_sdks(pytester: pytest.Pytester) -> None:
                 "floci_oci_namespace": "n",
                 "floci_oci_region": "r",
                 "floci_oci_compartment_id": "c",
+                "floci_oci_port": None,
             },
         ),
     ],
@@ -825,6 +846,11 @@ def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: Mo
         "FLOCI_STARTUP_TIMEOUT",
         "FLOCI_MEM_LIMIT",
         "FLOCI_PLATFORM",
+        "FLOCI_AWS_PORT",
+        "FLOCI_AZ_PORT",
+        "FLOCI_GCP_PORT",
+        "FLOCI_OCI_PORT",
+        "FLOCI_AZ_DEFAULT_CONTAINER_NAME",
     ):
         monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
@@ -852,6 +878,10 @@ def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: Mo
             assert request.getfixturevalue("xdist_floci_isolation_level") == "database"
             assert request.getfixturevalue("floci_resource_prefix") == "pytest-databases-"
             assert request.getfixturevalue("floci_gcp_compat_proxy") is True
+            assert request.getfixturevalue("floci_gcp_port") is None
+            assert request.getfixturevalue("floci_oci_port") is None
+            assert request.getfixturevalue("floci_aws_port") is None
+            assert request.getfixturevalue("floci_az_port") is None
             assert request.getfixturevalue("floci_startup_timeout") == 60
             assert request.getfixturevalue("floci_tmpfs") is None
             assert request.getfixturevalue("floci_mem_limit") is None
@@ -864,6 +894,7 @@ def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: Mo
             assert request.getfixturevalue("floci_az_default_container_name") == "pytest-databases-az"
         assert len(captured_calls) == 4
         for call_kwargs in captured_calls:
+            assert call_kwargs["host_port"] is None
             assert call_kwargs["timeout"] == 60
             assert call_kwargs["tmpfs"] is None
             assert call_kwargs["mem_limit"] is None
@@ -926,7 +957,7 @@ def test_floci_tuning_fixtures_and_forwarding(
 
 
 @pytest.mark.parametrize(
-    ("fixture_name", "fixture_args"),
+    ("fixture_name", "fixture_args", "expected_host_port"),
     [
         pytest.param(
             "floci_gcp_service",
@@ -934,7 +965,9 @@ def test_floci_tuning_fixtures_and_forwarding(
                 "floci_gcp_image": DEFAULT_FLOCI_GCP_IMAGE,
                 "floci_gcp_project": "proj",
                 "floci_gcp_compat_proxy": False,
+                "floci_gcp_port": 14588,
             },
+            14588,
             id="gcp",
         ),
         pytest.param(
@@ -944,7 +977,9 @@ def test_floci_tuning_fixtures_and_forwarding(
                 "floci_oci_namespace": DEFAULT_FLOCI_OCI_NAMESPACE,
                 "floci_oci_region": "us-ashburn-1",
                 "floci_oci_compartment_id": DEFAULT_FLOCI_OCI_COMPARTMENT_ID,
+                "floci_oci_port": 14599,
             },
+            14599,
             id="oci",
         ),
         pytest.param(
@@ -954,7 +989,9 @@ def test_floci_tuning_fixtures_and_forwarding(
                 "floci_aws_region": "us-east-1",
                 "floci_aws_access_key": "test",
                 "floci_aws_secret_key": "test",
+                "floci_aws_port": 14566,
             },
+            14566,
             id="aws",
         ),
         pytest.param(
@@ -963,7 +1000,9 @@ def test_floci_tuning_fixtures_and_forwarding(
                 "floci_az_image": DEFAULT_FLOCI_AZ_IMAGE,
                 "floci_az_account_name": "devstoreaccount1",
                 "floci_az_account_key": "key",
+                "floci_az_port": 14577,
             },
+            14577,
             id="az",
         ),
     ],
@@ -972,6 +1011,7 @@ def test_floci_service_fixtures_forward_tuning_options(
     monkeypatch: MonkeyPatch,
     fixture_name: str,
     fixture_args: dict[str, Any],
+    expected_host_port: int,
 ) -> None:
     """Verify all four Floci service fixtures and provide_floci_gcp_service forward tuning options."""
     monkeypatch.setattr(floci, "get_xdist_worker_num", lambda: None)
@@ -994,7 +1034,7 @@ def test_floci_service_fixtures_forward_tuning_options(
     with pytest.raises(StopIteration):
         next(gen)
     run_kwargs = container_service.run.call_args.kwargs
-    assert run_kwargs["host_port"] is None
+    assert run_kwargs["host_port"] == expected_host_port
     assert run_kwargs["timeout"] == 110
     assert run_kwargs["tmpfs"] == {"/var/lib/floci": "size=64m"}
     assert run_kwargs["mem_limit"] == "512m"
@@ -1105,6 +1145,7 @@ def test_floci_gcp_proxy_preserves_xml_objects_strips_accept_encoding_and_handle
 
 def test_floci_default_bucket_name_fixtures(monkeypatch: MonkeyPatch) -> None:
     """Verify worker-isolated default bucket fixtures derive from ``floci_resource_prefix`` and honor env overrides."""
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     for env_var in (
         "FLOCI_AWS_DEFAULT_BUCKET_NAME",
         "FLOCI_AZ_DEFAULT_CONTAINER_NAME",
@@ -1113,20 +1154,105 @@ def test_floci_default_bucket_name_fixtures(monkeypatch: MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(env_var, raising=False)
 
-    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-") == "pytest-databases-s3"
-    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-") == "pytest-databases-az"
-    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-") == "pytest-databases-gcs"
-    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-") == "pytest-databases-oci"
-    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-s3"
-    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-2-") == "pytest-databases-2-az"
-    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-gcs"
-    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-2-") == "pytest-databases-2-oci"
+    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-", "database") == "pytest-databases-s3"
+    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-", "database") == "pytest-databases-az"
+    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-", "database") == "pytest-databases-gcs"
+    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-", "database") == "pytest-databases-oci"
+    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-2-", "database") == "pytest-databases-2-s3"
+    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-2-", "database") == "pytest-databases-2-az"
+    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-2-", "database") == "pytest-databases-2-gcs"
+    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-2-", "database") == "pytest-databases-2-oci"
 
     monkeypatch.setenv("FLOCI_AWS_DEFAULT_BUCKET_NAME", "custom-s3")
     monkeypatch.setenv("FLOCI_AZ_DEFAULT_CONTAINER_NAME", "custom-az")
     monkeypatch.setenv("FLOCI_GCP_DEFAULT_BUCKET_NAME", "custom-gcs")
     monkeypatch.setenv("FLOCI_OCI_DEFAULT_BUCKET_NAME", "custom-oci")
-    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-") == "custom-s3"
-    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-") == "custom-az"
-    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-") == "custom-gcs"
-    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-") == "custom-oci"
+    assert unwrap_fixture(floci_aws_default_bucket_name)("pytest-databases-", "database") == "custom-s3"
+    assert unwrap_fixture(floci_az_default_container_name)("pytest-databases-", "database") == "custom-az"
+    assert unwrap_fixture(floci_gcp_default_bucket_name)("pytest-databases-", "database") == "custom-gcs"
+    assert unwrap_fixture(floci_oci_default_bucket_name)("pytest-databases-", "database") == "custom-oci"
+
+
+@pytest.mark.parametrize(
+    ("env_var", "fixture_fn", "suffix"),
+    [
+        pytest.param("FLOCI_AWS_DEFAULT_BUCKET_NAME", floci_aws_default_bucket_name, "s3", id="aws"),
+        pytest.param("FLOCI_AZ_DEFAULT_CONTAINER_NAME", floci_az_default_container_name, "az", id="az"),
+        pytest.param("FLOCI_GCP_DEFAULT_BUCKET_NAME", floci_gcp_default_bucket_name, "gcs", id="gcp"),
+        pytest.param("FLOCI_OCI_DEFAULT_BUCKET_NAME", floci_oci_default_bucket_name, "oci", id="oci"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("env_val", "worker", "isolation_level", "prefix", "expected"),
+    [
+        pytest.param(None, None, "database", "pytest-databases-", "pytest-databases-{suffix}", id="unset-main"),
+        pytest.param(None, "gw2", "database", "pytest-databases-2-", "pytest-databases-2-{suffix}", id="unset-gw2-db"),
+        pytest.param("   ", "gw2", "database", "pytest-databases-2-", "pytest-databases-2-{suffix}", id="blank-gw2-db"),
+        pytest.param("custom-name", None, "database", "pytest-databases-", "custom-name", id="set-main"),
+        pytest.param("custom-name", "gw2", "database", "pytest-databases-2-", "custom-name-2", id="set-gw2-db"),
+        pytest.param(" custom-name ", "gw2", "database", "pytest-databases-2-", "custom-name-2", id="set-strip-gw2-db"),
+        pytest.param("custom-name", "gw2", "server", "pytest-databases-2-", "custom-name", id="set-gw2-server"),
+    ],
+)
+def test_floci_default_bucket_name_env_xdist_isolation(
+    monkeypatch: MonkeyPatch,
+    env_var: str,
+    fixture_fn: Any,
+    suffix: str,
+    env_val: str | None,
+    worker: str | None,
+    isolation_level: str,
+    prefix: str,
+    expected: str,
+) -> None:
+    """Verify Floci default bucket/container env overrides suffix under xdist database isolation only."""
+    if env_val is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, env_val)
+    if worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+
+    assert unwrap_fixture(fixture_fn)(prefix, isolation_level) == expected.format(suffix=suffix)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "fixture_fn"),
+    [
+        pytest.param("FLOCI_AWS_PORT", floci_aws_port, id="aws"),
+        pytest.param("FLOCI_AZ_PORT", floci_az_port, id="az"),
+        pytest.param("FLOCI_GCP_PORT", floci_gcp_port, id="gcp"),
+        pytest.param("FLOCI_OCI_PORT", floci_oci_port, id="oci"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        pytest.param(None, None, id="unset"),
+        pytest.param("   ", None, id="blank"),
+        pytest.param(" 14566 ", 14566, id="set"),
+        pytest.param("0", ValueError, id="zero"),
+        pytest.param("70000", ValueError, id="high"),
+        pytest.param("bad", ValueError, id="non-int"),
+    ],
+)
+def test_floci_port_fixtures_env_parsing(
+    monkeypatch: MonkeyPatch,
+    env_var: str,
+    fixture_fn: Any,
+    raw_value: str | None,
+    expected: object,
+) -> None:
+    """Verify ``floci_*_port`` fixtures parse and validate ``FLOCI_*_PORT`` environment variables."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    unwrapped = unwrap_fixture(fixture_fn)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped()
+        return
+    assert unwrapped() == expected

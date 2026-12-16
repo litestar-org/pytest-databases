@@ -137,22 +137,28 @@ Isolation
 ---------
 
 Under default ``"database"`` isolation, all ``pytest-xdist`` workers share one container per cloud.
-``floci_resource_prefix`` (``pytest-databases-<worker>-``) and ``floci_gcp_project`` (``pytest-databases-<worker>``)
-append the worker index even when their env vars are set. Under ``"server"`` isolation, each worker starts a
-``floci_<cloud>_<worker>`` container. Explicit ``FLOCI_RESOURCE_PREFIX`` and ``FLOCI_GCP_PROJECT`` overrides stay
-unchanged.
+``floci_resource_prefix`` (``pytest-databases-<worker>-``), ``floci_gcp_project`` (``pytest-databases-<worker>``), and
+explicit default bucket or container overrides (``FLOCI_GCP_DEFAULT_BUCKET_NAME``, ``FLOCI_OCI_DEFAULT_BUCKET_NAME``,
+``FLOCI_AWS_DEFAULT_BUCKET_NAME``, ``FLOCI_AZ_DEFAULT_CONTAINER_NAME``) append ``-<worker>`` even when their env vars
+are set. Under ``"server"`` isolation, each worker starts a ``floci_<cloud>_<worker>`` container and explicit
+``FLOCI_RESOURCE_PREFIX``, ``FLOCI_GCP_PROJECT``, ``FLOCI_GCP_DEFAULT_BUCKET_NAME``, ``FLOCI_OCI_DEFAULT_BUCKET_NAME``,
+``FLOCI_AWS_DEFAULT_BUCKET_NAME``, and ``FLOCI_AZ_DEFAULT_CONTAINER_NAME`` overrides stay unchanged.
 
 Available Fixtures
 ------------------
 
 * ``floci_gcp_image``, ``floci_gcp_project``, ``floci_gcp_compat_proxy`` (default ``True``, env ``FLOCI_GCP_COMPAT_PROXY``),
+  ``floci_gcp_port`` (optional pinned host port for container gateway port ``4588``, env ``FLOCI_GCP_PORT``),
   ``floci_gcp_default_bucket_name``, ``floci_gcp_service``
 * ``floci_oci_image``, ``floci_oci_namespace``, ``floci_oci_region``, ``floci_oci_compartment_id``,
+  ``floci_oci_port`` (optional pinned host port for container port ``4599``, env ``FLOCI_OCI_PORT``),
   ``floci_oci_default_bucket_name``, ``floci_oci_service``
 * ``floci_aws_image``, ``floci_aws_region``, ``floci_aws_access_key``, ``floci_aws_secret_key``,
+  ``floci_aws_port`` (optional pinned host port for container port ``4566``, env ``FLOCI_AWS_PORT``),
   ``floci_aws_default_bucket_name``, ``floci_aws_service``
-* ``floci_az_image``, ``floci_az_account_name``, ``floci_az_account_key``, ``floci_az_default_container_name``,
-  ``floci_az_service``
+* ``floci_az_image``, ``floci_az_account_name``, ``floci_az_account_key``,
+  ``floci_az_port`` (optional pinned host port for container port ``4577``, env ``FLOCI_AZ_PORT``),
+  ``floci_az_default_container_name``, ``floci_az_service``
 * ``floci_startup_timeout``: Startup timeout in seconds (default ``60``, env ``FLOCI_STARTUP_TIMEOUT``).
 * ``floci_tmpfs``: Optional container tmpfs mount mapping for all Floci containers (default ``None``).
 * ``floci_mem_limit``: Optional container memory limit such as ``"1g"`` for all Floci containers (default ``None``,
@@ -162,9 +168,11 @@ Available Fixtures
   ``FLOCI_PLATFORM``).
 * ``floci_resource_prefix`` and ``xdist_floci_isolation_level``
 
-Each image and configuration fixture reads its matching ``FLOCI_*`` environment variable, such as
-``FLOCI_AWS_IMAGE``, ``FLOCI_AZ_IMAGE``, ``FLOCI_GCP_IMAGE``, ``FLOCI_OCI_IMAGE``, ``FLOCI_GCP_PROJECT``,
-``FLOCI_OCI_NAMESPACE``, ``FLOCI_AZ_DEFAULT_CONTAINER_NAME``, and ``FLOCI_RESOURCE_PREFIX``.
+Each image, port, and configuration fixture reads its matching ``FLOCI_*`` environment variable, such as
+``FLOCI_AWS_IMAGE``, ``FLOCI_AZ_IMAGE``, ``FLOCI_GCP_IMAGE``, ``FLOCI_OCI_IMAGE``, ``FLOCI_AWS_PORT``,
+``FLOCI_AZ_PORT``, ``FLOCI_GCP_PORT``, ``FLOCI_OCI_PORT``, ``FLOCI_GCP_PROJECT``, ``FLOCI_OCI_NAMESPACE``,
+``FLOCI_AWS_DEFAULT_BUCKET_NAME``, ``FLOCI_AZ_DEFAULT_CONTAINER_NAME``, ``FLOCI_GCP_DEFAULT_BUCKET_NAME``,
+``FLOCI_OCI_DEFAULT_BUCKET_NAME``, and ``FLOCI_RESOURCE_PREFIX``.
 
 Service API
 -----------

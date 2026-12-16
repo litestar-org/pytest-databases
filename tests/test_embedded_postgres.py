@@ -12,10 +12,12 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import filelock
 import pytest
 
 import pytest_databases
@@ -46,9 +48,7 @@ from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
-
-    import filelock
+    from typing import Self
 
     from pytest_databases.types import PostgresXdistIsolationLevel
 
@@ -2344,6 +2344,181 @@ def test_postgres_any_service_forwards_postgres_gucs_to_embedded_conf(
         assert isinstance(postgres_any_service, EmbeddedPostgresService)
         assert len(captured) == 1
         assert captured[0]["postgresql_conf"] == {expected_conf!r}
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("fail_before_lease", "expected_lock_timeouts"),
+    [
+        pytest.param(True, [180.0], id="timeout-before-lease-skips-release-lock"),
+        pytest.param(False, [180.0, 60.0], id="failure-after-lease-acquires-release-lock"),
+    ],
+)
+def test_shared_cluster_release_skips_lock_file_when_unacquired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_before_lease: bool,
+    expected_lock_timeouts: list[float],
+) -> None:
+    """Verify _SharedCluster._release skips acquiring _lock_file when neither lease nor process was acquired."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres", pg_ctl=None)
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    cluster = embedded_mod._SharedCluster(shared_dir, worker_id="gw0", binaries=bins, user="postgres", port=0)
+
+    real_file_lock = filelock.FileLock
+    cluster_lock_timeouts: list[float] = []
+
+    class _TrackingClusterLock:
+        def __init__(self, path: str, timeout: float = -1) -> None:
+            self._inner = real_file_lock(path, timeout=timeout)
+            if Path(path) == cluster._lock_file:
+                cluster_lock_timeouts.append(timeout)
+            self._fail_acquire = (
+                fail_before_lease and Path(path) == cluster._lock_file and timeout == pytest.approx(180.0)
+            )
+
+        def __enter__(self) -> Self:
+            if self._fail_acquire:
+                raise filelock.Timeout(str(cluster._lock_file))
+            self._inner.acquire()
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            if self._inner.is_locked:
+                self._inner.release()
+
+        def acquire(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.acquire(*args, **kwargs)
+
+        def release(self) -> None:
+            self._inner.release()
+
+        @property
+        def is_locked(self) -> bool:
+            return self._inner.is_locked
+
+    monkeypatch.setattr(embedded_mod.filelock, "FileLock", _TrackingClusterLock)
+    monkeypatch.setattr(cluster, "_provision", MagicMock(side_effect=RuntimeError("provision boom")))
+
+    expected_exc = filelock.Timeout if fail_before_lease else RuntimeError
+    with pytest.raises(expected_exc), cluster:
+        pass
+
+    assert cluster._released is True
+    assert cluster_lock_timeouts == expected_lock_timeouts
+
+
+@pytest.mark.parametrize(
+    ("override_postgres", "override_embedded", "expected_user", "expected_database", "expected_isolation"),
+    [
+        pytest.param(False, False, "postgres", "pytest_databases", "template", id="builtin-defaults"),
+        pytest.param(True, False, "pg_user", "pg_db", "server", id="external-postgres-overrides-win"),
+        pytest.param(True, True, "emb_user", "emb_db", "database", id="external-embedded-overrides-win"),
+    ],
+)
+def test_embedded_session_external_postgres_overrides_win_over_defaults(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    override_postgres: bool,
+    override_embedded: bool,
+    expected_user: str,
+    expected_database: str,
+    expected_isolation: str,
+) -> None:
+    """Verify external postgres_* overrides win over built-in embedded_* defaults unless embedded_* is overridden."""
+    monkeypatch.delenv("PYTEST_DATABASES_POSTGRES_BACKEND", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    pg_overrides = (
+        """
+    @pytest.fixture(scope="session")
+    def postgres_user() -> str:
+        return "pg_user"
+
+    @pytest.fixture(scope="session")
+    def postgres_database() -> str:
+        return "pg_db"
+
+    @pytest.fixture(scope="session")
+    def xdist_postgres_isolation_level() -> str:
+        return "server"
+        """
+        if override_postgres
+        else ""
+    )
+    emb_overrides = (
+        """
+    @pytest.fixture(scope="session")
+    def embedded_postgres_user() -> str:
+        return "emb_user"
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_database() -> str:
+        return "emb_db"
+
+    @pytest.fixture(scope="session")
+    def xdist_embedded_postgres_isolation_level() -> str:
+        return "database"
+        """
+        if override_embedded
+        else ""
+    )
+    pytester.makeconftest("""
+    from pytest_databases.embedded.postgres import (
+        embedded_postgres_database,
+        embedded_postgres_user,
+        xdist_embedded_postgres_isolation_level,
+    )
+    """)
+    pytester.makepyfile(f"""
+    from contextlib import contextmanager
+    import pytest
+    import pytest_databases.embedded.postgres as ep_mod
+    from pytest_databases.embedded.postgres import (
+        EmbeddedPostgresService,
+        PostgresBinaries,
+    )
+
+    pytest_plugins = ["pytest_databases.docker.postgres"]
+
+    captured = []
+
+    {pg_overrides}
+    {emb_overrides}
+
+    @pytest.fixture(autouse=True, scope="session")
+    def mock_emb(tmp_path_factory):
+        d = tmp_path_factory.mktemp("emb_override_win")
+        bins = PostgresBinaries(initdb=d / "initdb", postgres=d / "postgres")
+        orig_res = ep_mod.resolve_postgres_binaries
+        orig_yield = ep_mod._yield_session_embedded_service
+
+        @contextmanager
+        def fake_yield(_tpf, **kwargs):
+            captured.append(kwargs)
+            yield EmbeddedPostgresService(
+                host="127.0.0.1",
+                port=55436,
+                user=kwargs["user"],
+                database=kwargs["database"],
+                data_dir=d,
+                binaries=bins,
+            )
+
+        ep_mod.resolve_postgres_binaries = lambda *a, **kw: bins
+        ep_mod._yield_session_embedded_service = fake_yield
+        yield
+        ep_mod.resolve_postgres_binaries = orig_res
+        ep_mod._yield_session_embedded_service = orig_yield
+
+    def test_overrides(postgres_any_service):
+        assert isinstance(postgres_any_service, EmbeddedPostgresService)
+        assert len(captured) == 1
+        assert captured[0]["user"] == {expected_user!r}
+        assert captured[0]["database"] == {expected_database!r}
+        assert captured[0]["isolation"] == {expected_isolation!r}
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
     result.assert_outcomes(passed=1)

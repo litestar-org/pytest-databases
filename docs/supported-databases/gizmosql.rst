@@ -57,7 +57,13 @@ Available Fixtures
 * ``gizmosql_image``: Container image (default ``gizmodata/gizmosql:latest``).
 * ``gizmosql_username``: Authentication username (default ``gizmosql_username``).
 * ``gizmosql_password``: Authentication password (default ``gizmosql_password``).
-* ``gizmosql_port``: Optional pinned host TCP port for Flight SQL port ``31337`` (default ``None``, env ``GIZMOSQL_PORT``).
+* ``gizmosql_port``: Optional pinned host TCP port for DuckDB GizmoSQL (``gizmosql_service`` / ``gizmosql_duckdb_service``)
+  when ``GIZMOSQL_DUCKDB_PORT`` is unset (default ``None``, env ``GIZMOSQL_PORT``).
+* ``gizmosql_duckdb_port``: Optional pinned host TCP port for ``gizmosql_duckdb_service`` (env ``GIZMOSQL_DUCKDB_PORT``,
+  falling back to ``gizmosql_port``).
+* ``gizmosql_sqlite_port``: Optional pinned host TCP port for ``gizmosql_sqlite_service`` (default ``None``, env
+  ``GIZMOSQL_SQLITE_PORT``; independent of ``gizmosql_port`` so pinning ``GIZMOSQL_PORT`` never collides when both
+  backends run in one session).
 * ``gizmosql_startup_timeout``: Startup timeout in seconds (default ``90``, env ``GIZMOSQL_STARTUP_TIMEOUT``).
 * ``gizmosql_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
 * ``gizmosql_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``GIZMOSQL_MEM_LIMIT``).
