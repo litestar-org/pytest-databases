@@ -168,7 +168,10 @@ class CloudflareService(ServiceContainer):
             value: Value to store; ``str`` values are encoded as UTF-8.
         """
         self._send(
-            "PUT", self._kv_value_path(namespace, key), data=_encode(value), content_type="application/octet-stream"
+            "PUT",
+            self._kv_value_path(namespace, key),
+            data=self._encode(value),
+            content_type="application/octet-stream",
         )
 
     def kv_get(self, namespace: str, key: str) -> bytes | None:
@@ -192,7 +195,10 @@ class CloudflareService(ServiceContainer):
             value: Object body; ``str`` values are encoded as UTF-8.
         """
         self._send(
-            "PUT", self._r2_object_path(bucket, key), data=_encode(value), content_type="application/octet-stream"
+            "PUT",
+            self._r2_object_path(bucket, key),
+            data=self._encode(value),
+            content_type="application/octet-stream",
         )
 
     def r2_get(self, bucket: str, key: str) -> bytes | None:
@@ -222,13 +228,13 @@ class CloudflareService(ServiceContainer):
         Raises:
             RuntimeError: If the statement fails or the response has no result set.
         """
-        _require_resource("D1 database", database, self.d1_databases)
+        self._require_resource("D1 database", database, self.d1_databases)
         payload: dict[str, Any] = {"sql": sql}
         if params is not None:
             payload["params"] = list(params)
         result = self._send(
             "POST",
-            f"/d1/database/{_quote(database)}/raw",
+            f"/d1/database/{self._quote(database)}/raw",
             data=json.dumps(payload).encode("utf-8"),
             content_type="application/json",
         )
@@ -240,12 +246,12 @@ class CloudflareService(ServiceContainer):
         return [dict(zip(columns, row, strict=True)) for row in results.get("rows") or []]
 
     def _kv_value_path(self, namespace: str, key: str) -> str:
-        _require_resource("KV namespace", namespace, self.kv_namespaces)
-        return f"/storage/kv/namespaces/{_quote(namespace)}/values/{_quote(key)}"
+        self._require_resource("KV namespace", namespace, self.kv_namespaces)
+        return f"/storage/kv/namespaces/{self._quote(namespace)}/values/{self._quote(key)}"
 
     def _r2_object_path(self, bucket: str, key: str) -> str:
-        _require_resource("R2 bucket", bucket, self.r2_buckets)
-        return f"/r2/buckets/{_quote(bucket)}/objects/{_quote(key)}"
+        self._require_resource("R2 bucket", bucket, self.r2_buckets)
+        return f"/r2/buckets/{self._quote(bucket)}/objects/{self._quote(key)}"
 
     def _send(self, method: str, path: str, *, data: bytes, content_type: str) -> Any:
         """Send a Local Explorer write request and return the ``result`` of its v4 envelope.
@@ -261,7 +267,7 @@ class CloudflareService(ServiceContainer):
         except ValueError:
             envelope = None
         if status != 200 or not isinstance(envelope, dict) or envelope.get("success") is not True:
-            msg = f"Cloudflare emulator {method} {path} failed: HTTP {status} {_describe_errors(envelope, body)}"
+            msg = f"Cloudflare emulator {method} {path} failed: HTTP {status} {self._describe_errors(envelope, body)}"
             raise RuntimeError(msg)
         return envelope.get("result")
 
@@ -278,6 +284,32 @@ class CloudflareService(ServiceContainer):
             msg = f"Cloudflare emulator GET {path} failed: HTTP {status} {body[:200]!r}"
             raise RuntimeError(msg)
         return body
+
+    @staticmethod
+    def _require_resource(kind: str, name: str, configured: tuple[str, ...]) -> None:
+        """Raise ``ValueError`` when ``name`` is not one of the service's configured resources."""
+        if name not in configured:
+            msg = f"{kind} {name!r} is not configured for this service; use one of {configured!r}"
+            raise ValueError(msg)
+
+    @staticmethod
+    def _describe_errors(envelope: object, body: bytes) -> str:
+        """Return the ``errors`` messages of a v4 envelope, or the start of the raw body."""
+        if isinstance(envelope, dict) and isinstance(envelope.get("errors"), list) and envelope["errors"]:
+            return "; ".join(
+                str(error.get("message", error)) for error in envelope["errors"] if isinstance(error, dict)
+            )
+        return repr(body[:200])
+
+    @staticmethod
+    def _quote(segment: str) -> str:
+        """Percent-encode one URL path segment, including ``/``."""
+        return urllib.parse.quote(segment, safe="")
+
+    @staticmethod
+    def _encode(value: bytes | str) -> bytes:
+        """Return ``value`` as bytes, encoding ``str`` as UTF-8."""
+        return value.encode("utf-8") if isinstance(value, str) else value
 
 
 @contextmanager
@@ -533,27 +565,3 @@ def _result(envelope: object) -> object:
     if isinstance(envelope, dict) and envelope.get("success") is True:
         return envelope.get("result")
     return None
-
-
-def _require_resource(kind: str, name: str, configured: tuple[str, ...]) -> None:
-    """Raise ``ValueError`` when ``name`` is not one of the service's configured resources."""
-    if name not in configured:
-        msg = f"{kind} {name!r} is not configured for this service; use one of {configured!r}"
-        raise ValueError(msg)
-
-
-def _describe_errors(envelope: object, body: bytes) -> str:
-    """Return the ``errors`` messages of a v4 envelope, or the start of the raw body."""
-    if isinstance(envelope, dict) and isinstance(envelope.get("errors"), list) and envelope["errors"]:
-        return "; ".join(str(error.get("message", error)) for error in envelope["errors"] if isinstance(error, dict))
-    return repr(body[:200])
-
-
-def _quote(segment: str) -> str:
-    """Percent-encode one URL path segment, including ``/``."""
-    return urllib.parse.quote(segment, safe="")
-
-
-def _encode(value: bytes | str) -> bytes:
-    """Return ``value`` as bytes, encoding ``str`` as UTF-8."""
-    return value.encode("utf-8") if isinstance(value, str) else value

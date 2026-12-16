@@ -240,7 +240,7 @@ def minio_image():
 def test_override(minio_service, docker_service):
     assert docker_service.images == ["registry.example.com/custom/minio:1.2.3"]
 """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
 
 
@@ -410,17 +410,17 @@ def test_minio_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: py
     from contextlib import contextmanager
     from unittest.mock import MagicMock
     import pytest
-    import pytest_databases.docker.minio as minio_mod
+    import pytest_databases.helpers as helpers_mod
     from pytest_databases.types import ServiceContainer
 
     pytest_plugins = ["pytest_databases.docker.minio"]
 
     @pytest.fixture(autouse=True, scope="session")
     def mock_bucket():
-        orig = minio_mod.create_s3_bucket
-        minio_mod.create_s3_bucket = lambda *a, **kw: None
+        orig = helpers_mod.create_s3_bucket
+        helpers_mod.create_s3_bucket = lambda *a, **kw: None
         yield
-        minio_mod.create_s3_bucket = orig
+        helpers_mod.create_s3_bucket = orig
 
     @pytest.fixture(scope="session")
     def docker_service():

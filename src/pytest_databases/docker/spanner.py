@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import email.message
 import http.client
 import importlib
-import io
 import json
 import logging
 import os
 import time
-import urllib.error
 import urllib.request
 import warnings
 from dataclasses import dataclass
@@ -21,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pytest_databases.helpers import get_xdist_worker_num, send_http_request, tcp_port_open
+from pytest_databases.helpers import get_xdist_worker_num, raise_for_http_status, send_http_request, tcp_port_open
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -32,7 +29,7 @@ if TYPE_CHECKING:
     from pytest_databases._service import DockerService
     from pytest_databases.types import XdistIsolationLevel
 
-__all__ = [
+__all__ = (
     "SpannerService",
     "bootstrap_spanner_emulator",
     "configure_spanner_emulator_client_guards",
@@ -44,7 +41,7 @@ __all__ = [
     "spanner_project",
     "spanner_service",
     "xdist_spanner_isolation_level",
-]
+)
 
 _SPANNER_SESSION_MODULES = (
     "google.cloud.spanner_v1.database_sessions_manager",
@@ -140,17 +137,6 @@ class SpannerService(ServiceContainer):
         """Full Cloud Spanner database resource path."""
         return f"projects/{self.project}/instances/{self.instance_name}/databases/{self.database_name}"
 
-    def url(self, scheme: str = "spanner+spanner") -> str:
-        """Format a SQLAlchemy / DBAPI connection URL for this Spanner database.
-
-        Args:
-            scheme: URL scheme prefix (defaults to ``"spanner+spanner"``).
-
-        Returns:
-            Formatted Spanner database URL string.
-        """
-        return f"{scheme}:///{self.database_path}"
-
     @property
     def credentials(self) -> Any:
         """Deprecated AnonymousCredentials for Cloud Spanner emulator."""
@@ -174,6 +160,17 @@ class SpannerService(ServiceContainer):
         )
         options_mod = importlib.import_module("google.api_core.client_options")
         return options_mod.ClientOptions(api_endpoint=self.endpoint)
+
+    def url(self, scheme: str = "spanner+spanner") -> str:
+        """Format a SQLAlchemy / DBAPI connection URL for this Spanner database.
+
+        Args:
+            scheme: URL scheme prefix (defaults to ``"spanner+spanner"``).
+
+        Returns:
+            Formatted Spanner database URL string.
+        """
+        return f"{scheme}:///{self.database_path}"
 
 
 def bootstrap_spanner_emulator(
@@ -440,20 +437,16 @@ def _send_spanner_request_with_retry(
         )
         try:
             status, resp_headers, body = send_http_request(req, timeout=5.0)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException):
             if attempt == max_attempts - 1:
                 raise
             time.sleep(0.5)
             continue
-        if 200 <= status < 300 or status == 409:
-            return
         if status >= 500 and attempt < max_attempts - 1:
             time.sleep(0.5)
             continue
-        msg_headers = email.message.Message()
-        for key, value in resp_headers.items():
-            msg_headers[key] = value
-        raise urllib.error.HTTPError(url, status, f"HTTP {status}", msg_headers, io.BytesIO(body))
+        raise_for_http_status(url, status, body, headers=resp_headers, ok_statuses=(409,), require_2xx=True)
+        return
 
 
 def _is_handler_stream_closed(handler: logging.Handler) -> bool:

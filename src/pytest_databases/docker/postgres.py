@@ -11,12 +11,10 @@ import tempfile
 import time
 import warnings
 from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases._service import resolve_postgres_backend
 from pytest_databases.embedded._pgwire import run_simple_query
@@ -24,13 +22,16 @@ from pytest_databases.helpers import (
     DEFAULT_TEMPLATE_NAME,
     PostgresTemplateSupport,
     compute_fingerprint,
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
+    first_registered_fixture,
     get_xdist_worker_num,
     is_fixture_registered,
     make_connection_string,
     read_init_scripts,
     run_container_init_once,
+    run_container_init_scripts,
     simple_string_hash,
     split_template_setup,
     tcp_port_open,
@@ -40,6 +41,7 @@ from pytest_databases.types import PostgresServiceProtocol, PostgresXdistIsolati
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
+    from pathlib import Path
 
     from docker.models.containers import Container
     from psycopg import Connection
@@ -193,24 +195,19 @@ ALLOYDB_OMNI_PRELOAD_LIBRARIES: tuple[str, ...] = (
 )
 
 
-def _idempotent_extension_sql(extension: str, *, cascade: bool = True) -> str:
-    """Return a PL/pgSQL block creating ``extension`` while tolerating concurrent ML-agent install races."""
-    cascade_clause = " CASCADE" if cascade else ""
-    return (
-        "DO $$ BEGIN "
-        f"CREATE EXTENSION IF NOT EXISTS {extension}{cascade_clause}; "
-        "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; "
-        "END $$;"
-    )
-
-
 ALLOYDB_OMNI_INIT_SQL: tuple[str, ...] = (
-    _idempotent_extension_sql("google_columnar_engine"),
-    _idempotent_extension_sql("pg_stat_statements"),
-    _idempotent_extension_sql("vector"),
-    _idempotent_extension_sql("alloydb_scann"),
-    _idempotent_extension_sql("google_ml_integration"),
-    _idempotent_extension_sql("alloydb_ai_nl"),
+    *(
+        f"DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS {ext} CASCADE; "
+        "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;"
+        for ext in (
+            "google_columnar_engine",
+            "pg_stat_statements",
+            "vector",
+            "alloydb_scann",
+            "google_ml_integration",
+            "alloydb_ai_nl",
+        )
+    ),
     (
         "DO $$ BEGIN "
         "IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_textsearch') THEN "
@@ -220,33 +217,12 @@ ALLOYDB_OMNI_INIT_SQL: tuple[str, ...] = (
         "END $$;"
     ),
 )
-PGVECTOR_INIT_SQL: tuple[str, ...] = (_idempotent_extension_sql("vector", cascade=False),)
-
-
-def build_alloydb_omni_command(
-    *,
-    include_textsearch: bool = True,
-    extra_gucs: Mapping[str, str] | None = None,
-) -> list[str]:
-    """Return PostgreSQL postmaster args enabling verified AlloyDB Omni 15-18 columnar, BM25, ScaNN, and AI GUCs."""
-    preload = ALLOYDB_OMNI_PRELOAD_LIBRARIES if include_textsearch else ALLOYDB_OMNI_LEGACY_PRELOAD_LIBRARIES
-    gucs: dict[str, str] = {
-        "shared_preload_libraries": ",".join(preload),
-        "pg_stat_statements.track": "all",
-        "google_columnar_engine.enabled": "on",
-        "google_columnar_engine.memory_size_in_mb": "256",
-        "omni_enable_ml_agent_process": "on",
-        "google_ml_integration.enable_model_support": "on",
-        "google_ml_integration.enable_ai_query_engine": "on",
-        "alloydb_ai_nl.enabled": "on",
-        "max_connections": "500",
-    }
-    if extra_gucs:
-        gucs.update(extra_gucs)
-    command = ["postgres"]
-    for key, value in gucs.items():
-        command.extend(["-c", f"{key}={value}"])
-    return command
+PGVECTOR_INIT_SQL: tuple[str, ...] = (
+    (
+        "DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS vector; "
+        "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;"
+    ),
+)
 
 
 @dataclasses.dataclass
@@ -370,6 +346,32 @@ class PostgresTemplateOptions:
     fingerprint_sources: Sequence[str | bytes | Path] = ()
 
 
+def build_alloydb_omni_command(
+    *,
+    include_textsearch: bool = True,
+    extra_gucs: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return PostgreSQL postmaster args enabling verified AlloyDB Omni 15-18 columnar, BM25, ScaNN, and AI GUCs."""
+    preload = ALLOYDB_OMNI_PRELOAD_LIBRARIES if include_textsearch else ALLOYDB_OMNI_LEGACY_PRELOAD_LIBRARIES
+    gucs: dict[str, str] = {
+        "shared_preload_libraries": ",".join(preload),
+        "pg_stat_statements.track": "all",
+        "google_columnar_engine.enabled": "on",
+        "google_columnar_engine.memory_size_in_mb": "256",
+        "omni_enable_ml_agent_process": "on",
+        "google_ml_integration.enable_model_support": "on",
+        "google_ml_integration.enable_ai_query_engine": "on",
+        "alloydb_ai_nl.enabled": "on",
+        "max_connections": "500",
+    }
+    if extra_gucs:
+        gucs.update(extra_gucs)
+    command = ["postgres"]
+    for key, value in gucs.items():
+        command.extend(["-c", f"{key}={value}"])
+    return command
+
+
 def exec_psql(
     container: Container,
     *,
@@ -391,7 +393,7 @@ def exec_psql(
         cmd.extend(["-c", sql])
     try:
         result = container.exec_run(cmd, environment={"PGPASSWORD": password})
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     return result.exit_code if result.exit_code is not None else -1, exec_output_to_bytes(result.output)
 
@@ -461,211 +463,6 @@ def drop_database_force(
 ) -> None:
     """Terminate active backends and drop ``db_name`` if it exists."""
     service.drop_database_force(db_name)
-
-
-@pytest.fixture(scope="session")
-def xdist_postgres_isolation_level() -> PostgresXdistIsolationLevel:
-    """Return the default pytest-xdist isolation level for PostgreSQL services."""
-    return "database"
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_host() -> str:
-    """Return the host address for PostgreSQL containers."""
-    return os.environ.get("POSTGRES_HOST", "127.0.0.1")
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_password() -> str:
-    """Return the default superuser password for PostgreSQL containers."""
-    return "super-secret"
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_user() -> str:
-    """Return the default superuser name for PostgreSQL containers."""
-    return os.environ.get("POSTGRES_USER", "postgres")
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_database() -> str:
-    """Return the default database name for PostgreSQL services."""
-    return os.environ.get("POSTGRES_DATABASE", "pytest_databases")
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_external_host() -> str | None:
-    """Return an optional pre-started external PostgreSQL hostname or IP from ``POSTGRES_EXTERNAL_HOST``."""
-    value = os.environ.get("POSTGRES_EXTERNAL_HOST", "").strip()
-    return value or None
-
-
-def _make_port_fixture(fixture_name: str, env_var: str, doc: str) -> Any:
-    """Create a session-scoped optional host-port fixture backed by ``env_var``."""
-
-    def _fixture() -> int | None:
-        return env_port(env_var)
-
-    _fixture.__name__ = fixture_name
-    _fixture.__qualname__ = fixture_name
-    _fixture.__doc__ = doc
-    _fixture.__module__ = __name__
-    return pytest.fixture(autouse=False, scope="session")(_fixture)
-
-
-postgres_external_port = _make_port_fixture(
-    "postgres_external_port",
-    "POSTGRES_EXTERNAL_PORT",
-    "Return an optional port for a pre-started external PostgreSQL service (defaults to 5432).",
-)
-
-
-postgres_port = _make_port_fixture(
-    "postgres_port",
-    "POSTGRES_PORT",
-    "Return an optional pinned host port for the default PostgreSQL container.",
-)
-postgres_11_port = _make_port_fixture(
-    "postgres_11_port",
-    "POSTGRES_11_PORT",
-    "Return an optional pinned host port for PostgreSQL 11.",
-)
-postgres_12_port = _make_port_fixture(
-    "postgres_12_port",
-    "POSTGRES_12_PORT",
-    "Return an optional pinned host port for PostgreSQL 12.",
-)
-postgres_13_port = _make_port_fixture(
-    "postgres_13_port",
-    "POSTGRES_13_PORT",
-    "Return an optional pinned host port for PostgreSQL 13.",
-)
-postgres_14_port = _make_port_fixture(
-    "postgres_14_port",
-    "POSTGRES_14_PORT",
-    "Return an optional pinned host port for PostgreSQL 14.",
-)
-postgres_15_port = _make_port_fixture(
-    "postgres_15_port",
-    "POSTGRES_15_PORT",
-    "Return an optional pinned host port for PostgreSQL 15.",
-)
-postgres_16_port = _make_port_fixture(
-    "postgres_16_port",
-    "POSTGRES_16_PORT",
-    "Return an optional pinned host port for PostgreSQL 16.",
-)
-postgres_17_port = _make_port_fixture(
-    "postgres_17_port",
-    "POSTGRES_17_PORT",
-    "Return an optional pinned host port for PostgreSQL 17.",
-)
-postgres_18_port = _make_port_fixture(
-    "postgres_18_port",
-    "POSTGRES_18_PORT",
-    "Return an optional pinned host port for PostgreSQL 18.",
-)
-
-
-@contextmanager
-def _provide_postgres_container(
-    docker_service: DockerService,
-    image: str,
-    name: str,
-    host: str,
-    user: str,
-    password: str,
-    xdist_postgres_isolate: PostgresXdistIsolationLevel,
-    host_port: int | None = None,
-    timeout: int = 60,
-    pause: float = 0.5,
-    template: PostgresTemplateOptions | None = None,
-    *,
-    database: str = "pytest_databases",
-    command: str | list[str] | None = None,
-    env: Mapping[str, str] | None = None,
-    shm_size: int | str | None = None,
-    mem_limit: str | None = None,
-    volumes: dict[str, dict[str, str]] | list[str] | None = None,
-    tmpfs: dict[str, str] | None = None,
-    init_sql: str | Path | Sequence[str | Path] | None = None,
-    readiness_sql: str = "SELECT 1",
-    expected_readiness: bytes = b"1",
-) -> Generator[PostgresService, None, None]:
-    """Start, verify, provision, and yield a PostgreSQL-compatible container service.
-
-    Yields:
-        Active :class:`PostgresService` instance.
-    """
-    if not user:
-        msg = "PostgreSQL user must be non-empty."
-        raise ValueError(msg)
-    base_db = validate_identifier(database)
-    resolved_name, db_name = _resolve_postgres_targets(name, base_db, xdist_postgres_isolate)
-    container_env = _build_postgres_env(user=user, password=password, database=base_db, extra_env=env)
-    effective_user = container_env.get("POSTGRES_USER", user)
-    if not effective_user:
-        msg = "PostgreSQL user must be non-empty."
-        raise ValueError(msg)
-    effective_password = container_env.get("POSTGRES_PASSWORD", "")
-
-    def check(_service: ServiceContainer) -> bool:
-        exit_code, output = exec_psql(
-            _service.container,
-            user=effective_user,
-            password=effective_password,
-            database="postgres",
-            sql=readiness_sql,
-            tuples_only=True,
-        )
-        return (
-            exit_code == 0
-            and _last_output_line(output) == expected_readiness
-            and tcp_port_open(_service.host, _service.port)
-        )
-
-    with docker_service.run(
-        image=image,
-        check=check,
-        container_host=host,
-        container_port=5432,
-        name=resolved_name,
-        command=command,
-        env=container_env,
-        timeout=timeout,
-        pause=pause,
-        transient=xdist_postgres_isolate == "server",
-        host_port=host_port,
-        shm_size=shm_size,
-        mem_limit=mem_limit,
-        volumes=volumes,
-        tmpfs=tmpfs,
-    ) as service:
-        _provision_container_database(
-            service,
-            user=effective_user,
-            password=effective_password,
-            db_name=db_name,
-            isolate=xdist_postgres_isolate,
-            template=template,
-            init_sql=init_sql,
-        )
-        if xdist_postgres_isolate != "template":
-            _apply_container_init_sql(
-                service.container,
-                user=effective_user,
-                password=effective_password,
-                db_name=db_name,
-                init_sql=init_sql,
-            )
-        yield PostgresService(
-            host=service.host,
-            port=service.port,
-            container=service.container,
-            database=db_name,
-            user=effective_user,
-            password=effective_password,
-        )
 
 
 @contextmanager
@@ -891,40 +688,6 @@ def provide_external_postgres_service(
     yield target
 
 
-@pytest.fixture(autouse=False, scope="session")
-def postgres_external_service(
-    postgres_external_host: str | None,
-    postgres_external_port: int | None,
-    postgres_user: str,
-    postgres_password: str,
-    postgres_database: str,
-    xdist_postgres_isolation_level: PostgresXdistIsolationLevel,
-    postgres_template_options: PostgresTemplateOptions,
-    postgres_startup_timeout: int,
-) -> Generator[ExternalPostgresService, None, None]:
-    """Attach to a pre-started PostgreSQL service configured via ``POSTGRES_EXTERNAL_HOST``.
-
-    Yields:
-        Configured :class:`ExternalPostgresService` targeting the isolated database.
-    """
-    if not postgres_external_host:
-        pytest.skip("Set POSTGRES_EXTERNAL_HOST or override postgres_external_host to use postgres_external_service.")
-    isolate: PostgresXdistIsolationLevel = (
-        "database" if xdist_postgres_isolation_level == "server" else xdist_postgres_isolation_level
-    )
-    with provide_external_postgres_service(
-        postgres_external_host,
-        postgres_external_port or 5432,
-        user=postgres_user,
-        password=postgres_password,
-        database=postgres_database,
-        xdist_postgres_isolate=isolate,
-        template=postgres_template_options,
-        timeout=postgres_startup_timeout,
-    ) as service:
-        yield service
-
-
 @contextmanager
 def provide_postgres_connection(
     service: PostgresService | ExternalPostgresService,
@@ -955,10 +718,63 @@ def provide_postgres_connection(
         yield conn
 
 
-@pytest.fixture(scope="session")
-def postgres_startup_timeout() -> int:
-    """Return startup readiness timeout in seconds for PostgreSQL containers."""
-    return int(os.getenv("POSTGRES_STARTUP_TIMEOUT", str(DEFAULT_POSTGRES_STARTUP_TIMEOUT)))
+@contextmanager
+def provide_default_postgres_session(
+    request: pytest.FixtureRequest,
+) -> Generator[PostgresService | ExternalPostgresService, None, None]:
+    """Yield ``postgres_service`` if registered, or provision a Docker/external PostgreSQL session fallback.
+
+    Yields:
+        Active :class:`PostgresService` or :class:`ExternalPostgresService`.
+    """
+    if is_fixture_registered(request, "postgres_service"):
+        yield request.getfixturevalue("postgres_service")
+        return
+
+    options = _resolve_default_postgres_session_options(request)
+    if options.external_host:
+        with provide_external_postgres_service(
+            host=options.external_host,
+            port=options.external_port or 5432,
+            user=options.user,
+            password=options.password,
+            database=options.database,
+            xdist_postgres_isolate=options.isolate,
+            timeout=options.timeout,
+            template=options.template,
+        ) as ext_service:
+            yield ext_service
+        return
+
+    docker_service = request.getfixturevalue("docker_service")
+    with provide_postgres_service(
+        docker_service,
+        image=options.image,
+        name="postgres",
+        host=options.host,
+        user=options.user,
+        password=options.password,
+        xdist_postgres_isolate=options.isolate,
+        host_port=options.host_port,
+        timeout=options.timeout,
+        template=options.template,
+        database=options.database,
+        command=options.command,
+    ) as docker_pg_service:
+        yield docker_pg_service
+
+
+def _make_port_fixture(fixture_name: str, env_var: str, doc: str) -> Any:
+    """Create a session-scoped optional host-port fixture backed by ``env_var``."""
+
+    def _fixture() -> int | None:
+        return env_port(env_var)
+
+    _fixture.__name__ = fixture_name
+    _fixture.__qualname__ = fixture_name
+    _fixture.__doc__ = doc
+    _fixture.__module__ = __name__
+    return pytest.fixture(autouse=False, scope="session")(_fixture)
 
 
 def _make_postgres_service_fixture(
@@ -1047,6 +863,137 @@ def _make_postgres_connection_fixture(
     _fixture.__doc__ = doc
     _fixture.__module__ = __name__
     return pytest.fixture(autouse=False, scope="session")(_fixture)
+
+
+@pytest.fixture(scope="session")
+def xdist_postgres_isolation_level() -> PostgresXdistIsolationLevel:
+    """Return the default pytest-xdist isolation level for PostgreSQL services."""
+    return "database"
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_host() -> str:
+    """Return the host address for PostgreSQL containers."""
+    return os.environ.get("POSTGRES_HOST", "127.0.0.1")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_password() -> str:
+    """Return the default superuser password for PostgreSQL containers."""
+    return "super-secret"
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_user() -> str:
+    """Return the default superuser name for PostgreSQL containers."""
+    return os.environ.get("POSTGRES_USER", "postgres")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_database() -> str:
+    """Return the default database name for PostgreSQL services."""
+    return os.environ.get("POSTGRES_DATABASE", "pytest_databases")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_external_host() -> str | None:
+    """Return an optional pre-started external PostgreSQL hostname or IP from ``POSTGRES_EXTERNAL_HOST``."""
+    value = os.environ.get("POSTGRES_EXTERNAL_HOST", "").strip()
+    return value or None
+
+
+postgres_external_port = _make_port_fixture(
+    "postgres_external_port",
+    "POSTGRES_EXTERNAL_PORT",
+    "Return an optional port for a pre-started external PostgreSQL service (defaults to 5432).",
+)
+
+
+postgres_port = _make_port_fixture(
+    "postgres_port",
+    "POSTGRES_PORT",
+    "Return an optional pinned host port for the default PostgreSQL container.",
+)
+postgres_11_port = _make_port_fixture(
+    "postgres_11_port",
+    "POSTGRES_11_PORT",
+    "Return an optional pinned host port for PostgreSQL 11.",
+)
+postgres_12_port = _make_port_fixture(
+    "postgres_12_port",
+    "POSTGRES_12_PORT",
+    "Return an optional pinned host port for PostgreSQL 12.",
+)
+postgres_13_port = _make_port_fixture(
+    "postgres_13_port",
+    "POSTGRES_13_PORT",
+    "Return an optional pinned host port for PostgreSQL 13.",
+)
+postgres_14_port = _make_port_fixture(
+    "postgres_14_port",
+    "POSTGRES_14_PORT",
+    "Return an optional pinned host port for PostgreSQL 14.",
+)
+postgres_15_port = _make_port_fixture(
+    "postgres_15_port",
+    "POSTGRES_15_PORT",
+    "Return an optional pinned host port for PostgreSQL 15.",
+)
+postgres_16_port = _make_port_fixture(
+    "postgres_16_port",
+    "POSTGRES_16_PORT",
+    "Return an optional pinned host port for PostgreSQL 16.",
+)
+postgres_17_port = _make_port_fixture(
+    "postgres_17_port",
+    "POSTGRES_17_PORT",
+    "Return an optional pinned host port for PostgreSQL 17.",
+)
+postgres_18_port = _make_port_fixture(
+    "postgres_18_port",
+    "POSTGRES_18_PORT",
+    "Return an optional pinned host port for PostgreSQL 18.",
+)
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_external_service(
+    postgres_external_host: str | None,
+    postgres_external_port: int | None,
+    postgres_user: str,
+    postgres_password: str,
+    postgres_database: str,
+    xdist_postgres_isolation_level: PostgresXdistIsolationLevel,
+    postgres_template_options: PostgresTemplateOptions,
+    postgres_startup_timeout: int,
+) -> Generator[ExternalPostgresService, None, None]:
+    """Attach to a pre-started PostgreSQL service configured via ``POSTGRES_EXTERNAL_HOST``.
+
+    Yields:
+        Configured :class:`ExternalPostgresService` targeting the isolated database.
+    """
+    if not postgres_external_host:
+        pytest.skip("Set POSTGRES_EXTERNAL_HOST or override postgres_external_host to use postgres_external_service.")
+    isolate: PostgresXdistIsolationLevel = (
+        "database" if xdist_postgres_isolation_level == "server" else xdist_postgres_isolation_level
+    )
+    with provide_external_postgres_service(
+        postgres_external_host,
+        postgres_external_port or 5432,
+        user=postgres_user,
+        password=postgres_password,
+        database=postgres_database,
+        xdist_postgres_isolate=isolate,
+        template=postgres_template_options,
+        timeout=postgres_startup_timeout,
+    ) as service:
+        yield service
+
+
+@pytest.fixture(scope="session")
+def postgres_startup_timeout() -> int:
+    """Return startup readiness timeout in seconds for PostgreSQL containers."""
+    return int(os.getenv("POSTGRES_STARTUP_TIMEOUT", str(DEFAULT_POSTGRES_STARTUP_TIMEOUT)))
 
 
 @pytest.fixture(autouse=False, scope="session")
@@ -1168,17 +1115,6 @@ postgres_18_connection = _make_postgres_connection_fixture(
     service_fixture="postgres_18_service",
     doc="Provide a deprecated psycopg connection to PostgreSQL 18.",
 )
-
-
-def _default_postgres_image() -> str:
-    """Resolve the default PostgreSQL image tag from ``POSTGRES_IMAGE`` or ``POSTGRES_VERSION``."""
-    explicit = os.environ.get("POSTGRES_IMAGE", "").strip()
-    if explicit:
-        return explicit
-    version = os.environ.get("POSTGRES_VERSION", "").strip()
-    if version:
-        return f"postgres:{version}"
-    return "postgres:18"
 
 
 @pytest.fixture(autouse=False, scope="session")
@@ -1592,15 +1528,6 @@ def alloydb_omni_legacy_command() -> list[str] | str | None:
     return build_alloydb_omni_command(include_textsearch=False)
 
 
-@pytest.fixture(scope="session")
-def _alloydb_omni_modern_command() -> list[str] | str | None:
-    """Return postmaster command for AlloyDB Omni 17 and 18 containers with ``pg_textsearch``."""
-    override = os.getenv("ALLOYDB_OMNI_COMMAND")
-    if override is not None:
-        return shlex.split(override) or None
-    return build_alloydb_omni_command(include_textsearch=True)
-
-
 alloydb_omni_service = _make_postgres_service_fixture(
     "alloydb_omni_service",
     image_fixture="alloydb_omni_image",
@@ -1684,6 +1611,53 @@ alloydb_omni_18_connection = _make_postgres_connection_fixture(
 )
 
 
+@pytest.fixture(autouse=False, scope="session")
+def postgres_any_service(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[PostgresServiceProtocol, None, None]:
+    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
+
+    Yields:
+        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
+    """
+    backend = resolve_postgres_backend(request.config)
+    if backend == "embedded":
+        embedded_pg_module = importlib.import_module("pytest_databases.embedded.postgres")
+        with embedded_pg_module.provide_default_embedded_postgres_session(request, tmp_path_factory) as service:
+            yield service
+        return
+    with provide_default_postgres_session(request) as service:
+        yield service
+
+
+@pytest.fixture(scope="session")
+def _alloydb_omni_modern_command() -> list[str] | str | None:
+    """Return postmaster command for AlloyDB Omni 17 and 18 containers with ``pg_textsearch``."""
+    override = os.getenv("ALLOYDB_OMNI_COMMAND")
+    if override is not None:
+        return shlex.split(override) or None
+    return build_alloydb_omni_command(include_textsearch=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DefaultPostgresSessionOptions:
+    """Resolved fixture and environment options for :func:`provide_default_postgres_session`."""
+
+    external_host: str | None
+    external_port: int | None
+    isolate: PostgresXdistIsolationLevel
+    user: str
+    password: str
+    database: str
+    timeout: int
+    template: PostgresTemplateOptions | None
+    host: str
+    host_port: int | None
+    image: str
+    command: list[str] | str | None
+
+
 def _is_legacy_alloydb_omni_image(image: str) -> bool:
     """Return whether ``image`` names an AlloyDB Omni 15 or 16 tag lacking ``pg_textsearch``."""
     without_digest = image.split("@", 1)[0]
@@ -1701,9 +1675,9 @@ def _first_registered_fixture(
     default_factory: Callable[[], Any] | None = None,
 ) -> Any:
     """Return the value of the first fixture in ``names`` registered in ``request``, else fallback."""
-    for name in names:
-        if is_fixture_registered(request, name):
-            return request.getfixturevalue(name)
+    matched = first_registered_fixture(request, names)
+    if matched is not None:
+        return request.getfixturevalue(matched)
     return default_factory() if default_factory is not None else default
 
 
@@ -1743,19 +1717,8 @@ def _resolve_optional_postgres_template(request: pytest.FixtureRequest) -> Postg
     )
 
 
-@contextmanager
-def provide_default_postgres_session(
-    request: pytest.FixtureRequest,
-) -> Generator[PostgresService | ExternalPostgresService, None, None]:
-    """Yield ``postgres_service`` if registered, or provision a Docker/external PostgreSQL session fallback.
-
-    Yields:
-        Active :class:`PostgresService` or :class:`ExternalPostgresService`.
-    """
-    if is_fixture_registered(request, "postgres_service"):
-        yield request.getfixturevalue("postgres_service")
-        return
-
+def _resolve_default_postgres_session_options(request: pytest.FixtureRequest) -> _DefaultPostgresSessionOptions:
+    """Resolve session fallback options from registered fixtures or ``POSTGRES_*`` environment defaults."""
     external_host = _first_registered_fixture(
         request,
         "postgres_external_host",
@@ -1783,75 +1746,209 @@ def provide_default_postgres_session(
         default_factory=lambda: int(os.environ.get("POSTGRES_STARTUP_TIMEOUT", str(DEFAULT_POSTGRES_STARTUP_TIMEOUT))),
     )
     template = _resolve_optional_postgres_template(request)
-
     if external_host:
         external_port = _first_registered_fixture(
             request,
             "postgres_external_port",
             default_factory=lambda: env_port("POSTGRES_EXTERNAL_PORT"),
         )
-        ext_isolate: PostgresXdistIsolationLevel = "database" if isolate == "server" else isolate
-        with provide_external_postgres_service(
-            host=external_host,
-            port=external_port or 5432,
+        return _DefaultPostgresSessionOptions(
+            external_host=external_host,
+            external_port=external_port,
+            isolate="database" if isolate == "server" else isolate,
             user=user,
             password=password,
             database=database,
-            xdist_postgres_isolate=ext_isolate,
             timeout=timeout,
             template=template,
-        ) as ext_service:
-            yield ext_service
-        return
-
-    host = _first_registered_fixture(
-        request,
-        "postgres_host",
-        default_factory=lambda: os.environ.get("POSTGRES_HOST", "127.0.0.1"),
-    )
-    host_port = _first_registered_fixture(
-        request,
-        "postgres_port",
-        default_factory=lambda: env_port("POSTGRES_PORT"),
-    )
-    image = _first_registered_fixture(request, "postgres_image", default_factory=_default_postgres_image)
-    command = _first_registered_fixture(request, "postgres_command", default=None)
-    docker_service = request.getfixturevalue("docker_service")
-    with provide_postgres_service(
-        docker_service,
-        image=image,
-        name="postgres",
-        host=host,
+            host="127.0.0.1",
+            host_port=None,
+            image="",
+            command=None,
+        )
+    return _DefaultPostgresSessionOptions(
+        external_host=None,
+        external_port=None,
+        isolate=isolate,
         user=user,
         password=password,
-        xdist_postgres_isolate=isolate,
-        host_port=host_port,
+        database=database,
         timeout=timeout,
         template=template,
-        database=database,
-        command=command,
-    ) as docker_pg_service:
-        yield docker_pg_service
+        host=_first_registered_fixture(
+            request,
+            "postgres_host",
+            default_factory=lambda: os.environ.get("POSTGRES_HOST", "127.0.0.1"),
+        ),
+        host_port=_first_registered_fixture(
+            request,
+            "postgres_port",
+            default_factory=lambda: env_port("POSTGRES_PORT"),
+        ),
+        image=_first_registered_fixture(request, "postgres_image", default_factory=_default_postgres_image),
+        command=_first_registered_fixture(request, "postgres_command", default=None),
+    )
 
 
-@pytest.fixture(autouse=False, scope="session")
-def postgres_any_service(
-    request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Generator[PostgresServiceProtocol, None, None]:
-    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
+def _default_postgres_image() -> str:
+    """Resolve the default PostgreSQL image tag from ``POSTGRES_IMAGE`` or ``POSTGRES_VERSION``."""
+    explicit = os.environ.get("POSTGRES_IMAGE", "").strip()
+    if explicit:
+        return explicit
+    version = os.environ.get("POSTGRES_VERSION", "").strip()
+    if version:
+        return f"postgres:{version}"
+    return "postgres:18"
+
+
+@contextmanager
+def _provide_postgres_container(
+    docker_service: DockerService,
+    image: str,
+    name: str,
+    host: str,
+    user: str,
+    password: str,
+    xdist_postgres_isolate: PostgresXdistIsolationLevel,
+    host_port: int | None = None,
+    timeout: int = 60,
+    pause: float = 0.5,
+    template: PostgresTemplateOptions | None = None,
+    *,
+    database: str = "pytest_databases",
+    command: str | list[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
+    volumes: dict[str, dict[str, str]] | list[str] | None = None,
+    tmpfs: dict[str, str] | None = None,
+    init_sql: str | Path | Sequence[str | Path] | None = None,
+    readiness_sql: str = "SELECT 1",
+    expected_readiness: bytes = b"1",
+) -> Generator[PostgresService, None, None]:
+    """Start, verify, provision, and yield a PostgreSQL-compatible container service.
 
     Yields:
-        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
+        Active :class:`PostgresService` instance.
     """
-    backend = resolve_postgres_backend(request.config)
-    if backend == "embedded":
-        embedded_pg_module = importlib.import_module("pytest_databases.embedded.postgres")
-        with embedded_pg_module.provide_default_embedded_postgres_session(request, tmp_path_factory) as service:
-            yield service
-        return
-    with provide_default_postgres_session(request) as service:
-        yield service
+    resolved_name, db_name, container_env, effective_user, effective_password = _prepare_postgres_container_config(
+        name=name, database=database, user=user, password=password, isolate=xdist_postgres_isolate, extra_env=env
+    )
+    check = _build_postgres_readiness_check(effective_user, effective_password, readiness_sql, expected_readiness)
+    with docker_service.run(
+        image=image,
+        check=check,
+        container_host=host,
+        container_port=5432,
+        name=resolved_name,
+        command=command,
+        env=container_env,
+        timeout=timeout,
+        pause=pause,
+        transient=xdist_postgres_isolate == "server",
+        host_port=host_port,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        volumes=volumes,
+        tmpfs=tmpfs,
+    ) as service:
+        yield _initialize_postgres_container_database(
+            service,
+            user=effective_user,
+            password=effective_password,
+            db_name=db_name,
+            isolate=xdist_postgres_isolate,
+            template=template,
+            init_sql=init_sql,
+        )
+
+
+def _prepare_postgres_container_config(
+    *,
+    name: str,
+    database: str,
+    user: str,
+    password: str,
+    isolate: PostgresXdistIsolationLevel,
+    extra_env: Mapping[str, str] | None,
+) -> tuple[str, str, dict[str, str], str, str]:
+    """Validate PostgreSQL credentials/identifiers and compute container targets and environment."""
+    if not user:
+        msg = "PostgreSQL user must be non-empty."
+        raise ValueError(msg)
+    base_db = validate_identifier(database)
+    resolved_name, db_name = _resolve_postgres_targets(name, base_db, isolate)
+    container_env = _build_postgres_env(user=user, password=password, database=base_db, extra_env=extra_env)
+    effective_user = container_env.get("POSTGRES_USER", user)
+    if not effective_user:
+        msg = "PostgreSQL user must be non-empty."
+        raise ValueError(msg)
+    effective_password = container_env.get("POSTGRES_PASSWORD", "")
+    return resolved_name, db_name, container_env, effective_user, effective_password
+
+
+def _build_postgres_readiness_check(
+    user: str,
+    password: str,
+    readiness_sql: str,
+    expected_readiness: bytes,
+) -> Callable[[ServiceContainer], bool]:
+    """Build the PostgreSQL readiness predicate checking in-container ``psql`` and host TCP port."""
+
+    def check(_service: ServiceContainer) -> bool:
+        exit_code, output = exec_psql(
+            _service.container,
+            user=user,
+            password=password,
+            database="postgres",
+            sql=readiness_sql,
+            tuples_only=True,
+        )
+        return (
+            exit_code == 0
+            and _last_output_line(output) == expected_readiness
+            and tcp_port_open(_service.host, _service.port)
+        )
+
+    return check
+
+
+def _initialize_postgres_container_database(
+    service: ServiceContainer,
+    *,
+    user: str,
+    password: str,
+    db_name: str,
+    isolate: PostgresXdistIsolationLevel,
+    template: PostgresTemplateOptions | None,
+    init_sql: str | Path | Sequence[str | Path] | None,
+) -> PostgresService:
+    """Provision the container database, apply one-time ``init_sql``, and return a :class:`PostgresService`."""
+    _provision_container_database(
+        service,
+        user=user,
+        password=password,
+        db_name=db_name,
+        isolate=isolate,
+        template=template,
+        init_sql=init_sql,
+    )
+    if isolate != "template":
+        _apply_container_init_sql(
+            service.container,
+            user=user,
+            password=password,
+            db_name=db_name,
+            init_sql=init_sql,
+        )
+    return PostgresService(
+        host=service.host,
+        port=service.port,
+        container=service.container,
+        database=db_name,
+        user=user,
+        password=password,
+    )
 
 
 def _resolve_postgres_targets(
@@ -1934,26 +2031,20 @@ def _apply_container_init_sql(
     init_sql: str | Path | Sequence[str | Path] | None,
 ) -> None:
     """Execute ``init_sql`` statements once per ``(container, db_name)`` via ``psql``."""
-    statements = read_init_scripts(init_sql)
-    if not statements:
-        return
-    fingerprint = compute_fingerprint(*(stmt.encode("utf-8") for stmt in statements))
-
-    def _run() -> None:
-        for statement in statements:
-            exit_code, output = exec_psql(
-                container,
-                user=user,
-                password=password,
-                database=db_name,
-                sql=statement,
-            )
-            if exit_code != 0:
-                detail = output.decode(errors="replace").strip()
-                msg = f"PostgreSQL init_sql failed on database {db_name!r} (exit {exit_code}): {detail}"
-                raise RuntimeError(msg)
-
-    run_container_init_once(container, f"postgres:{db_name}", fingerprint, _run)
+    run_container_init_scripts(
+        container,
+        f"postgres:{db_name}",
+        init_sql,
+        lambda statement: exec_psql(
+            container,
+            user=user,
+            password=password,
+            database=db_name,
+            sql=statement,
+        ),
+        error_prefix=f"PostgreSQL init_sql failed on database {db_name!r}",
+        fingerprint_fn=lambda stmts: compute_fingerprint(*(stmt.encode("utf-8") for stmt in stmts)),
+    )
 
 
 def _wait_for_external_postgres(
@@ -2014,11 +2105,14 @@ def _provision_external_database(
         admin.create_worker_database_from_template(template_name, db_name)
         return
 
-    base_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
-    base_dir.mkdir(parents=True, exist_ok=True)
-    lock_key = simple_string_hash(f"extpg:{admin.host}:{admin.port}:{db_name}")
-    lock_path = base_dir / f"pytest-databases-extpg-{lock_key}.lock"
-    with filelock.FileLock(str(lock_path), timeout=120.0):
+    endpoint_scope = f"extpg:{admin.host}:{admin.port}:{db_name}"
+    lock_key = simple_string_hash(endpoint_scope)
+    with container_file_lock(
+        endpoint_scope,
+        f"pytest-databases-extpg-{lock_key}.lock",
+        lock_dir=lock_dir if lock_dir is not None else tempfile.gettempdir(),
+        timeout=120.0,
+    ):
         exists_code, exists_out = admin.exec_sql(f"SELECT 1 FROM pg_database WHERE datname = '{db_name}';")
         if exists_code != 0 or exists_out.strip() != b"1":
             create_code, create_out = admin.exec_sql(f'CREATE DATABASE "{db_name}";')
@@ -2060,10 +2154,14 @@ def _apply_external_init_sql(
         endpoint_id = f"extpg:{target.host}:{target.port}:{sys_id}"
         run_container_init_once(endpoint_id, f"postgres:{target.database}", fingerprint, _run, lock_dir=lock_dir)
         return
-    base_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
-    base_dir.mkdir(parents=True, exist_ok=True)
-    key = simple_string_hash(f"extpg:{target.host}:{target.port}:{target.database}:{fingerprint}")
-    with filelock.FileLock(str(base_dir / f"pytest-databases-extpg-init-{key}.lock"), timeout=180.0):
+    endpoint_scope = f"extpg:{target.host}:{target.port}:{target.database}:{fingerprint}"
+    key = simple_string_hash(endpoint_scope)
+    with container_file_lock(
+        endpoint_scope,
+        f"pytest-databases-extpg-init-{key}.lock",
+        lock_dir=lock_dir if lock_dir is not None else tempfile.gettempdir(),
+        timeout=180.0,
+    ):
         _run()
 
 

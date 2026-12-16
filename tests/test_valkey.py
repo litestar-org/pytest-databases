@@ -10,6 +10,7 @@ import pytest
 
 from pytest_databases.docker.valkey import ValkeyService, provide_valkey_service, valkey_responsive
 from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -18,26 +19,13 @@ if TYPE_CHECKING:
 
 
 def test_plugin_imports_without_valkey(pytester: pytest.Pytester) -> None:
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "valkey" or name.startswith("valkey."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.valkey
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    """Verify valkey plugin imports cleanly without valkey installed."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.valkey",
+        ("valkey",),
+        expected_attrs=("ValkeyService", "provide_valkey_service", "valkey_service"),
+    )
 
 
 @pytest.mark.parametrize(

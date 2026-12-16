@@ -27,30 +27,17 @@ from pytest_databases.docker.azure_blob import (
     provide_azure_blob_service,
 )
 from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without
 
 
 def test_plugin_imports_without_azure_storage_blob(pytester: pytest.Pytester) -> None:
     """Verify ``pytest_databases.docker.azure_blob`` imports cleanly when ``azure.storage.blob`` is absent."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "azure.storage.blob" or name.startswith("azure.storage.blob."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.azure_blob
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.azure_blob",
+        ("azure.storage.blob",),
+        expected_attrs=("AzureBlobService", "provide_azure_blob_service", "azure_blob_service"),
+    )
 
 
 def test_build_shared_key_authorization() -> None:

@@ -30,6 +30,43 @@ _SCRAM_MECHANISM = "SCRAM-SHA-256"
 _SCRAM_GS2_HEADER_B64 = "biws"
 
 
+class _MessageReader:
+    """Read typed backend messages from a socket."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self._buffer = bytearray()
+
+    def read(self) -> tuple[bytes, bytes]:
+        """Read one backend message.
+
+        Returns:
+            The message type byte and its payload.
+        """
+        header = self._read_exact(5)
+        (length,) = struct.unpack("!I", header[1:])
+        return header[:1], self._read_exact(length - 4)
+
+    def _read_exact(self, size: int) -> bytes:
+        """Read exactly ``size`` bytes.
+
+        Returns:
+            The bytes read.
+
+        Raises:
+            ConnectionError: If the server closes the connection first.
+        """
+        while len(self._buffer) < size:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                msg = "server closed the connection unexpectedly"
+                raise ConnectionError(msg)
+            self._buffer.extend(chunk)
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
+
+
 def run_simple_query(
     host: str,
     port: int,
@@ -89,43 +126,6 @@ def _run_session(
     result = _collect_query_results(reader)
     sock.sendall(_message(b"X", b""))
     return result
-
-
-class _MessageReader:
-    """Read typed backend messages from a socket."""
-
-    def __init__(self, sock: socket.socket) -> None:
-        self._sock = sock
-        self._buffer = bytearray()
-
-    def read(self) -> tuple[bytes, bytes]:
-        """Read one backend message.
-
-        Returns:
-            The message type byte and its payload.
-        """
-        header = self._read_exact(5)
-        (length,) = struct.unpack("!I", header[1:])
-        return header[:1], self._read_exact(length - 4)
-
-    def _read_exact(self, size: int) -> bytes:
-        """Read exactly ``size`` bytes.
-
-        Returns:
-            The bytes read.
-
-        Raises:
-            ConnectionError: If the server closes the connection first.
-        """
-        while len(self._buffer) < size:
-            chunk = self._sock.recv(65536)
-            if not chunk:
-                msg = "server closed the connection unexpectedly"
-                raise ConnectionError(msg)
-            self._buffer.extend(chunk)
-        data = bytes(self._buffer[:size])
-        del self._buffer[:size]
-        return data
 
 
 def _message(kind: bytes, payload: bytes) -> bytes:

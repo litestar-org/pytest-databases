@@ -20,6 +20,7 @@ from pytest_databases.docker.redis import (
     send_resp_command,
 )
 from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -28,26 +29,13 @@ if TYPE_CHECKING:
 
 
 def test_plugin_imports_without_redis(pytester: pytest.Pytester) -> None:
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "redis" or name.startswith("redis."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.redis
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    """Verify redis plugin imports cleanly without redis installed."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.redis",
+        ("redis",),
+        expected_attrs=("RedisService", "provide_redis_service", "redis_service"),
+    )
 
 
 def test_encode_and_read_resp_protocol() -> None:

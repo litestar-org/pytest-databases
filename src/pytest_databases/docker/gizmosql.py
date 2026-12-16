@@ -11,7 +11,7 @@ import warnings
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
@@ -42,6 +42,7 @@ __all__ = (
 
 GizmoSQLBackend = Literal["duckdb", "sqlite"]
 TLS_SKIP_VERIFY_OPTION = "adbc.flight.sql.client_option.tls_skip_verify"
+_PROBE_VALUE_PATTERN = re.compile(rb"\b4242\b")
 
 
 @dataclasses.dataclass
@@ -108,7 +109,7 @@ def exec_gizmosql(container: Container, sql: str, *, user: str, password: str) -
                 ],
                 environment={"GIZMOSQL_PASSWORD": password},
             )
-        except (APIError, NotFound) as exc:
+        except APIError as exc:
             last_code = -1
             last_out = str(exc).encode()
             break
@@ -159,7 +160,7 @@ def provide_gizmosql_service(
             user=username,
             password=password,
         )
-        return exit_code == 0 and re.search(rb"\b4242\b", output) is not None
+        return exit_code == 0 and _PROBE_VALUE_PATTERN.search(output) is not None
 
     worker_num = get_xdist_worker_num()
     name = f"gizmosql-{backend}"

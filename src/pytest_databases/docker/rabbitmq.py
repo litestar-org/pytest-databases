@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from pytest_databases._service import ContainerService
 
-__all__ = [
+__all__ = (
     "RabbitMQService",
     "provide_rabbitmq_service",
     "rabbitmq_image",
@@ -30,7 +30,7 @@ __all__ = [
     "rabbitmq_username",
     "rabbitmq_vhost",
     "xdist_rabbitmq_isolation_level",
-]
+)
 
 _RABBITMQ_HOME = "/run/pytest-databases-rabbitmq"
 _RABBITMQ_COMMAND = (
@@ -202,7 +202,7 @@ def _rabbitmq_responsive(service: ServiceContainer) -> bool:
     try:
         running_code, _ = _exec(service.container, "rabbitmq-diagnostics", "-q", "check_running")
         listener_code, _ = _exec(service.container, "rabbitmq-diagnostics", "-q", "check_port_listener", "5672")
-    except (APIError, NotFound):
+    except APIError:
         return False
     return running_code == 0 and listener_code == 0
 

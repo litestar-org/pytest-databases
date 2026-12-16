@@ -19,32 +19,34 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases._service import ContainerService
 from pytest_databases.helpers import (
     build_service_url,
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
-    read_init_scripts,
+    has_external_fixture_override,
     run_container_init_once,
+    run_container_init_scripts,
     simple_string_hash,
     tcp_port_open,
 )
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
     from pytest_databases._service import DockerService
     from pytest_databases.types import XdistIsolationLevel
 
-__all__ = [
+__all__ = (
+    "DEFAULT_ORACLE_ADB_FILESYSTEMIO_OPTIONS",
     "DEFAULT_ORACLE_ADB_IMAGE",
     "DEFAULT_ORACLE_ADB_PASSWORD",
     "DEFAULT_ORACLE_ADB_WALLET_PATH",
@@ -107,7 +109,7 @@ __all__ = [
     "rewrite_sqlnet_ora",
     "rewrite_tnsnames",
     "xdist_oracle_isolation_level",
-]
+)
 
 ORACLE_USER = "app"
 ORACLE_PASSWORD = "super-secret"
@@ -357,34 +359,6 @@ class OracleADBService(OracleService):
             "?authMechanism=PLAIN&authSource=$external&ssl=true&retryWrites=false&loadBalanced=true"
         )
 
-    def extract_wallet(self, target_dir: Path) -> Path:
-        """Extract the container wallet files into ``target_dir`` and rewrite ``tnsnames.ora`` and ``sqlnet.ora``."""
-        return extract_adb_wallet(
-            self.container,
-            target_dir,
-            host=self.host,
-            port=self.port,
-            tls_port=self.tls_port,
-        )
-
-    def enable_ords_schema(
-        self,
-        schema: str | None = None,
-        *,
-        url_mapping_pattern: str | None = None,
-        auto_rest_auth: bool = False,
-    ) -> None:
-        """REST-enable ``schema`` (defaults to ``self.user``) for ORDS, SQL Developer Web, and MongoDB API."""
-        target_schema = schema or self.user
-        enable_oracle_ords_schema(
-            self.container,
-            user=target_schema,
-            password=self.password,
-            service_name=self.service_name,
-            url_mapping_pattern=url_mapping_pattern,
-            auto_rest_auth=auto_rest_auth,
-        )
-
     @property
     def mtls_alias(self) -> str | None:
         """Preferred ``TCPS`` TNS alias from ``wallet_dir/tnsnames.ora``, if available."""
@@ -415,6 +389,34 @@ class OracleADBService(OracleService):
                 if alias.endswith(tier):
                     return alias
         return next(iter(tcps_entries))
+
+    def extract_wallet(self, target_dir: Path) -> Path:
+        """Extract the container wallet files into ``target_dir`` and rewrite ``tnsnames.ora`` and ``sqlnet.ora``."""
+        return extract_adb_wallet(
+            self.container,
+            target_dir,
+            host=self.host,
+            port=self.port,
+            tls_port=self.tls_port,
+        )
+
+    def enable_ords_schema(
+        self,
+        schema: str | None = None,
+        *,
+        url_mapping_pattern: str | None = None,
+        auto_rest_auth: bool = False,
+    ) -> None:
+        """REST-enable ``schema`` (defaults to ``self.user``) for ORDS, SQL Developer Web, and MongoDB API."""
+        target_schema = schema or self.user
+        enable_oracle_ords_schema(
+            self.container,
+            user=target_schema,
+            password=self.password,
+            service_name=self.service_name,
+            url_mapping_pattern=url_mapping_pattern,
+            auto_rest_auth=auto_rest_auth,
+        )
 
     def build_wallet_zip(
         self,
@@ -1078,31 +1080,12 @@ def provide_oracle_service(
     if processes is not None:
         _validate_positive_timeout(processes, name="processes")
     worker_num, resolved_name, effective_user = _resolve_oracle_targets(name, user, isolation_level)
-    user_provisioned = False
-
-    def check(_service: ServiceContainer) -> bool:
-        nonlocal user_provisioned
-        if not tcp_port_open(_service.host, _service.port):
-            return False
-        if not user_provisioned:
-            if not _provision_oracle_app_user(
-                _service.container,
-                user=effective_user,
-                password=password,
-                service_name=service_name,
-                system_password=system_password,
-            ):
-                return False
-            user_provisioned = True
-        exit_code, output = _exec_sqlplus(
-            _service.container,
-            effective_user,
-            password,
-            service_name,
-            "SELECT 1 FROM dual",
-        )
-        return exit_code == 0 and output.strip() == b"1"
-
+    check = _build_oracle_readiness_check(
+        effective_user=effective_user,
+        password=password,
+        service_name=service_name,
+        system_password=system_password,
+    )
     with docker_service.run(
         image=image,
         name=resolved_name,
@@ -1117,23 +1100,14 @@ def provide_oracle_service(
         mem_limit=mem_limit,
         env=_build_oracle_env(user=user, password=password, system_password=system_password, extra_env=env),
     ) as service:
-        if processes is not None:
-            configure_oracle_processes(service.container, processes)
-        _apply_oracle_init_sql(
-            service.container,
+        yield _finalize_oracle_service(
+            service,
             service_name=service_name,
             user=effective_user,
             password=password,
-            init_sql=init_sql,
-        )
-        yield OracleService(
-            host=service.host,
-            port=service.port,
-            container=service.container,
             system_password=system_password,
-            user=effective_user,
-            password=password,
-            service_name=service_name,
+            processes=processes,
+            init_sql=init_sql,
         )
 
 
@@ -1204,50 +1178,19 @@ def provide_oracle_adb_service(
             is not a valid ``filesystemio_options`` value, ``timeout`` is not a positive integer, or ``pause`` is
             not a positive finite number.
     """
-    _validate_positive_timeout(timeout, name="timeout")
-    pause = _validate_positive_pause(pause, name="pause")
-    normalized_workload = workload_type.strip().upper()
-    if normalized_workload not in _WORKLOAD_SERVICE_MAP:
-        msg = f"Unknown Oracle ADB workload type {workload_type!r}; expected one of {', '.join(_WORKLOAD_SERVICE_MAP)}"
-        raise ValueError(msg)
-    entrypoint: list[str] | None = None
-    command: list[str] | None = None
-    if filesystemio_options is not None:
-        entrypoint = ["/bin/bash", "-c"]
-        command = [_adb_filesystemio_command(filesystemio_options)]
-    service_names = _WORKLOAD_SERVICE_MAP[normalized_workload]
-    default_service_name = f"{service_names[0]}.adb.oraclecloud.com"
-
+    pause, normalized_workload, service_names, default_service_name, entrypoint, command = _validate_oracle_adb_options(
+        workload_type=workload_type,
+        filesystemio_options=filesystemio_options,
+        timeout=timeout,
+        pause=pause,
+    )
     worker_num, resolved_name, effective_user = _resolve_oracle_targets(name, user, isolation_level)
-    user_provisioned = False
-
-    def check(_service: ServiceContainer) -> bool:
-        nonlocal user_provisioned
-        if not tcp_port_open(_service.host, _service.port):
-            return False
-        if not user_provisioned:
-            try:
-                provisioned = _provision_oracle_adb_app_user(
-                    _service.container,
-                    user=effective_user,
-                    password=password,
-                    service_name=default_service_name,
-                    admin_password=system_password,
-                )
-            except RuntimeError:
-                return False
-            if not provisioned:
-                return False
-            user_provisioned = True
-        exit_code, output = _exec_sqlplus(
-            _service.container,
-            effective_user,
-            password,
-            default_service_name,
-            "SELECT 1 FROM dual",
-        )
-        return exit_code == 0 and output.strip() == b"1"
-
+    check = _build_oracle_adb_readiness_check(
+        effective_user=effective_user,
+        password=password,
+        service_name=default_service_name,
+        admin_password=system_password,
+    )
     with docker_service.run(
         image=image,
         name=resolved_name,
@@ -1274,29 +1217,17 @@ def provide_oracle_adb_service(
             extra_env=env,
         ),
     ) as service:
-        _apply_oracle_init_sql(
-            service.container,
+        yield _finalize_oracle_adb_service(
+            service,
             service_name=default_service_name,
             user=effective_user,
             password=password,
-            init_sql=init_sql,
-        )
-        tls_port, ords_port, mongo_port, extracted_wallet_dir = _resolve_adb_endpoints(service, wallet_dir)
-        yield OracleADBService(
-            host=service.host,
-            port=service.port,
-            tls_port=tls_port,
-            ords_port=ords_port,
-            mongo_port=mongo_port,
-            wallet_dir=extracted_wallet_dir,
-            container=service.container,
             system_password=system_password,
-            user=effective_user,
-            password=password,
-            service_name=default_service_name,
             wallet_password=wallet_password,
             workload_type=normalized_workload,
             service_names=service_names,
+            wallet_dir=wallet_dir,
+            init_sql=init_sql,
         )
 
 
@@ -1703,12 +1634,6 @@ def oracle_startup_connection(request: pytest.FixtureRequest) -> Generator[Any, 
         yield conn
 
 
-def _has_external_fixture_override(request: pytest.FixtureRequest, name: str) -> bool:
-    """Return whether ``name`` is overridden by a fixture defined outside ``pytest_databases``."""
-    fixturedefs = request._fixturemanager.getfixturedefs(name, request._pyfuncitem)
-    return bool(fixturedefs and not fixturedefs[-1].func.__module__.startswith("pytest_databases."))
-
-
 def _resolve_legacy_oracle_23ai_override(
     request: pytest.FixtureRequest,
     legacy_name: str,
@@ -1716,7 +1641,7 @@ def _resolve_legacy_oracle_23ai_override(
     default: Any,
 ) -> Any:
     """Return an external override of a deprecated ``oracle_23ai_*`` fixture, or ``default``."""
-    if not _has_external_fixture_override(request, legacy_name):
+    if not has_external_fixture_override(request, legacy_name):
         return default
     warnings.warn(
         f"Overriding the '{legacy_name}' fixture is deprecated in v0.20.0 and will be removed in v1.0.0. "
@@ -1729,7 +1654,7 @@ def _resolve_legacy_oracle_23ai_override(
 
 def _resolve_legacy_oracle_23ai_service(request: pytest.FixtureRequest) -> OracleService:
     """Return a user override of ``oracle_23ai_service`` when present, otherwise ``oracle_26ai_service``."""
-    if _has_external_fixture_override(request, "oracle_23ai_service"):
+    if has_external_fixture_override(request, "oracle_23ai_service"):
         warnings.warn(
             "Overriding the 'oracle_23ai_service' fixture is deprecated in v0.20.0 and will be removed in v1.0.0. "
             "Override 'oracle_26ai_service' instead.",
@@ -1868,12 +1793,184 @@ def _oracle_user_lock(
     container: Container, *, service_name: str, user: str
 ) -> contextlib.AbstractContextManager[object]:
     """Return a cross-process file lock serializing Oracle user provisioning per container/PDB/user."""
-    container_id = getattr(container, "id", None)
-    if not isinstance(container_id, str) or not container_id:
-        return contextlib.nullcontext()
-    digest = simple_string_hash(f"{service_name}:{user.lower()}")[:12]
-    lock_path = Path(tempfile.gettempdir()) / f"pytest-databases-oracle-user-{container_id[:12]}-{digest}.lock"
-    return filelock.FileLock(str(lock_path), timeout=180.0)
+    digest = simple_string_hash(f"{service_name}:{user.lower()}")
+    return container_file_lock(
+        container,
+        f"pytest-databases-oracle-user-{{container_id_short}}-{digest}.lock",
+        lock_dir=tempfile.gettempdir(),
+        timeout=180.0,
+    )
+
+
+def _build_oracle_readiness_check(
+    *,
+    effective_user: str,
+    password: str,
+    service_name: str,
+    system_password: str,
+) -> Callable[[ServiceContainer], bool]:
+    """Build a readiness predicate that provisions ``effective_user`` once and probes ``SELECT 1 FROM dual``."""
+    user_provisioned = False
+
+    def check(service: ServiceContainer) -> bool:
+        nonlocal user_provisioned
+        if not tcp_port_open(service.host, service.port):
+            return False
+        if not user_provisioned:
+            if not _provision_oracle_app_user(
+                service.container,
+                user=effective_user,
+                password=password,
+                service_name=service_name,
+                system_password=system_password,
+            ):
+                return False
+            user_provisioned = True
+        exit_code, output = _exec_sqlplus(
+            service.container,
+            effective_user,
+            password,
+            service_name,
+            "SELECT 1 FROM dual",
+        )
+        return exit_code == 0 and output.strip() == b"1"
+
+    return check
+
+
+def _finalize_oracle_service(
+    service: ServiceContainer,
+    *,
+    service_name: str,
+    user: str,
+    password: str,
+    system_password: str,
+    processes: int | None,
+    init_sql: str | Path | Sequence[str | Path] | None,
+) -> OracleService:
+    """Apply optional SPFILE ``processes`` configuration, execute ``init_sql``, and return ``OracleService``."""
+    if processes is not None:
+        configure_oracle_processes(service.container, processes)
+    _apply_oracle_init_sql(
+        service.container,
+        service_name=service_name,
+        user=user,
+        password=password,
+        init_sql=init_sql,
+    )
+    return OracleService(
+        host=service.host,
+        port=service.port,
+        container=service.container,
+        system_password=system_password,
+        user=user,
+        password=password,
+        service_name=service_name,
+    )
+
+
+def _validate_oracle_adb_options(
+    *,
+    workload_type: str,
+    filesystemio_options: str | None,
+    timeout: int,
+    pause: float,
+) -> tuple[float, str, tuple[str, ...], str, list[str] | None, list[str] | None]:
+    """Validate ADB-Free startup options and derive workload services and container command."""
+    _validate_positive_timeout(timeout, name="timeout")
+    validated_pause = _validate_positive_pause(pause, name="pause")
+    normalized_workload = workload_type.strip().upper()
+    if normalized_workload not in _WORKLOAD_SERVICE_MAP:
+        msg = f"Unknown Oracle ADB workload type {workload_type!r}; expected one of {', '.join(_WORKLOAD_SERVICE_MAP)}"
+        raise ValueError(msg)
+    entrypoint: list[str] | None = None
+    command: list[str] | None = None
+    if filesystemio_options is not None:
+        entrypoint = ["/bin/bash", "-c"]
+        command = [_adb_filesystemio_command(filesystemio_options)]
+    service_names = _WORKLOAD_SERVICE_MAP[normalized_workload]
+    default_service_name = f"{service_names[0]}.adb.oraclecloud.com"
+    return validated_pause, normalized_workload, service_names, default_service_name, entrypoint, command
+
+
+def _build_oracle_adb_readiness_check(
+    *,
+    effective_user: str,
+    password: str,
+    service_name: str,
+    admin_password: str,
+) -> Callable[[ServiceContainer], bool]:
+    """Build a readiness predicate that provisions ADB user/ORDS schema once and probes ``SELECT 1 FROM dual``."""
+    user_provisioned = False
+
+    def check(service: ServiceContainer) -> bool:
+        nonlocal user_provisioned
+        if not tcp_port_open(service.host, service.port):
+            return False
+        if not user_provisioned:
+            try:
+                provisioned = _provision_oracle_adb_app_user(
+                    service.container,
+                    user=effective_user,
+                    password=password,
+                    service_name=service_name,
+                    admin_password=admin_password,
+                )
+            except RuntimeError:
+                return False
+            if not provisioned:
+                return False
+            user_provisioned = True
+        exit_code, output = _exec_sqlplus(
+            service.container,
+            effective_user,
+            password,
+            service_name,
+            "SELECT 1 FROM dual",
+        )
+        return exit_code == 0 and output.strip() == b"1"
+
+    return check
+
+
+def _finalize_oracle_adb_service(
+    service: ServiceContainer,
+    *,
+    service_name: str,
+    user: str,
+    password: str,
+    system_password: str,
+    wallet_password: str,
+    workload_type: str,
+    service_names: tuple[str, ...],
+    wallet_dir: Path | None,
+    init_sql: str | Path | Sequence[str | Path] | None,
+) -> OracleADBService:
+    """Run ``init_sql``, resolve ADB endpoints and wallet extraction, and return ``OracleADBService``."""
+    _apply_oracle_init_sql(
+        service.container,
+        service_name=service_name,
+        user=user,
+        password=password,
+        init_sql=init_sql,
+    )
+    tls_port, ords_port, mongo_port, extracted_wallet_dir = _resolve_adb_endpoints(service, wallet_dir)
+    return OracleADBService(
+        host=service.host,
+        port=service.port,
+        tls_port=tls_port,
+        ords_port=ords_port,
+        mongo_port=mongo_port,
+        wallet_dir=extracted_wallet_dir,
+        container=service.container,
+        system_password=system_password,
+        user=user,
+        password=password,
+        service_name=service_name,
+        wallet_password=wallet_password,
+        workload_type=workload_type,
+        service_names=service_names,
+    )
 
 
 def _provision_oracle_app_user(
@@ -2008,27 +2105,22 @@ def _apply_oracle_init_sql(
     init_sql: str | Path | Sequence[str | Path] | None,
 ) -> None:
     """Execute ``init_sql`` scripts once per ``(container, service_name, user)``."""
-    statements = read_init_scripts(init_sql)
-    if not statements:
-        return
-    fingerprint = simple_string_hash("\n/\n".join(statements))
-
-    def _run() -> None:
-        for statement in statements:
-            code, output = exec_oracle_sql(
-                container,
-                statement,
-                service_name=service_name,
-                user=user,
-                password=password,
-                retry_transient=True,
-            )
-            if code != 0:
-                detail = output.decode(errors="replace").strip()
-                msg = f"Oracle init_sql failed for {user!r} on {service_name!r} (exit {code}): {detail}"
-                raise RuntimeError(msg)
-
-    run_container_init_once(container, f"oracle:{service_name}:{user.lower()}", fingerprint, _run)
+    run_container_init_scripts(
+        container,
+        f"oracle:{service_name}:{user.lower()}",
+        init_sql,
+        lambda statement: exec_oracle_sql(
+            container,
+            statement,
+            service_name=service_name,
+            user=user,
+            password=password,
+            retry_transient=True,
+        ),
+        error_prefix=f"Oracle init_sql failed for {user!r} on {service_name!r}",
+        separator="\n/\n",
+        lock_dir=tempfile.gettempdir(),
+    )
 
 
 def _run_sqlplus_raw(
@@ -2050,7 +2142,7 @@ def _run_sqlplus_raw(
     command = f"printf '%s' {shlex.quote(script)} | sqlplus -L -S {connect_clause}"
     try:
         result = container.exec_run(["bash", "-lc", command])
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     exit_code = result.exit_code if result.exit_code is not None else -1
     output = exec_output_to_bytes(result.output)

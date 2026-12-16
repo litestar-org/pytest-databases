@@ -8,11 +8,15 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
+from pytest_databases.helpers import (
+    container_file_lock,
+    exec_output_to_bytes,
+    get_xdist_worker_num,
+    tcp_port_open,
+)
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -45,6 +49,15 @@ YUGABYTE_PASSWORD = "yugabyte"
 YUGABYTE_DB = "yugabyte"
 YUGABYTE_DATABASE = "pytest_databases"
 YUGABYTE_TSERVER_FLAGS = "reject_writes_min_disk_space_mb=128"
+_TRANSIENT_YUGABYTE_ERROR_MARKERS: tuple[str, ...] = (
+    "could not serialize access",
+    "restart read required",
+    "catalog version mismatch",
+    "catalog snapshot used for this transaction has been invalidated",
+    "mismatched_schema",
+    "schema version mismatch",
+    "conflict with higher priority transaction",
+)
 
 
 @dataclass
@@ -54,6 +67,12 @@ class YugabyteService(ServiceContainer):
     database: str
     user: str
     password: str
+
+
+def is_transient_yugabyte_error(output: str | bytes) -> bool:
+    """Return whether ``output`` contains a transient YugabyteDB catalog or transaction conflict."""
+    text = output.decode(errors="replace").lower() if isinstance(output, bytes) else output.lower()
+    return any(marker in text for marker in _TRANSIENT_YUGABYTE_ERROR_MARKERS)
 
 
 @contextlib.contextmanager
@@ -96,8 +115,11 @@ def provide_yugabyte_service(
         timeout=120,
         pause=1.0,
     ) as service:
-        init_lock = docker_service.temp_dir / f"{service.container.id}_db_init.lock"
-        with filelock.FileLock(str(init_lock)):
+        with container_file_lock(
+            service.container,
+            "{container_id}_db_init.lock",
+            lock_dir=docker_service.temp_dir,
+        ):
             _prepare_yugabyte_database(
                 service.container,
                 container_name,
@@ -221,23 +243,6 @@ def _make_ysqlsh_command(
     return " ".join(command_parts)
 
 
-_TRANSIENT_YUGABYTE_ERROR_MARKERS: tuple[str, ...] = (
-    "could not serialize access",
-    "restart read required",
-    "catalog version mismatch",
-    "catalog snapshot used for this transaction has been invalidated",
-    "mismatched_schema",
-    "schema version mismatch",
-    "conflict with higher priority transaction",
-)
-
-
-def is_transient_yugabyte_error(output: str | bytes) -> bool:
-    """Return whether ``output`` contains a transient YugabyteDB catalog or transaction conflict."""
-    text = output.decode(errors="replace").lower() if isinstance(output, bytes) else output.lower()
-    return any(marker in text for marker in _TRANSIENT_YUGABYTE_ERROR_MARKERS)
-
-
 def _exec_ysqlsh(
     container: Container,
     sql: str,
@@ -256,7 +261,7 @@ def _exec_ysqlsh(
             ],
             environment=environment,
         )
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     return result.exit_code if result.exit_code is not None else -1, exec_output_to_bytes(result.output)
 

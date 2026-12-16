@@ -5,12 +5,12 @@ from __future__ import annotations
 import re
 import shlex
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
+import filelock
 import pytest
 
 from pytest_databases._service import ContainerService
@@ -25,6 +25,7 @@ from pytest_databases.docker.db2 import (
     validate_db2_database_name,
 )
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -40,29 +41,12 @@ _DB2_SET_DBM_CFG_LINE = (
 
 def test_plugin_imports_without_db2_clients(pytester: pytest.Pytester) -> None:
     """Ensure the Db2 module imports cleanly when ibm_db packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"ibm_db", "ibm_db_dbi", "ibm_db_sa"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.db2")
-            assert module.Db2Service
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.db2",
+        ("ibm_db", "ibm_db_dbi", "ibm_db_sa"),
+        expected_attrs=("Db2Service", "provide_db2_service", "db2_service"),
+    )
 
 
 def test_validate_db2_database_name_enforces_eight_char_limit() -> None:
@@ -120,7 +104,7 @@ def test_db2_service_metadata_and_exec_helpers() -> None:
         create_worker_database(container, "ptdb_2")
 
 
-def test_db2_contract_fixtures(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
+def test_db2_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
     """Verify default values of Db2 session configuration fixtures."""
     for var in (
         "PYTEST_XDIST_WORKER",
@@ -128,41 +112,24 @@ def test_db2_contract_fixtures(pytester: pytest.Pytester, monkeypatch: MonkeyPat
         "DB2_DBNAME",
         "DB2_USER",
         "DB2_PASSWORD",
+        "DB2_STARTUP_TIMEOUT",
         "DB2_PORT",
         "DB2_IPC_MODE",
         "DB2_ACTIVATE_DATABASE",
     ):
         monkeypatch.delenv(var, raising=False)
 
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.db2"]
-
-    def test_contract(
-        db2_image,
-        db2_dbname,
-        db2_username,
-        db2_password,
-        db2_startup_timeout,
-        db2_activate_database,
-        db2_port,
-        db2_ipc_mode,
-        db2_volumes,
-        xdist_db2_isolation_level,
-    ) -> None:
-        assert db2_image == {DEFAULT_DB2_IMAGE!r}
-        assert db2_dbname == "pytestdb"
-        assert db2_username == "db2inst1"
-        assert db2_password == "pytest_db2_pwd"
-        assert db2_startup_timeout == 600
-        assert db2_activate_database is True
-        assert db2_port is None
-        assert db2_ipc_mode == {DEFAULT_DB2_IPC_MODE!r}
-        assert db2_volumes is None
-        assert xdist_db2_isolation_level == "database"
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    isolation_level = unwrap_fixture(db2.xdist_db2_isolation_level)()
+    assert isolation_level == "database"
+    assert unwrap_fixture(db2.db2_image)() == DEFAULT_DB2_IMAGE
+    assert unwrap_fixture(db2.db2_dbname)(isolation_level) == "pytestdb"
+    assert unwrap_fixture(db2.db2_username)() == "db2inst1"
+    assert unwrap_fixture(db2.db2_password)() == "pytest_db2_pwd"
+    assert unwrap_fixture(db2.db2_startup_timeout)() == 600
+    assert unwrap_fixture(db2.db2_activate_database)() is True
+    assert unwrap_fixture(db2.db2_port)() is None
+    assert unwrap_fixture(db2.db2_ipc_mode)() == DEFAULT_DB2_IPC_MODE
+    assert unwrap_fixture(db2.db2_volumes)() is None
 
 
 @pytest.mark.parametrize(
@@ -170,7 +137,6 @@ def test_db2_contract_fixtures(pytester: pytest.Pytester, monkeypatch: MonkeyPat
     [(None, "host"), ("", None), ("shareable", "shareable")],
 )
 def test_db2_ipc_mode_fixture_env_overrides(
-    pytester: pytest.Pytester,
     monkeypatch: MonkeyPatch,
     env_value: str | None,
     expected_ipc: str | None,
@@ -180,14 +146,7 @@ def test_db2_ipc_mode_fixture_env_overrides(
         monkeypatch.delenv("DB2_IPC_MODE", raising=False)
     else:
         monkeypatch.setenv("DB2_IPC_MODE", env_value)
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.db2"]
-
-    def test_ipc(db2_ipc_mode) -> None:
-        assert db2_ipc_mode == {expected_ipc!r}
-    """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(db2.db2_ipc_mode)() == expected_ipc
 
 
 @pytest.mark.parametrize(
@@ -366,28 +325,17 @@ def test_db2_service_recreates_missing_database_once(
 
 
 @pytest.mark.parametrize(("env_value", "expected"), [(None, True), ("off", False), ("0", False), ("on", True)])
-def test_db2_4k_device_support_fixture(
-    pytester: pytest.Pytester, monkeypatch: MonkeyPatch, env_value: str | None, expected: bool
-) -> None:
+def test_db2_4k_device_support_fixture(monkeypatch: MonkeyPatch, env_value: str | None, expected: bool) -> None:
     """Verify ``db2_4k_device_support`` is on by default and can be disabled through ``DB2_4K_DEVICE_SUPPORT``."""
     if env_value is None:
         monkeypatch.delenv("DB2_4K_DEVICE_SUPPORT", raising=False)
     else:
         monkeypatch.setenv("DB2_4K_DEVICE_SUPPORT", env_value)
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.db2"]
-
-    def test_flag(db2_4k_device_support) -> None:
-        assert db2_4k_device_support is {expected}
-    """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(db2.db2_4k_device_support)() is expected
 
 
-def test_db2_service_live_database_isolation(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
+def test_db2_service_live_database_isolation(pytester: pytest.Pytester) -> None:
     """Start Db2 for two xdist workers and query each worker's own database through the in-container CLP."""
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
-        monkeypatch.delenv(var, raising=False)
     pytester.makepyfile("""
     from pytest_databases.docker.db2 import Db2Service
     from pytest_databases.helpers import get_xdist_worker_num
@@ -675,12 +623,15 @@ def test_db2_4k_fallback_skips_restart_when_peer_worker_recovers(
     state_lock = threading.Lock()
     recreated = False
     recreate_count = 0
+    entered_first = threading.Event()
+    release_first = threading.Event()
 
     def _exec_run(cmd: list[str]) -> MagicMock:
         nonlocal recreated, recreate_count
         script = cmd[4]
         if "db2stop force" in script:
-            time.sleep(0.03)
+            entered_first.set()
+            assert release_first.wait(timeout=5.0)
             with state_lock:
                 recreated = True
                 recreate_count += 1
@@ -725,15 +676,23 @@ def test_db2_4k_fallback_skips_restart_when_peer_worker_recovers(
         with results_lock:
             results.append(outcome)
 
+    expected_lock_path = tmp_path / "db2cid01_db2_init.lock"
     threads = [threading.Thread(target=_invoke, args=(fn,)) for fn in captured_checks]
     for thread in threads:
         thread.start()
+    try:
+        assert entered_first.wait(timeout=5.0)
+        with pytest.raises(filelock.Timeout), filelock.FileLock(str(expected_lock_path), timeout=0).acquire():
+            pass
+    finally:
+        release_first.set()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
 
     assert recreate_count == 1
     assert sorted(results) == [False, True]
-    assert (tmp_path / "db2cid01_db2_init.lock").is_file()
+    assert expected_lock_path.is_file()
 
 
 def test_db2_create_worker_database_serializes_concurrent_workers(
@@ -753,6 +712,8 @@ def test_db2_create_worker_database_serializes_concurrent_workers(
     state_lock = threading.Lock()
     active_creates = 0
     max_active_creates = 0
+    entered_first = threading.Event()
+    release_first = threading.Event()
 
     def _exec_run(cmd: list[str]) -> MagicMock:
         nonlocal active_creates, max_active_creates
@@ -762,7 +723,8 @@ def test_db2_create_worker_database_serializes_concurrent_workers(
                 active_creates += 1
                 max_active_creates = max(max_active_creates, active_creates)
             try:
-                time.sleep(0.03)
+                entered_first.set()
+                assert release_first.wait(timeout=5.0)
             finally:
                 with state_lock:
                     active_creates -= 1
@@ -777,6 +739,7 @@ def test_db2_create_worker_database_serializes_concurrent_workers(
 
     monkeypatch.setattr(container_service, "run", _fake_run)
 
+    expected_lock_path = tmp_path / "db2cid02_db2_init.lock"
     with (
         db2.provide_db2_service(
             container_service=container_service,
@@ -790,11 +753,17 @@ def test_db2_create_worker_database_serializes_concurrent_workers(
         ThreadPoolExecutor(max_workers=3) as pool,
     ):
         futures = [pool.submit(svc.create_worker_database, f"ptdb_{idx}") for idx in range(3)]
+        try:
+            assert entered_first.wait(timeout=5.0)
+            with pytest.raises(filelock.Timeout), filelock.FileLock(str(expected_lock_path), timeout=0).acquire():
+                pass
+        finally:
+            release_first.set()
         for future in futures:
             future.result()
 
     assert max_active_creates == 1
-    assert (tmp_path / "db2cid02_db2_init.lock").is_file()
+    assert expected_lock_path.is_file()
 
     monkeypatch.setattr(db2, "get_xdist_worker_num", lambda: 1)
     with db2.provide_db2_service(

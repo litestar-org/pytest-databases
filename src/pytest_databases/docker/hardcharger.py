@@ -7,7 +7,7 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
@@ -94,7 +94,7 @@ def exec_hardcharger(container: Container, sql: str, *, user: str, password: str
             ],
             environment={"HARDCHARGER_PASSWORD": password},
         )
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     exit_code = result.exit_code if result.exit_code is not None else -1
     return exit_code, exec_output_to_bytes(result.output)

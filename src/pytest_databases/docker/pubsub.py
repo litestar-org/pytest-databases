@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from pytest_databases._service import ContainerService
 
-__all__ = [
+__all__ = (
     "PUBSUB_EMULATOR_IMAGE",
     "PUBSUB_EMULATOR_PORT",
     "PubSubService",
@@ -27,7 +27,7 @@ __all__ = [
     "pubsub_project",
     "pubsub_service",
     "xdist_pubsub_isolation_level",
-]
+)
 
 PUBSUB_EMULATOR_IMAGE = "gcr.io/google.com/cloudsdktool/google-cloud-cli:577.0.0-emulators"
 PUBSUB_EMULATOR_PORT = 8085

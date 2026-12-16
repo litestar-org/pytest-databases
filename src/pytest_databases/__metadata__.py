@@ -11,7 +11,7 @@ try:
     """Version of the project."""
     __project__ = metadata("pytest-databases")["Name"]
     """Name of the project."""
-except PackageNotFoundError:  # pragma: no cover
+except PackageNotFoundError:
     __version__ = "0.0.0"
     __project__ = "pytest-databases"
 finally:

@@ -33,7 +33,7 @@ from pytest_databases.docker.teradata import (
     teradata_user,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -43,31 +43,19 @@ if TYPE_CHECKING:
 
 def test_plugin_imports_without_teradata_clients(pytester: pytest.Pytester) -> None:
     """Verify ``pytest_databases.docker.teradata`` imports cleanly without Teradata drivers installed."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if (
-                name == "teradatasql"
-                or name.startswith("teradatasql.")
-                or name == "adbc_driver_manager"
-                or name.startswith("adbc_driver_manager.")
-            ):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.teradata
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.teradata",
+        ("teradatasql", "adbc_driver_manager"),
+        expected_attrs=(
+            "TeradataService",
+            "ExternalTeradataService",
+            "provide_teradata_service",
+            "provide_external_teradata_service",
+            "teradata_service",
+            "teradata_external_service",
+        ),
+    )
 
 
 def test_teradata_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,13 +151,15 @@ def test_teradata_services_skip_when_unconfigured(
         monkeypatch.delenv(env_var, raising=False)
 
     pytester.makepyfile(f"""
+    import pytest
+
     pytest_plugins = ["pytest_databases.docker.teradata"]
 
     def test_skipped({fixture_name}) -> None:
         pytest.fail("Fixture should have skipped when configuration env vars are unset")
     """)
 
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-rs")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(skipped=1)
 
 

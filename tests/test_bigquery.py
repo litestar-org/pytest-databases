@@ -25,7 +25,7 @@ from pytest_databases.docker.bigquery import (
     query_bigquery_emulator,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import assert_legacy_platform_handling
+from tests.conftest import assert_legacy_platform_handling, assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -80,31 +80,12 @@ def _bigquery_loopback_server(
 
 def test_plugin_imports_without_google_cloud_bigquery(pytester: pytest.Pytester) -> None:
     """Verify ``pytest_databases.docker.bigquery`` imports cleanly when Google Cloud libraries are absent."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {
-            "google.cloud.bigquery",
-            "google.api_core.client_options",
-            "google.auth.credentials",
-        }
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.bigquery
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.bigquery",
+        ("google.cloud.bigquery", "google.api_core.client_options", "google.auth.credentials"),
+        expected_attrs=("BigQueryService", "provide_bigquery_service", "bigquery_service"),
+    )
 
 
 def test_query_bigquery_emulator_unit() -> None:

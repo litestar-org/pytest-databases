@@ -13,27 +13,25 @@ import tempfile
 import time
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import (
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
-    read_init_scripts,
-    run_container_init_once,
-    simple_string_hash,
+    run_container_init_scripts,
     tcp_port_open,
 )
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
+    from pathlib import Path
 
     from docker.models.containers import Container
 
@@ -185,7 +183,7 @@ def exec_mongosh(
     cmd.extend(["--eval", eval_script])
     try:
         result = container.exec_run(cmd)
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     exit_code = result.exit_code if result.exit_code is not None else -1
     return exit_code, exec_output_to_bytes(result.output)
@@ -502,19 +500,13 @@ def _finalize_mongodb_service(
     """Initialize replica set primary election, run ``init_js`` once, and configure profiling."""
     if service.replica_set is not None:
         _ensure_mongodb_replica_set(service, timeout=timeout, pause=pause)
-    scripts = read_init_scripts(init_js)
-    if scripts:
-        fingerprint = simple_string_hash("\n;\n".join(scripts))
-
-        def _run_init() -> None:
-            for script in scripts:
-                code, output = service.exec_js(script)
-                if code != 0:
-                    detail = output.decode(errors="replace").strip()
-                    msg = f"MongoDB init_js failed on database {service.database!r} (exit {code}): {detail}"
-                    raise RuntimeError(msg)
-
-        run_container_init_once(service.container, f"mongodb:{service.database}", fingerprint, _run_init)
+    run_container_init_scripts(
+        service.container,
+        f"mongodb:{service.database}",
+        init_js,
+        service.exec_js,
+        error_prefix=f"MongoDB init_js failed on database {service.database!r}",
+    )
     if profiling_level is not None:
         service.set_profiling_level(profiling_level, slow_ms=slow_ms)
 
@@ -532,12 +524,12 @@ def _ensure_mongodb_replica_set(service: MongoDBService, *, timeout: int, pause:
         "print('ok'); } catch (err) { "
         "if (err.codeName === 'AlreadyInitialized' || err.code === 23) { print('ok'); quit(0); } throw err; }"
     )
-    container_id = getattr(service.container, "id", None)
-    lock_cm: contextlib.AbstractContextManager[object] = contextlib.nullcontext()
-    if isinstance(container_id, str) and container_id:
-        lock_path = Path(tempfile.gettempdir()) / f"pytest-databases-mongo-rs-{container_id[:12]}.lock"
-        lock_cm = filelock.FileLock(str(lock_path), timeout=120.0)
-    with lock_cm:
+    with container_file_lock(
+        service.container,
+        "pytest-databases-mongo-rs-{container_id_short}.lock",
+        lock_dir=tempfile.gettempdir(),
+        timeout=120.0,
+    ):
         code, output = service.exec_js(init_script, database="admin")
         if code != 0:
             detail = output.decode(errors="replace").strip()

@@ -19,42 +19,19 @@ from pytest_databases.embedded.duckdb import (
     duckdb_service,
     provide_duckdb_service,
 )
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 requires_duckdb = pytest.mark.skipif(importlib.util.find_spec("duckdb") is None, reason="duckdb is not installed")
 
 
-def test_plugin_imports_without_duckdb(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify ``pytest_databases.embedded.duckdb`` imports and its fixtures run when ``duckdb`` is absent."""
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
-        monkeypatch.delenv(var, raising=False)
-    pytester.makepyfile("""
-import builtins
-import sys
-
-import pytest
-
-original_import = builtins.__import__
-
-def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if name == "duckdb" or name.startswith("duckdb."):
-        raise ModuleNotFoundError(name)
-    return original_import(name, globals, locals, fromlist, level)
-
-builtins.__import__ = blocked_import
-assert "pytest_databases.embedded.duckdb" not in sys.modules
-
-pytest_plugins = ["pytest_databases.embedded.duckdb"]
-
-def test_fixtures(duckdb_service, duckdb_function_service) -> None:
-    with pytest.raises(ModuleNotFoundError):
-        import duckdb
-    assert duckdb_service.db_path.name == "pytest_databases.duckdb"
-    assert duckdb_function_service.db_path.parent.is_dir()
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+def test_plugin_imports_without_duckdb(pytester: pytest.Pytester) -> None:
+    """Verify ``pytest_databases.embedded.duckdb`` imports cleanly when ``duckdb`` is absent."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.embedded.duckdb",
+        ("duckdb",),
+        expected_attrs=("DuckDBService", "provide_duckdb_service", "duckdb_service", "duckdb_function_service"),
+    )
 
 
 def test_duckdb_service_dsn(tmp_path: Path) -> None:
@@ -233,7 +210,7 @@ SESSION_ROWS = []
 
 @pytest.fixture(scope="session")
 def held_connection(duckdb_service: DuckDBService):
-    # Holds this worker's session file open for the whole session: another process opening it could not lock it.
+    \"\"\"Hold this worker's session file open for the whole session: another process opening it could not lock it.\"\"\"
     with duckdb.connect(duckdb_service.dsn) as connection:
         yield connection
 
@@ -293,7 +270,6 @@ def test_both(duckdb_service: DuckDBService, duckdb_function_service: DuckDBServ
 )
 def test_duckdb_service_live(
     pytester: pytest.Pytester,
-    monkeypatch: pytest.MonkeyPatch,
     args: tuple[str, ...],
     expected_workers: set[str | None],
 ) -> None:
@@ -302,8 +278,6 @@ def test_duckdb_service_live(
     Each worker holds its session file open for its whole session, and DuckDB lets only one process open a file, so
     the run passing (with each session file recorded by a single process) proves workers never contend for a lock.
     """
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
-        monkeypatch.delenv(var, raising=False)
     records = pytester.mkdir("records")
     pytester.makepyfile(DUCKDB_LIVE_TESTS.format(records=str(records)))
 

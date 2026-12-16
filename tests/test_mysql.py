@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -11,9 +10,11 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
+import filelock
 import pytest
 from docker.errors import APIError, NotFound
 
+from pytest_databases import helpers
 from pytest_databases._service import ContainerService
 from pytest_databases.docker import mysql as mysql_mod
 from pytest_databases.docker.mysql import exec_mysql, provide_mysql_service
@@ -296,7 +297,7 @@ def test_mysql_command_env_init_sql_and_exec_sql(monkeypatch: pytest.MonkeyPatch
     """Verify command merging, env overrides, host_port, init_sql, and MySQLService.exec_sql."""
     monkeypatch.setattr(mysql_mod, "get_xdist_worker_num", lambda: None)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(mysql_mod.run_container_init_once.__globals__["tempfile"], "tempdir", str(tmp_path))
+    monkeypatch.setattr(helpers.tempfile, "tempdir", str(tmp_path))
 
     sql_file = tmp_path / "seed.sql"
     sql_file.write_text("SET GLOBAL slow_query_log = 1;", encoding="utf-8")
@@ -434,6 +435,8 @@ def test_provide_mysql_service_serializes_concurrent_grants(
     state_lock = threading.Lock()
     active_calls = 0
     max_active_calls = 0
+    entered_first = threading.Event()
+    release_first = threading.Event()
     mock_container = MagicMock()
     mock_container.id = "mysqlcid_xdist"
 
@@ -445,7 +448,8 @@ def test_provide_mysql_service_serializes_concurrent_grants(
                 active_calls += 1
                 max_active_calls = max(max_active_calls, active_calls)
             try:
-                time.sleep(0.03)
+                entered_first.set()
+                assert release_first.wait(timeout=5.0)
             finally:
                 with state_lock:
                     active_calls -= 1
@@ -473,13 +477,20 @@ def test_provide_mysql_service_serializes_concurrent_grants(
         ):
             pass
 
+    expected_lock_path = tmp_path / "mysqlcid_xdist_db_init.lock"
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = [pool.submit(_worker, f"test_db_{idx}") for idx in range(3)]
+        try:
+            assert entered_first.wait(timeout=5.0)
+            with pytest.raises(filelock.Timeout), filelock.FileLock(str(expected_lock_path), timeout=0).acquire():
+                pass
+        finally:
+            release_first.set()
         for future in futures:
             future.result()
 
     assert max_active_calls == 1
-    assert (tmp_path / "mysqlcid_xdist_db_init.lock").is_file()
+    assert expected_lock_path.is_file()
 
 
 @pytest.mark.parametrize("failure_mode", ["grant_error", "retry_exhaustion"])

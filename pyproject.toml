@@ -207,10 +207,6 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 disable_error_code = "attr-defined"
-module = "pytest_databases.docker.bigquery"
-
-[[tool.mypy.overrides]]
-disable_error_code = "attr-defined"
 disallow_untyped_decorators = false
 module = "tests.*"
 warn_unused_ignores = false
@@ -339,6 +335,7 @@ docstring-code-line-length = 60
 "examples/*" = ["T201"]
 "scripts/**/*" = ["S404", "S607"]
 "src/pytest_databases/helpers.py" = ["S310"]
+"src/pytest_databases/docker/__init__.py" = ["S404"]
 "src/pytest_databases/docker/*" = ["S310"]
 "src/pytest_databases/embedded/*" = ["S404"]
 "tests/conftest.py" = ["pytest-fixture-autouse"]

@@ -590,17 +590,17 @@ def test_rustfs_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: p
     from contextlib import contextmanager
     from unittest.mock import MagicMock
     import pytest
-    import pytest_databases.docker.rustfs as rustfs_mod
+    import pytest_databases.helpers as helpers_mod
     from pytest_databases.types import ServiceContainer
 
     pytest_plugins = ["pytest_databases.docker.rustfs"]
 
     @pytest.fixture(autouse=True, scope="session")
     def mock_bucket():
-        orig = rustfs_mod.create_s3_bucket
-        rustfs_mod.create_s3_bucket = lambda *a, **kw: None
+        orig = helpers_mod.create_s3_bucket
+        helpers_mod.create_s3_bucket = lambda *a, **kw: None
         yield
-        rustfs_mod.create_s3_bucket = orig
+        helpers_mod.create_s3_bucket = orig
 
     @pytest.fixture(scope="session")
     def docker_service():

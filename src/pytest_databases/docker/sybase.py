@@ -14,16 +14,16 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import filelock
 import pytest
 
 from pytest_databases.helpers import (
     TRUE_VALUES,
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
-    read_init_scripts,
     run_container_init_once,
+    run_container_init_scripts,
     simple_string_hash,
     tcp_port_open,
 )
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 __all__ = (
     "DEFAULT_SYBASE_FREETDS_SECTION",
     "DEFAULT_SYBASE_IMAGE",
+    "ISQL_CANDIDATES",
     "SYBASE_DATABASE",
     "SYBASE_MAX_DB_NAME_LENGTH",
     "SYBASE_PASSWORD",
@@ -93,6 +94,15 @@ ISQL_CANDIDATES: tuple[str, ...] = (
     "isql64",
     "isql",
 )
+
+
+class _CasePreservingConfigParser(configparser.ConfigParser):
+    """ConfigParser preserving option key case for FreeTDS configuration files."""
+
+    def optionxform(self, optionstr: str) -> str:
+        """Return option names unchanged instead of lowercasing them."""
+        _ = self
+        return optionstr
 
 
 @dataclasses.dataclass
@@ -179,8 +189,7 @@ class SybaseService(ServiceContainer):
         conf_dir.mkdir(parents=True, exist_ok=True)
         conf_path = conf_dir / "freetds.conf"
 
-        parser = configparser.ConfigParser(interpolation=None, strict=False)
-        setattr(parser, "optionxform", str)
+        parser = _CasePreservingConfigParser(interpolation=None, strict=False)
         prior_env = os.environ.get("FREETDSCONF")
         if prior_env:
             prior_path = Path(prior_env)
@@ -312,12 +321,13 @@ def create_worker_database(
     Raises:
         RuntimeError: If the device or database cannot be created.
     """
-    container_id = getattr(container, "id", None)
-    lock_key = container_id[:12] if isinstance(container_id, str) and container_id else "default"
-    lock_path = Path(tempfile.gettempdir()) / f"pytest-databases-sybase-{lock_key}.lock"
     valid_name = validate_sybase_database_name(db_name)
     device = f"{valid_name[:26]}_dev"
-    with filelock.FileLock(lock_path):
+    with container_file_lock(
+        container,
+        "pytest-databases-sybase-{container_id_short}.lock",
+        lock_dir=tempfile.gettempdir(),
+    ):
         exit_code, output = exec_isql(
             container,
             "SELECT phyname FROM master.dbo.sysdevices WHERE name = 'master'",
@@ -626,20 +636,14 @@ def _finalize_sybase_database(
         create_worker_database(container, initial_db, user=user, password=password)
     if enable_monitoring:
         configure_sybase_monitoring(container, user=user, password=password, grant_to=user)
-    statements = read_init_scripts(init_sql)
-    if not statements:
-        return
-    fingerprint = simple_string_hash("\ngo\n".join(statements))
-
-    def _run() -> None:
-        for statement in statements:
-            code, output = exec_isql(container, statement, database=initial_db, user=user, password=password)
-            if code != 0:
-                detail = output.decode("utf-8", errors="replace").strip()
-                msg = f"Sybase init_sql failed on database {initial_db!r} (exit {code}): {detail}"
-                raise RuntimeError(msg)
-
-    run_container_init_once(container, f"sybase:{initial_db}", fingerprint, _run)
+    run_container_init_scripts(
+        container,
+        f"sybase:{initial_db}",
+        init_sql,
+        lambda statement: exec_isql(container, statement, database=initial_db, user=user, password=password),
+        error_prefix=f"Sybase init_sql failed on database {initial_db!r}",
+        separator="\ngo\n",
+    )
 
 
 def _resolve_sybase_database(sybase_database: str, worker_num: int | None, isolation_level: XdistIsolationLevel) -> str:

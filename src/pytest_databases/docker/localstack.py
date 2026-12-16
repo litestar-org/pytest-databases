@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from pytest_databases._service import ContainerService
 
-__all__ = [
+__all__ = (
     "LocalStackService",
     "localstack_access_key",
     "localstack_auth_token",
@@ -31,7 +31,7 @@ __all__ = [
     "localstack_services",
     "provide_localstack_service",
     "xdist_localstack_isolation_level",
-]
+)
 
 _LOCALSTACK_GATEWAY_PORT = 4566
 _DEFAULT_EMULATOR_IMAGE = "ministackorg/ministack:latest"

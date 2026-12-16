@@ -73,7 +73,7 @@ def provide_dolt_service(
     def check(_service: ServiceContainer) -> bool:
         try:
             res = _service.container.exec_run(["dolt", "sql", "-q", "SELECT 1"])
-        except (APIError, NotFound):
+        except APIError:
             return False
         return res.exit_code == 0 and tcp_port_open(_service.host, _service.port)
 

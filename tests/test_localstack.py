@@ -17,7 +17,7 @@ from pytest_databases import helpers
 from pytest_databases.docker import localstack
 from pytest_databases.docker.localstack import LocalStackService
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -71,29 +71,12 @@ def closed_port() -> int:
 
 def test_plugin_imports_without_aws_clients(pytester: pytest.Pytester) -> None:
     """Ensure the LocalStack module imports cleanly when AWS client packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"awscli", "boto3", "botocore", "localstack_client"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.localstack")
-            assert module.LocalStackService
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.localstack",
+        ("awscli", "boto3", "botocore", "localstack_client"),
+        expected_attrs=("LocalStackService", "provide_localstack_service", "localstack_service"),
+    )
 
 
 @pytest.mark.parametrize(

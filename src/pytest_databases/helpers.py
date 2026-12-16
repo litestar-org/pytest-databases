@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import email.message
 import hashlib
 import hmac
 import http.client
+import http.server
+import io
 import json
 import os
 import platform
 import re
+import shlex
 import socket
 import ssl
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -20,14 +26,13 @@ import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
-from urllib.error import URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request
 
 import filelock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 
     import pytest
 
@@ -42,36 +47,48 @@ __all__ = (
     "SIGNED_HEADERS",
     "STAGING_SUFFIX",
     "TRUE_VALUES",
+    "PostgresConnectionSupport",
     "PostgresTemplateSupport",
+    "S3ServiceSupport",
     "SQLRunner",
     "build_bucket_request",
     "build_service_url",
     "clone_database",
     "compute_fingerprint",
+    "container_file_lock",
     "create_database_from_template",
     "create_s3_bucket",
     "derive_signing_key",
     "drop_database",
     "ensure_template",
+    "env_command",
     "env_port",
+    "env_positive_int",
+    "env_str",
     "exec_output_to_bytes",
+    "first_registered_fixture",
     "get_cpu_architecture",
     "get_xdist_worker_count",
     "get_xdist_worker_id",
     "get_xdist_worker_num",
+    "has_external_fixture_override",
     "http_get_json",
     "http_get_ok",
     "http_request",
     "is_fixture_registered",
     "make_connection_string",
+    "normalize_command",
+    "raise_for_http_status",
     "read_http_handler_body",
     "read_init_scripts",
     "resolve_legacy_platform",
     "resolve_template_name",
     "run_container_init_once",
+    "run_container_init_scripts",
     "send_http_request",
     "simple_string_hash",
     "split_template_setup",
+    "start_loopback_http_proxy",
     "sweep_databases",
     "tcp_port_open",
     "unverified_ssl_context",
@@ -93,21 +110,8 @@ _RETRYABLE_HTTP_STATUS = 503
 _RETRY_INTERVAL_SECONDS = 0.25
 _LIBPQ_PLAIN_VALUE = re.compile(r"[^\s'\\]+")
 _LOCK_SCOPE_UNSAFE = re.compile(r"[^A-Za-z0-9]+")
-
-
-def _build_unverified_ssl_context() -> ssl.SSLContext:
-    """Create a TLS context that skips certificate and hostname verification."""
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
-
-
-_UNVERIFIED_SSL_CONTEXT = _build_unverified_ssl_context()
-_DIRECT_UNVERIFIED_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    urllib.request.HTTPSHandler(context=_UNVERIFIED_SSL_CONTEXT),
-)
+_UNVERIFIED_SSL_CONTEXT: ssl.SSLContext | None = None
+_DIRECT_UNVERIFIED_OPENER: urllib.request.OpenerDirector | None = None
 
 
 class _BinaryReader(Protocol):
@@ -124,17 +128,22 @@ class _ByteHasher(Protocol):
     def update(self, data: bytes, /) -> object: ...
 
 
+class _HeaderGetter(Protocol):
+    """Structural lookup protocol satisfied by ``Mapping`` and ``email.message.Message``."""
+
+    def get(self, key: str, /) -> object: ...
+
+
 class SQLRunner(Protocol):
     """Execute one SQL statement against ``database`` and return ``(exit_code, output)``."""
 
     def __call__(self, database: str, sql: str, *, tuples_only: bool = False) -> tuple[int, bytes]: ...
 
 
-class PostgresTemplateSupport:
-    """Connection string, clone, drop, and template methods shared by the PostgreSQL service dataclasses.
+class PostgresConnectionSupport:
+    """Connection string and URL properties shared by PostgreSQL service dataclasses.
 
-    Subclasses are dataclasses with ``host``, ``port``, ``user``, ``password``, and ``database`` fields and implement
-    :meth:`_run_sql`.
+    Subclasses are dataclasses with ``host``, ``port``, ``user``, ``password``, and ``database`` fields.
     """
 
     host: str
@@ -204,6 +213,14 @@ class PostgresTemplateSupport:
             query=query,
         )
 
+
+class PostgresTemplateSupport(PostgresConnectionSupport):
+    """Connection string, clone, drop, and template methods shared by the PostgreSQL service dataclasses.
+
+    Subclasses are dataclasses with ``host``, ``port``, ``user``, ``password``, and ``database`` fields and implement
+    :meth:`_run_sql`.
+    """
+
     def clone_template_database(self, target_db: str, *, source_db: str | None = None) -> str:
         """Clone ``source_db`` (defaults to ``self.database``) into ``target_db``.
 
@@ -251,8 +268,8 @@ class PostgresTemplateSupport:
         return ensure_template(
             self._run_sql,
             template_name=template_name,
-            setup_sql=_as_statements(setup_sql),
-            init_sql=_as_statements(init_sql),
+            setup_sql=self._as_statements(setup_sql),
+            init_sql=self._as_statements(init_sql),
             setup_fn=None if setup_fn is None else lambda staging: setup_fn(self._with_database(staging)),
             fingerprint_sources=fingerprint_sources,
             lock_dir=lock_dir,
@@ -304,6 +321,81 @@ class PostgresTemplateSupport:
         """
         raise NotImplementedError
 
+    @staticmethod
+    def _as_statements(setup_sql: str | Path | Sequence[str | Path] | None) -> tuple[str | Path, ...]:
+        """Normalize ``setup_sql`` into a tuple of statements and paths.
+
+        Returns:
+            The statements and paths in order.
+        """
+        if setup_sql is None:
+            return ()
+        if isinstance(setup_sql, (str, Path)):
+            return (setup_sql,)
+        return tuple(setup_sql)
+
+
+class S3ServiceSupport:
+    """Endpoint URL, client configuration, and bucket creation helpers shared by S3-compatible service dataclasses.
+
+    Subclasses are dataclasses with ``endpoint``, ``access_key``, ``secret_key``, and ``secure`` fields.
+    """
+
+    endpoint: str
+    access_key: str
+    secret_key: str
+    secure: bool
+
+    @property
+    def endpoint_url(self) -> str:
+        """S3 endpoint URL, ``https`` when ``secure`` is set.
+
+        Returns:
+            Formatted ``http://`` or ``https://`` endpoint URL.
+        """
+        scheme = "https" if self.secure else "http"
+        return f"{scheme}://{self.endpoint}"
+
+    @property
+    def fsspec_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``fsspec`` / ``s3fs`` filesystem against this service.
+
+        Returns:
+            Dictionary of ``fsspec`` / ``s3fs`` client keyword arguments.
+        """
+        endpoint_url = self.endpoint_url
+        return {
+            "endpoint_url": endpoint_url,
+            "key": self.access_key,
+            "secret": self.secret_key,
+            "use_ssl": self.secure,
+            "client_kwargs": {"endpoint_url": endpoint_url, "verify": False},
+            "config_kwargs": {"s3": {"addressing_style": "path"}},
+        }
+
+    @property
+    def obstore_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``obstore`` S3 store against this service.
+
+        Returns:
+            Dictionary of ``obstore`` S3 store keyword arguments.
+        """
+        return {
+            "aws_endpoint": self.endpoint_url,
+            "aws_access_key_id": self.access_key,
+            "aws_secret_access_key": self.secret_key,
+            "aws_virtual_hosted_style_request": False,
+            "client_options": {"allow_http": not self.secure},
+        }
+
+    def ensure_bucket(self, bucket_name: str) -> None:
+        """Create ``bucket_name`` unless it already exists.
+
+        Args:
+            bucket_name: Bucket to create.
+        """
+        create_s3_bucket(self.endpoint_url, bucket_name, access_key=self.access_key, secret_key=self.secret_key)
+
 
 def exec_output_to_bytes(output: bytes | str | Iterator[bytes] | None) -> bytes:
     """Normalize Docker ``exec_run`` output payloads into ``bytes``."""
@@ -318,7 +410,11 @@ def exec_output_to_bytes(output: bytes | str | Iterator[bytes] | None) -> bytes:
 
 def unverified_ssl_context() -> ssl.SSLContext:
     """Return a cached TLS context that skips certificate and hostname verification."""
-    return _UNVERIFIED_SSL_CONTEXT
+    context = _UNVERIFIED_SSL_CONTEXT
+    if context is None:
+        context = _build_unverified_ssl_context()
+        globals()["_UNVERIFIED_SSL_CONTEXT"] = context
+    return context
 
 
 def build_service_url(
@@ -365,6 +461,36 @@ def build_service_url(
 def is_fixture_registered(request: pytest.FixtureRequest, name: str) -> bool:
     """Return whether pytest has registered a fixture named ``name`` for the current node."""
     return bool(request.session._fixturemanager.getfixturedefs(name, request.node))
+
+
+def has_external_fixture_override(request: pytest.FixtureRequest, name: str) -> bool:
+    """Return whether ``name`` is overridden by a fixture defined outside ``pytest_databases``.
+
+    Args:
+        request: Active pytest fixture request.
+        name: Fixture name to inspect.
+
+    Returns:
+        ``True`` when the active fixture definition for ``name`` lives outside ``pytest_databases.``.
+    """
+    fixturedefs = request._fixturemanager.getfixturedefs(name, request._pyfuncitem)
+    return bool(fixturedefs and not fixturedefs[-1].func.__module__.startswith("pytest_databases."))
+
+
+def first_registered_fixture(request: pytest.FixtureRequest, candidates: Sequence[str]) -> str | None:
+    """Return the first fixture name in ``candidates`` registered for the current node.
+
+    Args:
+        request: Active pytest fixture request.
+        candidates: Ordered fixture names to check.
+
+    Returns:
+        The first registered fixture name, or ``None`` when none are registered.
+    """
+    for name in candidates:
+        if is_fixture_registered(request, name):
+            return name
+    return None
 
 
 def simple_string_hash(string_to_hash: str) -> str:
@@ -421,7 +547,7 @@ def tcp_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-def http_get_ok(url: str, *, timeout: float = 2.0) -> bool:
+def http_get_ok(url: str, *, timeout: float = 2.0, ssl_context: ssl.SSLContext | None = None) -> bool:
     """Return whether an HTTP ``GET`` of ``url`` answers with status 200.
 
     Connection errors, timeouts, HTTP error statuses, and malformed responses count as not ready. HTTP error
@@ -430,11 +556,12 @@ def http_get_ok(url: str, *, timeout: float = 2.0) -> bool:
     Args:
         url: URL to request.
         timeout: Socket timeout in seconds.
+        ssl_context: Optional TLS context for ``https://`` requests.
 
     Returns:
         True when the response status is 200, otherwise False.
     """
-    return _http_get(url, timeout=timeout) is not None
+    return _http_get(url, timeout=timeout, ssl_context=ssl_context) is not None
 
 
 def http_get_json(url: str, *, timeout: float = 2.0) -> Any | None:
@@ -473,8 +600,7 @@ def resolve_legacy_platform(request: pytest.FixtureRequest, replacement: str | N
     Returns:
         The overriding ``platform`` value, or ``default``.
     """
-    fixturedefs = request._fixturemanager.getfixturedefs("platform", request._pyfuncitem)
-    if not fixturedefs or fixturedefs[-1].func.__module__.startswith("pytest_databases."):
+    if not has_external_fixture_override(request, "platform"):
         return default
     guidance = (
         f"Override '{replacement}' instead."
@@ -519,25 +645,22 @@ def send_http_request(
         ValueError: If the target URL does not start with ``http://`` or ``https://``, or if ``data`` or
             ``headers`` are passed alongside a pre-built ``Request`` object.
     """
+    target_url = url_or_request.full_url if isinstance(url_or_request, urllib.request.Request) else url_or_request
+    if urlsplit(target_url).scheme.lower() not in {"http", "https"}:
+        msg = f"Only http:// and https:// URLs can be requested, got {target_url!r}"
+        raise ValueError(msg)
     if isinstance(url_or_request, urllib.request.Request):
         if data is not None or headers is not None:
             msg = "Cannot pass 'data' or 'headers' when 'url_or_request' is already a Request instance."
             raise ValueError(msg)
-        target_url = url_or_request.full_url
-        if urlsplit(target_url).scheme.lower() not in {"http", "https"}:
-            msg = f"Only http:// and https:// URLs can be requested, got {target_url!r}"
-            raise ValueError(msg)
         request = url_or_request
     else:
-        if urlsplit(url_or_request).scheme.lower() not in {"http", "https"}:
-            msg = f"Only http:// and https:// URLs can be requested, got {url_or_request!r}"
-            raise ValueError(msg)
         request = urllib.request.Request(url_or_request, data=data, method=method, headers=dict(headers or {}))
 
     if ssl_context is None:
         opener = _DIRECT_OPENER
-    elif ssl_context is _UNVERIFIED_SSL_CONTEXT:
-        opener = _DIRECT_UNVERIFIED_OPENER
+    elif ssl_context is unverified_ssl_context():
+        opener = _get_direct_unverified_opener()
     else:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -594,10 +717,61 @@ def http_request(
     return status, body
 
 
-class _HeaderGetter(Protocol):
-    """Structural lookup protocol satisfied by ``Mapping`` and ``email.message.Message``."""
+@contextlib.contextmanager
+def start_loopback_http_proxy(
+    server: http.server.HTTPServer,
+    *,
+    join_timeout: float = 5.0,
+) -> Generator[tuple[str, int], None, None]:
+    """Run ``server`` in a daemon thread on loopback and tear it down on context exit.
 
-    def get(self, key: str, /) -> object: ...
+    Args:
+        server: Pre-bound :class:`http.server.HTTPServer` instance.
+        join_timeout: Seconds to wait for the server thread to join after shutdown.
+
+    Yields:
+        Tuple of ``("127.0.0.1", port)`` for the bound server socket.
+    """
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield "127.0.0.1", int(server.server_address[1])
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=join_timeout)
+
+
+def raise_for_http_status(
+    url: str,
+    status: int,
+    body: bytes,
+    *,
+    headers: Mapping[str, str] | None = None,
+    ok_statuses: Collection[int] = (),
+    require_2xx: bool = False,
+) -> None:
+    """Raise :class:`urllib.error.HTTPError` when ``status`` is not accepted.
+
+    Args:
+        url: Request URL associated with the response.
+        status: HTTP status code returned by the server.
+        body: Raw response body bytes attached to the raised ``HTTPError``.
+        headers: Optional response headers attached to the raised ``HTTPError``.
+        ok_statuses: Additional status codes treated as successful.
+        require_2xx: When ``True``, accept only ``200..299`` (plus ``ok_statuses``) instead of any ``< 400`` status.
+
+    Raises:
+        urllib.error.HTTPError: If ``status`` is outside the accepted range and not in ``ok_statuses``.
+    """
+    is_ok = (200 <= status < 300) if require_2xx else (status < 400)
+    if is_ok or status in ok_statuses:
+        return
+    msg_headers = email.message.Message()
+    if headers is not None:
+        for key, value in headers.items():
+            msg_headers[key] = value
+    raise urllib.error.HTTPError(url, status, f"HTTP {status}", msg_headers, io.BytesIO(body))
 
 
 def read_http_handler_body(headers: _HeaderGetter, rfile: _BinaryReader) -> bytes:
@@ -653,6 +827,108 @@ def env_port(var_name: str) -> int | None:
     return port
 
 
+def env_positive_int(env_var: str, default: int) -> int:
+    """Return a positive integer from ``env_var``, or ``default`` when unset or empty.
+
+    Args:
+        env_var: Environment variable name to inspect.
+        default: Value returned when ``env_var`` is unset or whitespace-only.
+
+    Returns:
+        Parsed positive integer, or ``default``.
+
+    Raises:
+        ValueError: If the environment variable value is not an integer or is ``<= 0``.
+    """
+    raw_value = os.environ.get(env_var)
+    value = raw_value.strip() if raw_value is not None else ""
+    if not value:
+        return default
+    parsed = int(value)
+    if parsed <= 0:
+        msg = f"{env_var} must be a positive integer, got {parsed}."
+        raise ValueError(msg)
+    return parsed
+
+
+def env_str(env_var: str, default: str | None = None) -> str | None:
+    """Return a stripped string from ``env_var``, or ``default`` when unset or empty.
+
+    Args:
+        env_var: Environment variable name to inspect.
+        default: Value returned when ``env_var`` is unset or whitespace-only.
+
+    Returns:
+        Stripped environment value, or ``default``.
+    """
+    raw_value = os.environ.get(env_var)
+    value = raw_value.strip() if raw_value is not None else ""
+    return value or default
+
+
+def env_command(env_var: str) -> list[str] | None:
+    """Parse a shell-quoted command string from ``env_var`` via :func:`shlex.split`.
+
+    Args:
+        env_var: Environment variable name to inspect.
+
+    Returns:
+        Split command argument list, or ``None`` when ``env_var`` is unset or whitespace-only.
+    """
+    raw_value = os.environ.get(env_var)
+    value = raw_value.strip() if raw_value is not None else ""
+    if not value:
+        return None
+    return shlex.split(value)
+
+
+def normalize_command(command: str | Sequence[str] | None) -> str | list[str] | None:
+    """Normalize a command string or sequence into ``str | list[str] | None``.
+
+    Args:
+        command: Command string, argument sequence, or ``None``.
+
+    Returns:
+        ``None``, the original ``str``, or a ``list`` copy of ``command``.
+    """
+    if command is None or isinstance(command, str):
+        return command
+    return list(command)
+
+
+def container_file_lock(
+    container: object,
+    lock_name: str,
+    *,
+    lock_dir: Path | str | None = None,
+    timeout: float = 180.0,
+) -> contextlib.AbstractContextManager[object]:
+    """Return a cross-process file lock scoped to ``container`` and ``lock_name``.
+
+    When ``container`` (or ``container.id``) is not a non-empty string, returns :func:`contextlib.nullcontext`
+    without creating lock files on disk. Optional ``"{container_id}"`` and ``"{container_id_short}"``
+    placeholders inside ``lock_name`` expand to the stripped container ID and its 12-character prefix.
+
+    Args:
+        container: Container handle exposing an ``id`` attribute, or a container identifier string.
+        lock_name: Lock filename or template supporting ``{container_id}`` and ``{container_id_short}``.
+        lock_dir: Optional directory for the lock file; non-``(str, Path)`` values fall back to
+            ``tempfile.gettempdir()``.
+        timeout: Maximum seconds to wait for the lock.
+
+    Returns:
+        A :class:`filelock.FileLock` context manager or :func:`contextlib.nullcontext`.
+    """
+    raw_id = container if isinstance(container, str) else getattr(container, "id", None)
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return contextlib.nullcontext()
+    container_id = raw_id.strip()
+    resolved_name = lock_name.replace("{container_id}", container_id).replace("{container_id_short}", container_id[:12])
+    base_dir = Path(lock_dir) if isinstance(lock_dir, (str, Path)) else Path(tempfile.gettempdir())
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return filelock.FileLock(str(base_dir / resolved_name), timeout=timeout)
+
+
 def read_init_scripts(scripts: str | Path | Sequence[str | Path] | None) -> tuple[str, ...]:
     """Normalize initialization SQL/JS statements and script file paths into non-empty UTF-8 strings.
 
@@ -706,7 +982,7 @@ def run_container_init_once(
         action()
         return True
     key = simple_string_hash(f"{container_id}:{scope}:{fingerprint}")
-    base_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    base_dir = Path(lock_dir) if isinstance(lock_dir, (str, Path)) else Path(tempfile.gettempdir())
     base_dir.mkdir(parents=True, exist_ok=True)
     done_path = base_dir / f"pytest-databases-init-{key}.done"
     if done_path.exists():
@@ -718,6 +994,55 @@ def run_container_init_once(
         action()
         done_path.write_text("ok\n", encoding="utf-8")
         return True
+
+
+def run_container_init_scripts(
+    container: object,
+    scope: str,
+    scripts: str | Path | Sequence[str | Path] | None,
+    execute: Callable[[str], tuple[int, bytes]],
+    *,
+    error_prefix: str,
+    separator: str = "\n;\n",
+    fingerprint_fn: Callable[[Sequence[str]], str] | None = None,
+    lock_dir: Path | str | None = None,
+    timeout: float = 180.0,
+) -> bool:
+    """Execute initialization scripts at most once per ``(container.id, scope, fingerprint)``.
+
+    Args:
+        container: Container handle exposing an ``id`` attribute, or an external endpoint identifier string.
+        scope: Logical resource scope inside the container.
+        scripts: Single statement string, script file ``Path``, sequence of strings/paths, or ``None``.
+        execute: Callback executing one statement and returning ``(exit_code, output)``.
+        error_prefix: Prefix included in the ``RuntimeError`` message when a statement exits non-zero.
+        separator: Delimiter used when joining statements for the default fingerprint.
+        fingerprint_fn: Optional custom function computing a digest from the normalized statements.
+        lock_dir: Optional directory for lock and completion marker files.
+        timeout: Maximum seconds to wait for the cross-worker file lock.
+
+    Returns:
+        ``True`` when scripts executed during this call, ``False`` when ``scripts`` is empty or already applied.
+
+    Raises:
+        RuntimeError: If ``execute`` returns a non-zero exit code for any statement.
+    """
+    statements = read_init_scripts(scripts)
+    if not statements:
+        return False
+    fingerprint = (
+        fingerprint_fn(statements) if fingerprint_fn is not None else simple_string_hash(separator.join(statements))
+    )
+
+    def _run() -> None:
+        for statement in statements:
+            code, output = execute(statement)
+            if code != 0:
+                detail = output.decode("utf-8", errors="replace").strip()
+                msg = f"{error_prefix} (exit {code}): {detail}"
+                raise RuntimeError(msg)
+
+    return run_container_init_once(container, scope, fingerprint, _run, timeout=timeout, lock_dir=lock_dir)
 
 
 def derive_signing_key(secret_key: str, *, date_stamp: str, region: str, service: str) -> bytes:
@@ -841,7 +1166,7 @@ def create_s3_bucket(
     while True:
         try:
             status, _headers, raw_body = send_http_request(request, timeout=attempt_timeout, ssl_context=context)
-        except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             msg = f"Failed to create bucket {bucket_name!r} on {endpoint_url}: {exc}"
             raise RuntimeError(msg) from exc
         if status in {200, 204}:
@@ -1095,14 +1420,34 @@ def sweep_databases(run_sql: SQLRunner, *, prefix: str, exclude: Collection[str]
     return dropped
 
 
-def _http_get(url: str, *, timeout: float) -> bytes | None:
+def _build_unverified_ssl_context() -> ssl.SSLContext:
+    """Create a TLS context that skips certificate and hostname verification."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def _get_direct_unverified_opener() -> urllib.request.OpenerDirector:
+    """Return a cached proxy-bypassing opener using the shared unverified TLS context."""
+    opener = _DIRECT_UNVERIFIED_OPENER
+    if opener is None:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=unverified_ssl_context()),
+        )
+        globals()["_DIRECT_UNVERIFIED_OPENER"] = opener
+    return opener
+
+
+def _http_get(url: str, *, timeout: float, ssl_context: ssl.SSLContext | None = None) -> bytes | None:
     """Return the body of an HTTP ``GET`` of ``url`` when it answers with status 200, otherwise None.
 
     Raises:
         ValueError: If ``url`` is not an ``http://`` or ``https://`` URL.
     """
     try:
-        status, body = http_request(url, timeout=timeout)
+        status, body = http_request(url, timeout=timeout, ssl_context=ssl_context)
     except (OSError, http.client.HTTPException):
         return None
     return body if status == 200 else None
@@ -1121,19 +1466,6 @@ def _staging_database_name(name: str) -> str:
 def _clear_template_flag(run_sql: SQLRunner, database: str) -> None:
     """Clear ``is_template`` on ``database`` before dropping it, ignoring failures when it does not exist."""
     run_sql("postgres", f'ALTER DATABASE "{database}" WITH is_template = false;')
-
-
-def _as_statements(setup_sql: str | Path | Sequence[str | Path] | None) -> tuple[str | Path, ...]:
-    """Normalize ``setup_sql`` into a tuple of statements and paths.
-
-    Returns:
-        The statements and paths in order.
-    """
-    if setup_sql is None:
-        return ()
-    if isinstance(setup_sql, (str, Path)):
-        return (setup_sql,)
-    return tuple(setup_sql)
 
 
 def _build_template(

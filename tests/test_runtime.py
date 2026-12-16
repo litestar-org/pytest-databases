@@ -2,22 +2,45 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import http.server
 import json
 import ssl
+import tempfile
+import urllib.error
+import urllib.request
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
+import filelock
 import pytest
 from docker.errors import DockerException
 
+import pytest_databases.helpers as helpers_mod
 from pytest_databases.helpers import (
+    PostgresConnectionSupport,
     PostgresTemplateSupport,
+    S3ServiceSupport,
     build_service_url,
+    container_file_lock,
     ensure_template,
+    env_command,
     env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
+    first_registered_fixture,
     get_cpu_architecture,
+    has_external_fixture_override,
+    http_get_ok,
+    http_request,
+    normalize_command,
+    raise_for_http_status,
+    run_container_init_once,
+    run_container_init_scripts,
+    send_http_request,
+    start_loopback_http_proxy,
     tcp_port_open,
     unverified_ssl_context,
 )
@@ -479,3 +502,362 @@ def test_helpers_url_ssl_env_port_and_template_staging_fixes(
     assert staging_db.endswith("_staging")
     reset_stmts = [sql for _, sql in recorded if sql == f'ALTER DATABASE "{staging_db}" WITH is_template = false;']
     assert len(reset_stmts) == 2
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "ftp://example.com/resource",
+        "file:///etc/passwd",
+        "not-a-url",
+        "",
+    ],
+)
+def test_http_get_ok_accepts_ssl_context_and_send_http_request_rejects_bad_schemes(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+) -> None:
+    """Verify lazy unverified SSL context, ssl_context forwarding in http_get_ok, and bad URL scheme rejection."""
+    monkeypatch.setattr(helpers_mod, "_UNVERIFIED_SSL_CONTEXT", None)
+    monkeypatch.setattr(helpers_mod, "_DIRECT_UNVERIFIED_OPENER", None)
+
+    ctx = unverified_ssl_context()
+    assert ctx is unverified_ssl_context()
+    assert ctx.check_hostname is False
+    assert ctx.verify_mode == ssl.CERT_NONE
+    assert helpers_mod._UNVERIFIED_SSL_CONTEXT is ctx
+
+    seen_calls: list[tuple[str, float, ssl.SSLContext | None]] = []
+
+    def _fake_http_request(
+        url: str,
+        *,
+        method: str = "GET",
+        data: bytes | None = None,
+        headers: object = None,
+        timeout: float = 10.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> tuple[int, bytes]:
+        del method, data, headers
+        seen_calls.append((url, timeout, ssl_context))
+        return (200, b"ok") if url.endswith("/ok") else (503, b"busy")
+
+    monkeypatch.setattr(helpers_mod, "http_request", _fake_http_request)
+    assert http_get_ok("https://127.0.0.1:8443/ok", timeout=3.5, ssl_context=ctx) is True
+    assert http_get_ok("https://127.0.0.1:8443/fail", timeout=1.5, ssl_context=ctx) is False
+    assert seen_calls == [
+        ("https://127.0.0.1:8443/ok", 3.5, ctx),
+        ("https://127.0.0.1:8443/fail", 1.5, ctx),
+    ]
+
+    def _raise_oserror(*_args: object, **_kwargs: object) -> tuple[int, bytes]:
+        msg = "connection refused"
+        raise OSError(msg)
+
+    monkeypatch.setattr(helpers_mod, "http_request", _raise_oserror)
+    assert http_get_ok("https://127.0.0.1:8443/down", ssl_context=ctx) is False
+
+    fake_response = MagicMock()
+    fake_response.status = 200
+    fake_response.headers = {"X-Probe": "ok"}
+    fake_response.read.return_value = b"pong"
+    fake_response.__enter__.return_value = fake_response
+    fake_response.__exit__.return_value = False
+    fake_opener = MagicMock()
+    fake_opener.open.return_value = fake_response
+    monkeypatch.setattr(helpers_mod.urllib.request, "build_opener", MagicMock(return_value=fake_opener))
+
+    status, resp_headers, body = send_http_request("https://127.0.0.1:8443/ok", ssl_context=ctx)
+    assert (status, resp_headers, body) == (200, {"X-Probe": "ok"}, b"pong")
+    assert helpers_mod._DIRECT_UNVERIFIED_OPENER is fake_opener
+
+    with pytest.raises(ValueError, match="Only http:// and https://"):
+        send_http_request(bad_url)
+    if "://" in bad_url:
+        req = urllib.request.Request("http://example.com")
+        req.full_url = bad_url
+        with pytest.raises(ValueError, match="Only http:// and https://"):
+            send_http_request(req)
+
+
+@pytest.mark.parametrize("secure", [False, True])
+def test_s3_service_support_properties_and_ensure_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+    secure: bool,
+) -> None:
+    """Verify S3ServiceSupport mixin properties, bucket creation delegation, and PostgresConnectionSupport export."""
+    assert "S3ServiceSupport" in helpers_mod.__all__
+    assert "PostgresConnectionSupport" in helpers_mod.__all__
+
+    @dataclasses.dataclass
+    class _StubS3(S3ServiceSupport):
+        endpoint: str
+        access_key: str
+        secret_key: str
+        secure: bool
+
+    svc = _StubS3("127.0.0.1:9000", "test-access-key", "test-token-placeholder", secure)
+    expected_scheme = "https" if secure else "http"
+    expected_url = f"{expected_scheme}://127.0.0.1:9000"
+    assert svc.endpoint_url == expected_url
+    assert svc.fsspec_kwargs == {
+        "endpoint_url": expected_url,
+        "key": "test-access-key",
+        "secret": "test-token-placeholder",
+        "use_ssl": secure,
+        "client_kwargs": {"endpoint_url": expected_url, "verify": False},
+        "config_kwargs": {"s3": {"addressing_style": "path"}},
+    }
+    assert svc.obstore_kwargs == {
+        "aws_endpoint": expected_url,
+        "aws_access_key_id": "test-access-key",
+        "aws_secret_access_key": "test-token-placeholder",
+        "aws_virtual_hosted_style_request": False,
+        "client_options": {"allow_http": not secure},
+    }
+
+    bucket_calls: list[tuple[str, str, str, str]] = []
+
+    def _fake_create_bucket(endpoint_url: str, bucket_name: str, *, access_key: str, secret_key: str) -> bool:
+        bucket_calls.append((endpoint_url, bucket_name, access_key, secret_key))
+        return True
+
+    monkeypatch.setattr(helpers_mod, "create_s3_bucket", _fake_create_bucket)
+    svc.ensure_bucket("artifacts")
+    assert bucket_calls == [(expected_url, "artifacts", "test-access-key", "test-token-placeholder")]
+
+    @dataclasses.dataclass
+    class _StubConn(PostgresConnectionSupport):
+        host: str
+        port: int
+        user: str
+        password: str
+        database: str
+
+    conn = _StubConn("127.0.0.1", 5432, "pg", "test-token-placeholder", "appdb")
+    assert conn.dsn == "dbname=appdb user=pg host=127.0.0.1 port=5432 password=test-token-placeholder"
+    assert conn.uri == "postgresql://pg:test-token-placeholder@127.0.0.1:5432/appdb"
+
+
+def test_container_file_lock_and_run_container_init_scripts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify container_file_lock placeholder/mock/tempdir handling and run_container_init_scripts lifecycle."""
+    container = MagicMock(id="  abcdef1234567890fedcba  ")
+    templated_lock = container_file_lock(
+        container,
+        "svc_{container_id}_{container_id_short}.lock",
+        lock_dir=tmp_path,
+        timeout=5.0,
+    )
+    assert isinstance(templated_lock, filelock.FileLock)
+    with templated_lock:
+        assert (tmp_path / "svc_abcdef1234567890fedcba_abcdef123456.lock").exists()
+
+    literal_lock = container_file_lock("raw_container_id", "literal.lock", lock_dir=tmp_path)
+    assert isinstance(literal_lock, filelock.FileLock)
+    with literal_lock:
+        assert (tmp_path / "literal.lock").exists()
+
+    fallback_dir = tmp_path / "fallback_tmp"
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fallback_dir))
+    mock_lock = container_file_lock("cid1234567890123", "guard.lock", lock_dir=MagicMock())
+    assert isinstance(mock_lock, filelock.FileLock)
+    assert mock_lock.lock_file == str(fallback_dir / "guard.lock")
+
+    for invalid_container in (MagicMock(), MagicMock(id=None), MagicMock(id="   "), object(), ""):
+        null_cm = container_file_lock(invalid_container, "{container_id}.lock", lock_dir=tmp_path / "unused")
+        assert isinstance(null_cm, contextlib.nullcontext)
+    assert not (tmp_path / "unused").exists()
+
+    init_once_calls = 0
+
+    def _init_action() -> None:
+        nonlocal init_once_calls
+        init_once_calls += 1
+
+    assert run_container_init_once("cid123", "scope", "fp1", _init_action, lock_dir=MagicMock()) is True
+    assert init_once_calls == 1
+    assert len(list(fallback_dir.glob("pytest-databases-init-*.done"))) == 1
+
+    assert (
+        run_container_init_scripts(
+            container,
+            "db:empty",
+            None,
+            lambda _sql: (0, b""),
+            error_prefix="Init failed",
+            lock_dir=tmp_path,
+        )
+        is False
+    )
+
+    executed_fail: list[str] = []
+
+    def _failing_exec(stmt: str) -> tuple[int, bytes]:
+        executed_fail.append(stmt)
+        if "FAIL" in stmt:
+            return 2, b"syntax error"
+        return 0, b""
+
+    with pytest.raises(RuntimeError, match=r"SQL init failed \(exit 2\): syntax error"):
+        run_container_init_scripts(
+            container,
+            "db:fail",
+            ["SELECT 1", "FAIL NOW"],
+            _failing_exec,
+            error_prefix="SQL init failed",
+            lock_dir=tmp_path / "fail_locks",
+        )
+    assert executed_fail == ["SELECT 1", "FAIL NOW"]
+    assert list((tmp_path / "fail_locks").glob("*.done")) == []
+
+    executed_ok: list[str] = []
+    seen_sep_inputs: list[tuple[str, ...]] = []
+    script_file = tmp_path / "seed.sql"
+    script_file.write_text("INSERT INTO t VALUES (1);", encoding="utf-8")
+
+    def _fingerprint(stmts: object) -> str:
+        items = tuple(str(item) for item in stmts) if isinstance(stmts, (list, tuple)) else ()
+        seen_sep_inputs.append(items)
+        return "custom-fp-01"
+
+    def _ok_exec(stmt: str) -> tuple[int, bytes]:
+        executed_ok.append(stmt)
+        return 0, b"ok"
+
+    assert (
+        run_container_init_scripts(
+            container,
+            "db:ok",
+            ["CREATE TABLE t (id INT);", script_file],
+            _ok_exec,
+            error_prefix="SQL init failed",
+            separator="\n--\n",
+            fingerprint_fn=_fingerprint,
+            lock_dir=tmp_path / "ok_locks",
+        )
+        is True
+    )
+    assert (
+        run_container_init_scripts(
+            container,
+            "db:ok",
+            ["CREATE TABLE t (id INT);", script_file],
+            _ok_exec,
+            error_prefix="SQL init failed",
+            separator="\n--\n",
+            fingerprint_fn=_fingerprint,
+            lock_dir=tmp_path / "ok_locks",
+        )
+        is False
+    )
+    assert executed_ok == ["CREATE TABLE t (id INT);", "INSERT INTO t VALUES (1);"]
+    assert len(seen_sep_inputs) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "ok_statuses", "require_2xx", "should_raise"),
+    [
+        (200, (), False, False),
+        (302, (), False, False),
+        (302, (), True, True),
+        (204, (), True, False),
+        (409, (409,), True, False),
+        (404, (409,), False, True),
+    ],
+)
+def test_start_loopback_http_proxy_and_raise_for_http_status(
+    status: int,
+    ok_statuses: tuple[int, ...],
+    require_2xx: bool,
+    should_raise: bool,
+) -> None:
+    """Verify start_loopback_http_proxy bind/teardown and raise_for_http_status status/header/body rules."""
+
+    class _PingHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"pong"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _PingHandler)
+    with start_loopback_http_proxy(server) as (host, port):
+        assert host == "127.0.0.1"
+        assert port > 0
+        assert http_request(f"http://{host}:{port}/ping", timeout=2.0) == (200, b"pong")
+    assert tcp_port_open(host, port, timeout=0.2) is False
+
+    url = "http://127.0.0.1:8080/items"
+    headers = {"X-Test": "1"}
+    body = b'{"error":"detail"}'
+    if should_raise:
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            raise_for_http_status(url, status, body, headers=headers, ok_statuses=ok_statuses, require_2xx=require_2xx)
+        err = exc_info.value
+        try:
+            assert err.code == status
+            assert err.headers["X-Test"] == "1"
+            assert err.read() == body
+        finally:
+            err.close()
+    else:
+        raise_for_http_status(url, status, body, headers=headers, ok_statuses=ok_statuses, require_2xx=require_2xx)
+
+
+@pytest.mark.parametrize(
+    ("raw_int", "expected_int"),
+    [
+        (None, 7),
+        ("   ", 7),
+        (" 42 ", 42),
+    ],
+)
+def test_fixture_and_env_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    raw_int: str | None,
+    expected_int: int,
+) -> None:
+    """Verify fixture lookup helpers and env/command normalization utilities."""
+    assert has_external_fixture_override(request, "docker_service") is False
+    assert has_external_fixture_override(request, "nonexistent_fixture_xyz") is False
+    assert has_external_fixture_override(request, "tmp_path") is True
+    assert first_registered_fixture(request, ["missing_fixture_1", "docker_service", "tmp_path"]) == "docker_service"
+    assert first_registered_fixture(request, ["missing_fixture_1", "missing_fixture_2"]) is None
+
+    if raw_int is None:
+        monkeypatch.delenv("TEST_POS_INT", raising=False)
+    else:
+        monkeypatch.setenv("TEST_POS_INT", raw_int)
+    assert env_positive_int("TEST_POS_INT", 7) == expected_int
+
+    for invalid_int in ("0", "-3", "not-an-int"):
+        monkeypatch.setenv("TEST_POS_INT", invalid_int)
+        with pytest.raises(ValueError):
+            env_positive_int("TEST_POS_INT", 7)
+
+    monkeypatch.delenv("TEST_ENV_STR", raising=False)
+    assert env_str("TEST_ENV_STR") is None
+    assert env_str("TEST_ENV_STR", "fallback") == "fallback"
+    monkeypatch.setenv("TEST_ENV_STR", "   ")
+    assert env_str("TEST_ENV_STR", "fallback") == "fallback"
+    monkeypatch.setenv("TEST_ENV_STR", "  value-1  ")
+    assert env_str("TEST_ENV_STR", "fallback") == "value-1"
+
+    monkeypatch.delenv("TEST_ENV_CMD", raising=False)
+    assert env_command("TEST_ENV_CMD") is None
+    monkeypatch.setenv("TEST_ENV_CMD", "   ")
+    assert env_command("TEST_ENV_CMD") is None
+    monkeypatch.setenv("TEST_ENV_CMD", '  --flag "hello world" -n 2  ')
+    assert env_command("TEST_ENV_CMD") == ["--flag", "hello world", "-n", "2"]
+
+    assert normalize_command(None) is None
+    assert normalize_command("echo hi") == "echo hi"
+    assert normalize_command(("echo", "hi")) == ["echo", "hi"]

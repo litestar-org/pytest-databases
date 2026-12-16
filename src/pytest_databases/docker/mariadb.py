@@ -7,31 +7,30 @@ import os
 import shlex
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import (
     build_service_url,
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
-    read_init_scripts,
-    run_container_init_once,
-    simple_string_hash,
+    run_container_init_scripts,
     tcp_port_open,
 )
-from pytest_databases.types import ServiceContainer, XdistIsolationLevel
+from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
+    from pathlib import Path
 
     from docker.models.containers import Container
 
     from pytest_databases._service import DockerService
+    from pytest_databases.types import XdistIsolationLevel
 
 _DB_INIT_LOCK_TIMEOUT: float = 180.0
 
@@ -160,7 +159,7 @@ def exec_mariadb(
     env = {"MYSQL_PWD": password} if password else None
     try:
         result = container.exec_run(cmd, environment=env)
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     code = result.exit_code if result.exit_code is not None else -1
     return code, exec_output_to_bytes(result.output)
@@ -236,7 +235,6 @@ def provide_mariadb_service(
         host_port=host_port,
         tmpfs=tmpfs,
     ) as service:
-        lock_path = _resolve_db_init_lock_path(docker_service, service.container)
         _provision_mariadb_database(
             service.container,
             fixture_name=resolved_name,
@@ -244,7 +242,7 @@ def provide_mariadb_service(
             user=effective_user,
             password=effective_password,
             root_password=effective_root_password,
-            lock_path=lock_path,
+            lock_dir=docker_service.temp_dir,
         )
         _apply_mariadb_init_sql(
             service.container,
@@ -309,6 +307,36 @@ def mariadb_image() -> str:
 def mariadb_port() -> int | None:
     """Return an optional pinned host port for MariaDB containers from ``MARIADB_PORT``."""
     return env_port("MARIADB_PORT")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mariadb_service(
+    docker_service: DockerService,
+    xdist_mariadb_isolation_level: XdistIsolationLevel,
+    mariadb_image: str,
+    mariadb_user: str,
+    mariadb_password: str,
+    mariadb_root_password: str,
+    mariadb_database: str,
+    mariadb_port: int | None,
+) -> Generator[MariaDBService, None, None]:
+    """Provide the default MariaDB container service.
+
+    Yields:
+        Active :class:`MariaDBService` instance.
+    """
+    with provide_mariadb_service(
+        docker_service=docker_service,
+        image=mariadb_image,
+        name="mariadb",
+        isolation_level=xdist_mariadb_isolation_level,
+        user=mariadb_user,
+        password=mariadb_password,
+        root_password=mariadb_root_password,
+        database=mariadb_database,
+        host_port=mariadb_port,
+    ) as service:
+        yield service
 
 
 def _make_mariadb_service_fixture(fixture_name: str, image: str, name: str, doc: str) -> Any:
@@ -381,36 +409,6 @@ mariadb_130_service = _make_mariadb_service_fixture(
 )
 
 
-@pytest.fixture(autouse=False, scope="session")
-def mariadb_service(
-    docker_service: DockerService,
-    xdist_mariadb_isolation_level: XdistIsolationLevel,
-    mariadb_image: str,
-    mariadb_user: str,
-    mariadb_password: str,
-    mariadb_root_password: str,
-    mariadb_database: str,
-    mariadb_port: int | None,
-) -> Generator[MariaDBService, None, None]:
-    """Provide the default MariaDB container service.
-
-    Yields:
-        Active :class:`MariaDBService` instance.
-    """
-    with provide_mariadb_service(
-        docker_service=docker_service,
-        image=mariadb_image,
-        name="mariadb",
-        isolation_level=xdist_mariadb_isolation_level,
-        user=mariadb_user,
-        password=mariadb_password,
-        root_password=mariadb_root_password,
-        database=mariadb_database,
-        host_port=mariadb_port,
-    ) as service:
-        yield service
-
-
 def _validate_mariadb_identifier(name: str) -> str:
     """Validate that ``name`` fits MariaDB's 64-character identifier rules without NUL or control bytes."""
     if not name or len(name) > 64 or any(ord(ch) < 32 for ch in name):
@@ -475,16 +473,6 @@ def _build_mariadb_env(
     return container_env
 
 
-def _resolve_db_init_lock_path(docker_service: DockerService, container: Container) -> Path | None:
-    """Resolve the cross-worker lock file path for container database initialization."""
-    container_id = getattr(container, "id", None)
-    if not isinstance(container_id, str) or not container_id.strip():
-        return None
-    temp_dir = Path(docker_service.temp_dir)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    return temp_dir / f"{container_id.strip()}_db_init.lock"
-
-
 def _provision_mariadb_database(
     container: Container,
     *,
@@ -493,7 +481,7 @@ def _provision_mariadb_database(
     user: str,
     password: str,
     root_password: str,
-    lock_path: Path | None = None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Ensure ``db_name`` exists and ``user`` has global privileges and verified login access."""
     quoted_db = _quote_mariadb_identifier(db_name)
@@ -504,13 +492,13 @@ def _provision_mariadb_database(
             "FLUSH PRIVILEGES",
         ))
     setup_sql = "; ".join(setup_parts) + ";"
-    lock_context: contextlib.AbstractContextManager[object] = (
-        filelock.FileLock(str(lock_path), timeout=_DB_INIT_LOCK_TIMEOUT)
-        if lock_path is not None
-        else contextlib.nullcontext()
-    )
     last_err = b""
-    with lock_context:
+    with container_file_lock(
+        container,
+        "{container_id}_db_init.lock",
+        lock_dir=lock_dir,
+        timeout=_DB_INIT_LOCK_TIMEOUT,
+    ):
         for attempt in range(15):
             setup_code, setup_out = exec_mariadb(container, setup_sql, user="root", password=root_password, batch=False)
             if setup_code == 0:
@@ -536,27 +524,21 @@ def _apply_mariadb_init_sql(
     db_name: str,
     root_password: str,
     init_sql: str | Path | Sequence[str | Path] | None,
-    lock_dir: Path | None = None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Execute ``init_sql`` statements once per ``(container, db_name)`` as ``root``."""
-    statements = read_init_scripts(init_sql)
-    if not statements:
-        return
-    fingerprint = simple_string_hash("\n;\n".join(statements))
-
-    def _run() -> None:
-        for statement in statements:
-            code, output = exec_mariadb(
-                container,
-                statement,
-                user="root",
-                password=root_password,
-                database=db_name,
-                batch=False,
-            )
-            if code != 0:
-                detail = output.decode(errors="replace").strip()
-                msg = f"MariaDB init_sql failed on database {db_name!r} (exit {code}): {detail}"
-                raise RuntimeError(msg)
-
-    run_container_init_once(container, f"mariadb:{db_name}", fingerprint, _run, lock_dir=lock_dir)
+    run_container_init_scripts(
+        container,
+        f"mariadb:{db_name}",
+        init_sql,
+        lambda statement: exec_mariadb(
+            container,
+            statement,
+            user="root",
+            password=root_password,
+            database=db_name,
+            batch=False,
+        ),
+        error_prefix=f"MariaDB init_sql failed on database {db_name!r}",
+        lock_dir=lock_dir,
+    )
