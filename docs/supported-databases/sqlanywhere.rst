@@ -1,7 +1,7 @@
 SAP SQL Anywhere
 ================
 
-Integration with `SAP SQL Anywhere <https://www.sap.com/products/technology-platform/sql-anywhere.html>`_.
+Container fixtures for `SAP SQL Anywhere <https://www.sap.com/products/technology-platform/sql-anywhere.html>`_.
 
 Installation
 ------------
@@ -10,9 +10,10 @@ Installation
 
    pip install pytest-databases
 
-Install ``sqlanydb`` if your tests connect from the host. The fixture checks readiness with a TCP probe and the
-``dbisqlc`` client inside the container, so no driver is needed to start it. ``sqlanydb`` also needs SAP's native
-client libraries; the ``sqlanywhere_client_libs`` fixture copies them out of the running container.
+Install ``sqlanydb`` if your tests connect from the host. Readiness uses a TCP probe
+and the container's ``dbisqlc`` client, so no driver is needed to start the service.
+The ``sqlanywhere_client_libs`` fixture extracts SAP's native client libraries from the
+container for ``sqlanydb``.
 
 Usage Example
 -------------
@@ -45,31 +46,27 @@ Usage Example
 Parallel Execution
 ------------------
 
-Only ``server`` isolation is supported, and it is the default: every ``pytest-xdist`` worker starts its own container
-(``sqlanywhere_<worker>``). The default image serves one database file and cannot create a database per worker, so
-``xdist_sqlanywhere_isolation_level`` returning ``database`` raises ``ValueError``.
+Only ``server`` isolation is supported. Each ``pytest-xdist`` worker starts its own
+container (``sqlanywhere_<worker>``). Returning ``database`` from
+``xdist_sqlanywhere_isolation_level`` raises ``ValueError`` because the default image
+serves one database file.
 
-The default image always serves the ``demo`` database on the ``demo`` server as ``dba`` / ``sql``. Overriding
-``sqlanywhere_user``, ``sqlanywhere_password``, ``sqlanywhere_database`` or ``sqlanywhere_server`` only changes how the
-fixture connects, so use an image that matches the new values.
+The default image serves the ``demo`` database on server ``demo`` as ``dba`` / ``sql``.
+Overriding the credential or database fixtures changes only how the fixture connects.
+Use an image that matches those values.
 
 Available Fixtures
 ------------------
 
-* ``sqlanywhere_image``: Docker image tag for SAP SQL Anywhere (default: ``jaschweder/sybase:latest``, env
-  ``SQLANYWHERE_IMAGE``).
-* ``sqlanywhere_user``: Login user for the SQL Anywhere instance (default: ``dba``, env ``SQLANYWHERE_USER``).
-* ``sqlanywhere_password``: Login password for the SQL Anywhere instance (default: ``sql``, env
-  ``SQLANYWHERE_PASSWORD``).
-* ``sqlanywhere_database``: Database to connect to (default: ``demo``, env ``SQLANYWHERE_DATABASE``).
-* ``sqlanywhere_server``: Database server / engine name (default: ``demo``, env ``SQLANYWHERE_SERVER``).
-* ``sqlanywhere_startup_timeout``: Timeout in seconds for container startup (default: ``60``, env
-  ``SQLANYWHERE_STARTUP_TIMEOUT``).
+* ``sqlanywhere_image``: Docker image tag (default ``jaschweder/sybase:latest``, env ``SQLANYWHERE_IMAGE``).
+* ``sqlanywhere_user``: Login user (default ``dba``, env ``SQLANYWHERE_USER``).
+* ``sqlanywhere_password``: Login password (default ``sql``, env ``SQLANYWHERE_PASSWORD``).
+* ``sqlanywhere_database``: Database name (default ``demo``, env ``SQLANYWHERE_DATABASE``).
+* ``sqlanywhere_server``: Server or engine name (default ``demo``, env ``SQLANYWHERE_SERVER``).
+* ``sqlanywhere_startup_timeout``: Startup timeout in seconds (default ``60``, env ``SQLANYWHERE_STARTUP_TIMEOUT``).
 * ``xdist_sqlanywhere_isolation_level``: Worker isolation mode (default and only supported value: ``server``).
-* ``sqlanywhere_service``: Provides a running SAP SQL Anywhere service container.
-* ``sqlanywhere_client_libs``: Copies the native client libraries (``lib64`` and ``res``) out of the container,
-  preloads them, and sets ``SQLANY16`` and ``SQLANY_API_DLL`` for the rest of the session. The previous values are
-  restored when the session ends.
+* ``sqlanywhere_service``: Yields a :class:`~pytest_databases.docker.sqlanywhere.SQLAnywhereService` container.
+* ``sqlanywhere_client_libs``: Extracts ``lib64`` and ``res`` from the container, preloads them, and sets ``SQLANY16`` and ``SQLANY_API_DLL``. Restores both variables at session end.
 
 Service API
 -----------

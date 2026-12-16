@@ -18,7 +18,7 @@ Load provider plugins statically with ``pytest_plugins`` in your top-level ``con
 Subdirectory ``conftest.py``
 ----------------------------
 
-To avoid loading Docker provider modules during unit tests, register plugins inside ``tests/integration/conftest.py`` using :func:`pytest_databases.register_plugins`:
+To skip Docker provider modules during unit tests, register plugins in ``tests/integration/conftest.py`` with :func:`pytest_databases.register_plugins <pytest_databases._service.register_plugins>`:
 
 .. code-block:: python
 

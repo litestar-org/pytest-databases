@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,19 +11,30 @@ from docker.errors import APIError
 
 from pytest_databases.docker import mssql
 from pytest_databases.docker.mssql import (
+    DEFAULT_MSSQL_STARTUP_TIMEOUT,
     MSSQLService,
     _prepare_database,
     exec_sqlcmd,
     mssql_2022_image,
+    mssql_2022_service,
     mssql_2025_image,
+    mssql_2025_service,
+    mssql_command,
+    mssql_env,
+    mssql_init_sql,
+    mssql_mem_limit,
+    mssql_platform,
     mssql_service,
+    mssql_shm_size,
+    mssql_startup_timeout,
+    mssql_tmpfs,
     provide_mssql_service,
 )
 from pytest_databases.types import ServiceContainer
 from tests.conftest import PLATFORM_PROCESSOR, assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping, Sequence
     from pathlib import Path
 
     from pytest_databases.types import XdistIsolationLevel
@@ -91,6 +102,14 @@ def test_mssql_service_reuses_2022_container_for_default_image(
         "sa",
         "secret",
         "db",
+        None,
+        DEFAULT_MSSQL_STARTUP_TIMEOUT,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
         None,
     )
 
@@ -305,14 +324,28 @@ def test_provide_mssql_service_and_prepare_database_branches(
         )
 
 
-def test_mssql_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_mssql_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise all MSSQL session fixtures in-process with a mocked provide_mssql_service."""
+    for env_var in (
+        "MSSQL_IMAGE",
+        "MSSQL_VERSION",
+        "MSSQL_USER",
+        "MSSQL_PASSWORD",
+        "MSSQL_DATABASE",
+        "MSSQL_PORT",
+        "MSSQL_STARTUP_TIMEOUT",
+        "MSSQL_SHM_SIZE",
+        "MSSQL_MEM_LIMIT",
+        "MSSQL_COMMAND",
+        "MSSQL_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
     import pytest
     from pytest_databases.docker import mssql as mssql_mod
-    from pytest_databases.docker.mssql import MSSQLService
+    from pytest_databases.docker.mssql import DEFAULT_MSSQL_STARTUP_TIMEOUT, MSSQLService
 
     pytest_plugins = ["pytest_databases.docker.mssql"]
 
@@ -332,12 +365,25 @@ def test_mssql_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
         )
 
     def test_all(request):
+        none_by_default = {
+            "mssql_port",
+            "mssql_shm_size",
+            "mssql_mem_limit",
+            "mssql_tmpfs",
+            "mssql_env",
+            "mssql_command",
+            "mssql_platform",
+            "mssql_init_sql",
+        }
+        assert DEFAULT_MSSQL_STARTUP_TIMEOUT == 180
         with patch.object(mssql_mod, "provide_mssql_service", _fake_provide):
             for name in mssql_mod.__all__:
                 if name.isupper() or name in {"MSSQLService", "ensure_mssql_login", "provide_mssql_service", "exec_sqlcmd"}:
                     continue
                 val = request.getfixturevalue(name)
-                if name == "mssql_port":
+                if name == "mssql_startup_timeout":
+                    assert val == 180
+                elif name in none_by_default:
                     assert val is None
                 else:
                     assert val is not None
@@ -571,3 +617,196 @@ def test_mssql_propagates_session_lock_dir(monkeypatch: pytest.MonkeyPatch, tmp_
 
     assert (tmp_path / "pytest-databases-mssql-mssqlcid1234.lock").exists()
     assert len(list(tmp_path.glob("pytest-databases-init-*.done"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("fixture_fn", "env_var", "env_value", "expected"),
+    [
+        (mssql_startup_timeout, "MSSQL_STARTUP_TIMEOUT", None, 180),
+        (mssql_startup_timeout, "MSSQL_STARTUP_TIMEOUT", "  ", 180),
+        (mssql_startup_timeout, "MSSQL_STARTUP_TIMEOUT", " 240 ", 240),
+        (mssql_startup_timeout, "MSSQL_STARTUP_TIMEOUT", "0", ValueError),
+        (mssql_startup_timeout, "MSSQL_STARTUP_TIMEOUT", "-5", ValueError),
+        (mssql_startup_timeout, "MSSQL_STARTUP_TIMEOUT", "invalid", ValueError),
+        (mssql_shm_size, "MSSQL_SHM_SIZE", None, None),
+        (mssql_shm_size, "MSSQL_SHM_SIZE", " 512m ", "512m"),
+        (mssql_mem_limit, "MSSQL_MEM_LIMIT", None, None),
+        (mssql_mem_limit, "MSSQL_MEM_LIMIT", " 4g ", "4g"),
+        (mssql_platform, "MSSQL_PLATFORM", None, None),
+        (mssql_platform, "MSSQL_PLATFORM", " linux/amd64 ", "linux/amd64"),
+        (mssql_command, "MSSQL_COMMAND", None, None),
+        (mssql_command, "MSSQL_COMMAND", "   ", None),
+        (
+            mssql_command,
+            "MSSQL_COMMAND",
+            '/opt/mssql/bin/sqlservr --accept-eula "y"',
+            ["/opt/mssql/bin/sqlservr", "--accept-eula", "y"],
+        ),
+    ],
+)
+def test_mssql_tuning_env_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_fn: object,
+    env_var: str,
+    env_value: str | None,
+    expected: object,
+) -> None:
+    """Verify MSSQL tuning fixtures parse environment variables and validate timeout values."""
+    if env_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, env_value)
+    fn = unwrap_fixture(fixture_fn)
+    if expected is ValueError:
+        with pytest.raises(ValueError):
+            fn()
+    else:
+        assert fn() == expected
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1, True, False, "180", 1.5])
+def test_provide_mssql_service_rejects_invalid_timeout(bad_timeout: object) -> None:
+    """Verify provide_mssql_service validates timeout as a positive non-bool int before starting."""
+    mock_docker = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_mssql_service(
+            docker_service=mock_docker,
+            xdist_mssql_isolation_level="database",
+            image="mcr.microsoft.com/mssql/server:2022-latest",
+            name="mssql",
+            mssql_user="sa",
+            mssql_password="Secret-password1",
+            mssql_database="db",
+            timeout=cast("int", bad_timeout),
+        ),
+    ):
+        pass
+    mock_docker.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("service_fixture", "expected_name"),
+    [
+        ("mssql_2022_service", "mssql-2022"),
+        ("mssql_2025_service", "mssql-2025"),
+        ("mssql_service", "mssql-2022"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("command_value", "expected_command"),
+    [
+        (("/opt/mssql/bin/sqlservr", "--flag"), ["/opt/mssql/bin/sqlservr", "--flag"]),
+        ("/opt/mssql/bin/sqlservr", "/opt/mssql/bin/sqlservr"),
+        (None, None),
+    ],
+)
+def test_mssql_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    service_fixture: str,
+    expected_name: str,
+    command_value: str | Sequence[str] | None,
+    expected_command: str | list[str] | None,
+) -> None:
+    """Verify MSSQL service fixtures forward tuning, platform, command, env, and init_sql options."""
+    monkeypatch.setattr(mssql, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mssql, "tcp_port_open", lambda _h, _p: True)
+    monkeypatch.setattr(mssql, "_SQLCMD_CACHE", {})
+
+    mock_container = MagicMock()
+    mock_container.id = "mssqlcid_tuning_1"
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker = MagicMock()
+    mock_docker.temp_dir = tmp_path
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=1433,
+        container=mock_container,
+    )
+
+    assert unwrap_fixture(mssql_tmpfs)() is None
+    assert unwrap_fixture(mssql_env)() is None
+    assert unwrap_fixture(mssql_init_sql)() is None
+
+    env_override: Mapping[str, str] = {"MSSQL_AGENT_ENABLED": "true", "MSSQL_SA_PASSWORD": "Override-Password1"}
+    tmpfs_override = {"/var/opt/mssql/tmp": "size=64m"}
+    init_sql_override = ("SELECT 1;",)
+
+    if service_fixture == "mssql_2022_service":
+        gen = unwrap_fixture(mssql_2022_service)(
+            docker_service=mock_docker,
+            xdist_mssql_isolation_level="database",
+            mssql_2022_image="mcr.microsoft.com/mssql/server:2022-latest",
+            mssql_user="sa",
+            mssql_password="Secret-password1",
+            mssql_database="appdb",
+            mssql_port=11433,
+            mssql_startup_timeout=240,
+            mssql_shm_size="512m",
+            mssql_mem_limit="4g",
+            mssql_tmpfs=tmpfs_override,
+            mssql_env=env_override,
+            mssql_command=command_value,
+            mssql_platform="linux/amd64",
+            mssql_init_sql=init_sql_override,
+        )
+    elif service_fixture == "mssql_2025_service":
+        gen = unwrap_fixture(mssql_2025_service)(
+            docker_service=mock_docker,
+            xdist_mssql_isolation_level="database",
+            mssql_2025_image="mcr.microsoft.com/mssql/server:2025-latest",
+            mssql_user="sa",
+            mssql_password="Secret-password1",
+            mssql_database="appdb",
+            mssql_port=11433,
+            mssql_startup_timeout=240,
+            mssql_shm_size="512m",
+            mssql_mem_limit="4g",
+            mssql_tmpfs=tmpfs_override,
+            mssql_env=env_override,
+            mssql_command=command_value,
+            mssql_platform="linux/amd64",
+            mssql_init_sql=init_sql_override,
+        )
+    else:
+        gen = unwrap_fixture(mssql_service)(
+            docker_service=mock_docker,
+            xdist_mssql_isolation_level="database",
+            mssql_image="mcr.microsoft.com/mssql/server:2022-latest",
+            mssql_2022_image="mcr.microsoft.com/mssql/server:2022-latest",
+            mssql_user="sa",
+            mssql_password="Secret-password1",
+            mssql_database="appdb",
+            mssql_port=11433,
+            mssql_startup_timeout=240,
+            mssql_shm_size="512m",
+            mssql_mem_limit="4g",
+            mssql_tmpfs=tmpfs_override,
+            mssql_env=env_override,
+            mssql_command=command_value,
+            mssql_platform="linux/amd64",
+            mssql_init_sql=init_sql_override,
+        )
+
+    service = next(gen)
+    assert isinstance(service, MSSQLService)
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["name"] == expected_name
+    assert run_kwargs["host_port"] == 11433
+    assert run_kwargs["timeout"] == 240
+    assert run_kwargs["shm_size"] == "512m"
+    assert run_kwargs["mem_limit"] == "4g"
+    assert run_kwargs["tmpfs"] == tmpfs_override
+    assert run_kwargs["command"] == expected_command
+    assert run_kwargs["platform"] == "linux/amd64"
+    assert type(run_kwargs["env"]) is dict
+    assert run_kwargs["env"]["MSSQL_AGENT_ENABLED"] == "true"
+    assert run_kwargs["env"]["MSSQL_SA_PASSWORD"] == "Override-Password1"
+    exec_envs = [call.kwargs.get("environment") for call in mock_container.exec_run.call_args_list]
+    assert any(env == {"SQLCMDPASSWORD": "Override-Password1"} for env in exec_envs)
+    init_cmds = [call.args[0][-1] for call in mock_container.exec_run.call_args_list]
+    assert "SELECT 1;" in init_cmds

@@ -1,4 +1,4 @@
 Next Steps
 ==========
 
-*   Browse the :doc:`../supported-databases/index` section for specifics on each supported database.
+*   Browse :doc:`../supported-databases/index` for fixtures, defaults, and examples for each provider.

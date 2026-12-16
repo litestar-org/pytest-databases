@@ -1,9 +1,9 @@
 Snowflake (Embucket)
 ====================
 
-Integration with `Embucket <https://github.com/embucket/embucket>`_, a Snowflake-compatible SQL and Apache Iceberg
-engine (default image ``embucket/embucket:0.2.2``, HTTP port ``3000``). The fixture is clientless: readiness, login,
-and SQL execution use Python's standard library, so ``snowflake-connector-python`` is not required.
+Container fixtures for `Embucket <https://github.com/embucket/embucket>`_, a Snowflake-compatible SQL and Apache Iceberg
+engine. The default image is ``embucket/embucket:0.2.2`` on HTTP port ``3000``. Readiness checks, login, and SQL
+queries use the Python standard library, so ``snowflake-connector-python`` is not required.
 
 Installation
 ------------
@@ -12,16 +12,14 @@ Installation
 
    pip install pytest-databases
 
-Install ``snowflake-connector-python`` in your project if your application connects with the official Snowflake
-Python connector.
+Install ``snowflake-connector-python`` separately if your app uses the Snowflake Python connector.
 
 Usage Example
 -------------
 
-Embucket always requires a login. ``SnowflakeService.query()`` logs in through ``/session/v1/login-request`` as
-``snowflake_user`` / ``snowflake_password`` on first use, caches the session token, and runs SQL through
-``/queries/v1/query-request`` with ``snowflake_database`` and ``snowflake_schema`` as the session's current database
-and schema. ``SnowflakeService.connection_kwargs`` provides parameters for ``snowflake.connector.connect``:
+Embucket requires a login. ``SnowflakeService.query()`` logs in through ``/session/v1/login-request`` on first use and
+caches the token. It sends SQL to ``/queries/v1/query-request`` using ``snowflake_database`` and ``snowflake_schema``.
+Pass ``SnowflakeService.connection_kwargs`` to ``snowflake.connector.connect``:
 
 .. code-block:: python
 
@@ -36,39 +34,55 @@ and schema. ``SnowflakeService.connection_kwargs`` provides parameters for ``sno
        assert response["data"]["rowset"] == [["1"]]
        assert snowflake_service.connection_kwargs["protocol"] == "http"
 
-``query()`` raises ``RuntimeError`` with the emulator's message when a statement fails. By default,
-``snowflake_wire_compat`` (``SNOWFLAKE_WIRE_COMPAT``, default ``True``) runs a loopback REST v1 compatibility proxy in
-front of Embucket that decompresses ``Content-Encoding: gzip`` request payloads, substitutes positional ``?``
-``bindings`` parameters in SQL text, and stringifies non-``None`` ``rowset`` cells (such as ``[["1"]]``) for
-``snowflake-connector-python``. Set ``SNOWFLAKE_WIRE_COMPAT=0`` (or override ``snowflake_wire_compat`` to ``False`` and
-pass ``wire_compat=False`` to ``provide_snowflake_service``) to target the raw Embucket port directly (``[[1]]``).
+``query()`` raises ``RuntimeError`` with the emulator message when a statement fails. By default,
+``snowflake_wire_compat`` (env ``SNOWFLAKE_WIRE_COMPAT``, default ``True``) runs a loopback REST v1 proxy in front of
+Embucket. It decompresses gzip requests, fills positional ``?`` bindings, and turns non-``None`` ``rowset`` cells into
+strings (such as ``[["1"]]``) for ``snowflake-connector-python``.
 
-The container is started with ``snowflake_user`` and ``snowflake_password`` as its login (``AUTH_DEMO_USER`` /
-``AUTH_DEMO_PASSWORD``) and an in-memory volume seeded with ``embucket`` (or ``snowflake_database`` in single-process
-and ``server`` isolation modes). Data does not survive a container restart.
+Set ``SNOWFLAKE_WIRE_COMPAT=0`` to connect to the raw Embucket port directly (where rows stay typed, such as
+``[[1]]``). You can also override ``snowflake_wire_compat`` to ``False`` and pass ``wire_compat=False`` to
+``provide_snowflake_service``.
+
+The container logs in with ``snowflake_user`` and ``snowflake_password`` (``AUTH_DEMO_USER`` and
+``AUTH_DEMO_PASSWORD``). Its in-memory volume seeds ``embucket`` (or ``snowflake_database`` in single-process and
+``"server"`` modes). Data is lost when the container restarts.
 
 Isolation
 ---------
 
-With the default ``xdist_snowflake_isolation_level`` (``"database"``) all pytest-xdist workers share one container, and
-each worker receives its own database ``<db>_<worker>`` (default ``embucket_<worker>``) and schema ``public_<worker>``
-(or the explicit ``SNOWFLAKE_SCHEMA`` override if set). Concurrent workers serialize ``CREATE DATABASE IF NOT EXISTS``
-and ``CREATE SCHEMA IF NOT EXISTS`` bootstrap statements via a per-container file lock before the service is yielded;
-unqualified table names in ``query()`` resolve to the worker's database and schema. With ``"server"`` each worker
-starts its own container named ``snowflake_<worker>`` and uses the unsuffixed ``snowflake_database`` and
-``snowflake_schema``.
+With default ``"database"`` isolation, all ``pytest-xdist`` workers share one container. Each worker gets its own
+database (``<db>_<worker>``, default ``embucket_<worker>``) and schema (``public_<worker>``, or ``SNOWFLAKE_SCHEMA`` if
+set).
+
+A per-container file lock serializes ``CREATE DATABASE IF NOT EXISTS`` and ``CREATE SCHEMA IF NOT EXISTS`` before the
+fixture yields. Unqualified tables in ``query()`` resolve to that worker's database and schema. With ``"server"``
+isolation, each worker starts a ``snowflake_<worker>`` container and uses unsuffixed database and schema names.
 
 Available Fixtures
 ------------------
 
 * ``snowflake_image``: Container image (default ``embucket/embucket:0.2.2``, env ``SNOWFLAKE_IMAGE``).
-* ``snowflake_user``, ``snowflake_password`` (default ``embucket`` / ``embucket``), ``snowflake_account``
-* ``snowflake_database``: Database name (default ``embucket``, env ``SNOWFLAKE_DATABASE``; ``<db>_<worker>`` under xdist ``"database"`` isolation).
-* ``snowflake_schema``: Schema name (default ``public``, honors ``SNOWFLAKE_SCHEMA``; ``public_<worker>`` under xdist ``"database"`` isolation when unset).
-* ``snowflake_warehouse``, ``snowflake_role``
-* ``snowflake_wire_compat``: Enable the REST v1 compatibility loopback proxy (default ``True``, env ``SNOWFLAKE_WIRE_COMPAT``).
-* ``xdist_snowflake_isolation_level``: ``"database"`` (worker-scoped database and schema) or ``"server"``
-* ``snowflake_service``: :class:`~pytest_databases.docker.snowflake.SnowflakeService`
+* ``snowflake_user``: Login user name (default ``embucket``, env ``SNOWFLAKE_USER``).
+* ``snowflake_password``: Login password (default ``embucket``, env ``SNOWFLAKE_PASSWORD``).
+* ``snowflake_account``: Account identifier (default ``embucket``, env ``SNOWFLAKE_ACCOUNT``).
+* ``snowflake_database``: Database name (default ``embucket``, env ``SNOWFLAKE_DATABASE``). Appends ``_<worker>`` under
+  xdist ``"database"`` isolation.
+* ``snowflake_schema``: Schema name (default ``public``, env ``SNOWFLAKE_SCHEMA``). Uses ``public_<worker>`` under
+  xdist ``"database"`` isolation when unset.
+* ``snowflake_warehouse``: Warehouse name (default ``embucket``, env ``SNOWFLAKE_WAREHOUSE``).
+* ``snowflake_role``: Role name (default ``sysadmin``, env ``SNOWFLAKE_ROLE``).
+* ``snowflake_wire_compat``: Enable the loopback REST v1 compatibility proxy (default ``True``, env
+  ``SNOWFLAKE_WIRE_COMPAT``).
+* ``snowflake_port``: Optional pinned host TCP port for port ``3000`` (default ``None``, env ``SNOWFLAKE_PORT``).
+* ``snowflake_startup_timeout``: Startup timeout in seconds (default ``90``, env ``SNOWFLAKE_STARTUP_TIMEOUT``).
+* ``snowflake_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``snowflake_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env
+  ``SNOWFLAKE_MEM_LIMIT``).
+* ``snowflake_env``: Optional extra container environment variables (default ``None``).
+* ``snowflake_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env
+  ``SNOWFLAKE_PLATFORM``).
+* ``xdist_snowflake_isolation_level``: Worker isolation mode: ``"database"`` (default) or ``"server"``.
+* ``snowflake_service``: Yields a :class:`~pytest_databases.docker.snowflake.SnowflakeService` instance.
 
 Service API
 -----------

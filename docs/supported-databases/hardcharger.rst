@@ -1,12 +1,12 @@
 Hardcharger
 ===========
 
-Integration with `Hardcharger <https://github.com/gizmodata/hardcharger>`_, an analytics server built on DuckDB. Clients talk to it over `Chargewire <https://github.com/gizmodata/chargewire>`_, an HTTP protocol that carries results as Apache Arrow.
+Container fixtures for `Hardcharger <https://github.com/gizmodata/hardcharger>`_, a DuckDB analytics server. Clients connect over `Chargewire <https://github.com/gizmodata/chargewire>`_, an HTTP protocol that returns Apache Arrow data.
 
 .. note::
 
-   The container serves plain HTTP (no TLS) and keeps its database in memory, so every new container starts empty.
-   ``HardchargerService.uri`` already carries ``?tls=false``.
+   The container serves plain HTTP without TLS and keeps data in memory. Each new container starts empty.
+   ``HardchargerService.uri`` includes ``?tls=false``.
 
 Installation
 ------------
@@ -15,7 +15,7 @@ Installation
 
    pip install pytest-databases
 
-The fixture needs no database client: it validates container readiness by running ``SELECT 4242`` through the ``hardcharger`` command-line client inside the container and then checking the published port. To connect from your own tests, install the client you normally use, for example the ADBC driver:
+The fixture needs no Python client. It checks readiness by running ``SELECT 4242`` with the ``hardcharger`` CLI inside the container and probing the host port. To connect from tests, install a client such as the ADBC driver:
 
 .. code-block:: bash
 
@@ -50,7 +50,7 @@ Connect using the ``uri`` and ``connection_kwargs`` properties on ``HardchargerS
                 assert result is not None
                 assert result[0] == 1
 
-``exec_hardcharger`` runs SQL with the client bundled in the container, which is useful for seeding data without installing a driver. It returns the exit code and the output as CSV with a header row:
+``exec_hardcharger`` runs SQL using the bundled container CLI so you can seed data without a driver. It returns an exit code and CSV output with a header row:
 
 .. code-block:: python
 
@@ -72,12 +72,12 @@ Connect using the ``uri`` and ``connection_kwargs`` properties on ``HardchargerS
 Available Fixtures
 ------------------
 
-* ``hardcharger_image``: The container image to use for Hardcharger (default: ``ghcr.io/gizmodata/hardcharger:latest``).
-* ``hardcharger_username``: The administrator's user name (default: ``hardcharger_username``).
-* ``hardcharger_password``: The administrator's password (default: ``hardcharger_password``).
-* ``hardcharger_service``: A running Hardcharger service.
-* ``xdist_hardcharger_isolation_level``: ``database`` (default) keeps worker containers until the session's
-  containers are cleaned up; ``server`` removes each one when its fixture is torn down.
+* ``hardcharger_image``: Container image (default ``ghcr.io/gizmodata/hardcharger:latest``).
+* ``hardcharger_username``: Administrator user name (default ``hardcharger_username``).
+* ``hardcharger_password``: Administrator password (default ``hardcharger_password``).
+* ``hardcharger_service``: Yields a running :class:`~pytest_databases.docker.hardcharger.HardchargerService` instance.
+* ``xdist_hardcharger_isolation_level``: Container teardown mode: ``"database"`` (default, keeps containers for reuse)
+  or ``"server"`` (removes each container on teardown).
 
 Override ``hardcharger_image`` to pin a version:
 
@@ -90,9 +90,9 @@ Override ``hardcharger_image`` to pin a version:
 Parallel Testing (xdist)
 ------------------------
 
-Hardcharger assigns each ``pytest-xdist`` worker its own container (``hardcharger_<worker>``) because the server's
-in-memory DuckDB database cannot be split into independent databases per worker. This holds for both isolation levels;
-``xdist_hardcharger_isolation_level`` only controls when those containers are removed.
+Under ``pytest-xdist``, each worker gets its own ``hardcharger_<worker>`` container because in-memory DuckDB cannot host
+independent worker databases. Here, ``xdist_hardcharger_isolation_level`` only controls when those containers are
+removed.
 
 .. code-block:: python
 

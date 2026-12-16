@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from pytest_databases.docker import gizmosql as gizmosql_mod
 from pytest_databases.docker.gizmosql import (
+    DEFAULT_GIZMOSQL_STARTUP_TIMEOUT,
     GizmoSQLService,
     exec_gizmosql,
+    gizmosql_duckdb_service,
+    gizmosql_env,
+    gizmosql_mem_limit,
+    gizmosql_platform,
+    gizmosql_port,
+    gizmosql_sqlite_service,
+    gizmosql_startup_timeout,
+    gizmosql_tmpfs,
     provide_deprecated_gizmosql_connection,
     provide_gizmosql_service,
 )
-from tests.conftest import assert_plugin_imports_without
+from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from pytest import Pytester
@@ -344,8 +356,15 @@ def test_exec_gizmosql_retries_on_sigabrt() -> None:
     assert container.exec_run.call_count == 2
 
 
-def test_gizmosql_all_fixtures_inprocess(pytester: Pytester) -> None:
+def test_gizmosql_all_fixtures_inprocess(pytester: Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify GizmoSQL config and service fixtures execute in-process with mocked provider."""
+    for env_var in (
+        "GIZMOSQL_PORT",
+        "GIZMOSQL_STARTUP_TIMEOUT",
+        "GIZMOSQL_MEM_LIMIT",
+        "GIZMOSQL_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
@@ -359,9 +378,11 @@ def test_gizmosql_all_fixtures_inprocess(pytester: Pytester) -> None:
 
     def test_fixtures(request: pytest.FixtureRequest) -> None:
         mock_svc = MagicMock()
+        captured_calls = []
 
         @contextmanager
         def fake_svc(*args, **kwargs):
+            captured_calls.append(kwargs)
             yield mock_svc
 
         def fake_conn(*args, **kwargs):
@@ -375,10 +396,151 @@ def test_gizmosql_all_fixtures_inprocess(pytester: Pytester) -> None:
             assert request.getfixturevalue("gizmosql_image") == "gizmodata/gizmosql:latest"
             assert request.getfixturevalue("gizmosql_username") == "gizmosql_username"
             assert request.getfixturevalue("gizmosql_password") == "gizmosql_password"
+            assert request.getfixturevalue("gizmosql_port") is None
+            assert request.getfixturevalue("gizmosql_startup_timeout") == 90
+            assert request.getfixturevalue("gizmosql_tmpfs") is None
+            assert request.getfixturevalue("gizmosql_mem_limit") is None
+            assert request.getfixturevalue("gizmosql_env") is None
+            assert request.getfixturevalue("gizmosql_platform") is None
             assert request.getfixturevalue("gizmosql_duckdb_service") is mock_svc
             assert request.getfixturevalue("gizmosql_sqlite_service") is mock_svc
             assert request.getfixturevalue("gizmosql_service") is mock_svc
             assert request.getfixturevalue("gizmosql_connection") == "conn"
+        assert len(captured_calls) == 2
+        assert all(call_kwargs["host_port"] is None for call_kwargs in captured_calls)
+        assert all(call_kwargs["timeout"] == 90 for call_kwargs in captured_calls)
+        assert all(call_kwargs["tmpfs"] is None for call_kwargs in captured_calls)
+        assert all(call_kwargs["mem_limit"] is None for call_kwargs in captured_calls)
+        assert all(call_kwargs["env"] is None for call_kwargs in captured_calls)
+        assert all(call_kwargs["platform"] is None for call_kwargs in captured_calls)
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_fn", "expected"),
+    [
+        pytest.param("GIZMOSQL_PORT", None, gizmosql_port, None, id="port-unset"),
+        pytest.param("GIZMOSQL_PORT", "   ", gizmosql_port, None, id="port-blank"),
+        pytest.param("GIZMOSQL_PORT", " 31338 ", gizmosql_port, 31338, id="port-set"),
+        pytest.param("GIZMOSQL_PORT", "0", gizmosql_port, ValueError, id="port-zero"),
+        pytest.param("GIZMOSQL_PORT", "abc", gizmosql_port, ValueError, id="port-nonint"),
+        pytest.param(
+            "GIZMOSQL_STARTUP_TIMEOUT",
+            None,
+            gizmosql_startup_timeout,
+            DEFAULT_GIZMOSQL_STARTUP_TIMEOUT,
+            id="timeout-unset",
+        ),
+        pytest.param(
+            "GIZMOSQL_STARTUP_TIMEOUT",
+            "   ",
+            gizmosql_startup_timeout,
+            DEFAULT_GIZMOSQL_STARTUP_TIMEOUT,
+            id="timeout-blank",
+        ),
+        pytest.param("GIZMOSQL_STARTUP_TIMEOUT", "150", gizmosql_startup_timeout, 150, id="timeout-set"),
+        pytest.param("GIZMOSQL_STARTUP_TIMEOUT", "0", gizmosql_startup_timeout, ValueError, id="timeout-zero"),
+        pytest.param("GIZMOSQL_STARTUP_TIMEOUT", "-2", gizmosql_startup_timeout, ValueError, id="timeout-negative"),
+        pytest.param("GIZMOSQL_STARTUP_TIMEOUT", "bad", gizmosql_startup_timeout, ValueError, id="timeout-nonint"),
+        pytest.param("GIZMOSQL_MEM_LIMIT", None, gizmosql_mem_limit, None, id="mem-unset"),
+        pytest.param("GIZMOSQL_MEM_LIMIT", "   ", gizmosql_mem_limit, None, id="mem-blank"),
+        pytest.param("GIZMOSQL_MEM_LIMIT", " 1g ", gizmosql_mem_limit, "1g", id="mem-set"),
+        pytest.param("GIZMOSQL_PLATFORM", None, gizmosql_platform, None, id="platform-unset"),
+        pytest.param("GIZMOSQL_PLATFORM", "   ", gizmosql_platform, None, id="platform-blank"),
+        pytest.param("GIZMOSQL_PLATFORM", " linux/arm64 ", gizmosql_platform, "linux/arm64", id="platform-set"),
+    ],
+)
+def test_gizmosql_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_fn: Any,
+    expected: object,
+) -> None:
+    """Verify GizmoSQL tuning fixtures parse env overrides and check defaults."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    unwrapped = unwrap_fixture(fixture_fn)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped()
+        return
+    assert unwrapped() == expected
+    assert unwrap_fixture(gizmosql_tmpfs)() is None
+    assert unwrap_fixture(gizmosql_env)() is None
+
+
+@pytest.mark.parametrize(
+    ("service_fixture", "expected_backend"),
+    [
+        pytest.param(gizmosql_duckdb_service, "duckdb", id="duckdb"),
+        pytest.param(gizmosql_sqlite_service, "sqlite", id="sqlite"),
+    ],
+)
+def test_gizmosql_service_fixtures_forward_tuning_options(
+    monkeypatch: pytest.MonkeyPatch,
+    service_fixture: Any,
+    expected_backend: str,
+) -> None:
+    """Verify DuckDB and SQLite GizmoSQL service fixtures forward normalized tuning options to DockerService.run."""
+    monkeypatch.setattr(gizmosql_mod, "get_xdist_worker_num", lambda: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=31338,
+        container=MagicMock(),
+    )
+
+    service_gen: Any = unwrap_fixture(service_fixture)(
+        mock_docker,
+        "database",
+        "gizmodata/gizmosql:latest",
+        "u",
+        "p",
+        31338,
+        150,
+        {"/var/lib/gizmosql": "size=64m"},
+        "1g",
+        MappingProxyType({"GIZMO_EXTRA": "yes", "GIZMOSQL_USERNAME": "override"}),
+        "linux/arm64",
+    )
+    svc = next(service_gen)
+    assert svc.port == 31338
+    assert svc.backend == expected_backend
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 31338
+    assert run_kwargs["timeout"] == 150
+    assert run_kwargs["tmpfs"] == {"/var/lib/gizmosql": "size=64m"}
+    assert run_kwargs["mem_limit"] == "1g"
+    assert run_kwargs["platform"] == "linux/arm64"
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"]["DATABASE_BACKEND"] == expected_backend
+    assert run_kwargs["env"]["GIZMO_EXTRA"] == "yes"
+    assert run_kwargs["env"]["GIZMOSQL_USERNAME"] == "override"
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, True])
+def test_provide_gizmosql_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_gizmosql_service rejects non-positive or boolean startup timeouts."""
+    mock_docker = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_gizmosql_service(
+            mock_docker,
+            "database",
+            "gizmodata/gizmosql:latest",
+            "u",
+            "p",
+            "duckdb",
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    mock_docker.run.assert_not_called()

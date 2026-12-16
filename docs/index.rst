@@ -36,7 +36,7 @@
 
    Clientless database, broker, storage, and cloud emulator fixtures for pytest.
 
-Manage ephemeral Docker, Podman, and Embedded PostgreSQL services with deterministic session ownership, ``pytest-xdist`` isolation, and zero required database drivers in the base package.
+Manage ephemeral Docker, Podman, and Embedded PostgreSQL services with session ownership, ``pytest-xdist`` isolation, and zero required database drivers in the base package.
 
 .. container:: buttons wrap
 

@@ -1,7 +1,7 @@
 Elasticsearch
 =============
 
-Integration with `Elasticsearch <https://www.elastic.co/elasticsearch/>`_ using the `Elasticsearch Docker Image <https://hub.docker.com/_/elasticsearch>`_
+Integration with `Elasticsearch <https://www.elastic.co/elasticsearch/>`_ using the official `Elasticsearch Docker Image <https://hub.docker.com/_/elasticsearch>`_.
 
 Installation
 ------------
@@ -10,8 +10,7 @@ Installation
 
    pip install pytest-databases
 
-The services check readiness without an Elasticsearch client. Install the client your application already uses (for
-example ``elasticsearch``). The ``elasticsearch7`` and ``elasticsearch8`` extras no longer install a client.
+Startup checks poll ``/_cluster/health`` over HTTP using Python's standard library, so no Elasticsearch client is needed to start the container. The ``elasticsearch7`` and ``elasticsearch8`` extras are empty for compatibility. Install the client your application uses, such as ``elasticsearch``, directly.
 
 Usage Example
 -------------
@@ -33,11 +32,12 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``elasticsearch_service_memory_limit``: Memory limit for the Elasticsearch container (default: ``1g``).
-* ``elasticsearch_service``: Provides an Elasticsearch service (aliases ``elasticsearch_8_service``).
-* ``elasticsearch_7_image``, ``elasticsearch_7_service``: Elasticsearch 7.x container service (default: ``elasticsearch:7.17.28``).
-* ``elasticsearch_8_image``, ``elasticsearch_8_service``: Elasticsearch 8.x container service (default: ``elasticsearch:8.19.26``).
-* ``elasticsearch_9_image``, ``elasticsearch_9_service``: Elasticsearch 9.x container service (default: ``elasticsearch:9.5.7``).
+* ``elasticsearch_service_memory_limit``: Container memory limit (default: ``"1g"``).
+* ``elasticsearch_service``: Default Elasticsearch service (aliases ``elasticsearch_8_service``).
+* ``elasticsearch_7_image``, ``elasticsearch_7_service``: Elasticsearch 7 container service (default: ``"elasticsearch:7.17.28"``).
+* ``elasticsearch_8_image``, ``elasticsearch_8_service``: Elasticsearch 8 container service (default: ``"elasticsearch:8.19.26"``).
+* ``elasticsearch_9_image``, ``elasticsearch_9_service``: Elasticsearch 9 container service (default: ``"elasticsearch:9.5.7"``).
+* ``xdist_elasticsearch_isolation_level``: Worker isolation mode: ``"server"`` (default, one container per worker) or ``"database"`` (shared container).
 
 Service API
 -----------

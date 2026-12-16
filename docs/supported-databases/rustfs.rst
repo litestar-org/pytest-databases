@@ -1,9 +1,9 @@
 RustFS
 ======
 
-Integration with `RustFS <https://rustfs.com>`_, a high-performance, S3-compatible object storage service written in Rust.
+Container fixtures for `RustFS <https://rustfs.com>`_, an S3-compatible object storage server written in Rust.
 
-This integration provides a container-managed RustFS service for testing S3-compatible storage without requiring any additional Python dependencies in the core package.
+The fixture manages the RustFS container with no extra Python dependencies in the base package.
 
 Installation
 ------------
@@ -12,7 +12,7 @@ Installation
 
    pip install pytest-databases
 
-Install your own S3 client library (for example ``boto3`` or ``minio``) to interact with the service in your tests.
+Install your own S3 client, such as ``boto3`` or ``minio``, to connect from tests.
 
 Docker Image
 ------------
@@ -21,13 +21,12 @@ Docker Image
 
 .. note::
 
-   Current ``rustfs/rustfs:latest`` images refuse to start when the root
-   credentials look like documented defaults (e.g. ``rustfsadmin`` /
-   ``rustfsadmin``). The shipped defaults use non-default-looking values
-   so the fixture starts cleanly out of the box.
+   ``rustfs/rustfs:latest`` refuses to start with documented default credentials
+   such as ``rustfsadmin`` / ``rustfsadmin``. The fixture defaults use other
+   values so the container starts without extra config.
 
-The fixture creates the default bucket with a signed S3 ``PUT`` request before yielding. Use
-``RustfsService.endpoint_url`` as the S3 endpoint and ``RustfsService.ensure_bucket(name)`` to create more buckets.
+The fixture creates the default bucket with a signed S3 ``PUT`` request before yielding. Use ``endpoint_url`` for your
+S3 client and ``ensure_bucket(name)`` to create more buckets.
 
 Usage Example
 -------------
@@ -75,16 +74,23 @@ Using ``boto3``:
 Available Fixtures
 ------------------
 
-* ``rustfs_image``: Container image for the RustFS server (default: ``rustfs/rustfs:latest``).
-* ``rustfs_access_key``: Access key for RustFS (default: ``pytest-databases-rustfs``; override via ``RUSTFS_ACCESS_KEY``).
-* ``rustfs_secret_key``: Secret key for RustFS (default: ``pytest-databases-rustfs-secret``; override via
-  ``RUSTFS_SECRET_KEY``).
-* ``rustfs_secure``: Whether to use HTTPS for RustFS (default: ``False``; override via ``RUSTFS_SECURE``).
-* ``rustfs_default_bucket_name``: Default bucket automatically provisioned on startup (default: ``pytest-databases``;
-  override via ``RUSTFS_DEFAULT_BUCKET_NAME``). Under ``pytest-xdist`` ``database`` isolation, ``-{worker_num}`` is
-  appended even when ``RUSTFS_DEFAULT_BUCKET_NAME`` is set so shared-container workers stay isolated; serial runs,
-  ``server`` mode env overrides, and explicit fixture overrides keep their exact name.
-* ``rustfs_service``: Provides a running ``RustfsService`` instance.
+* ``rustfs_image``: Container image (default ``rustfs/rustfs:latest``).
+* ``rustfs_access_key``: Access key (default ``pytest-databases-rustfs``, env ``RUSTFS_ACCESS_KEY``).
+* ``rustfs_secret_key``: Secret key (default ``pytest-databases-rustfs-secret``, env ``RUSTFS_SECRET_KEY``).
+* ``rustfs_secure``: Enable HTTPS (default ``False``, env ``RUSTFS_SECURE``).
+* ``rustfs_default_bucket_name``: Default bucket created on startup (default ``pytest-databases``, env
+  ``RUSTFS_DEFAULT_BUCKET_NAME``). Under xdist ``"database"`` isolation, ``-<worker>`` is appended even when the env
+  var is set. Serial runs, ``"server"`` env overrides, and fixture overrides keep the exact name.
+* ``rustfs_port``: Optional pinned host TCP port for port ``9000`` (default ``None``, env ``RUSTFS_PORT``).
+* ``rustfs_startup_timeout``: Startup timeout in seconds (default ``30``, env ``RUSTFS_STARTUP_TIMEOUT``).
+* ``rustfs_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``rustfs_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``RUSTFS_MEM_LIMIT``).
+* ``rustfs_env``: Optional extra container environment variables (default ``None``).
+* ``rustfs_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env
+  ``RUSTFS_PLATFORM``).
+* ``xdist_rustfs_isolation_level``: Worker isolation mode: ``"database"`` (default, shared container) or ``"server"``
+  (one transient container per worker).
+* ``rustfs_service``: Yields a running :class:`~pytest_databases.docker.rustfs.RustfsService` instance.
 
 Service API
 -----------

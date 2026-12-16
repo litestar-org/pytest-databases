@@ -1,16 +1,21 @@
 MailDotNull
 ===========
 
-Clientless `MailDotNull <https://github.com/maildotnull/maildotnull>`_ HTTP email provider mock and SMTP testing
-container fixtures using the pinned ``maildotnull/maildotnull:0.1.18`` image. The HTTP web UI / REST API / provider
-send port (``8025``), plain SMTP port (``1025``), STARTTLS SMTP port (``1587``), and implicit-TLS SMTPS port
-(``1465``) are exposed on dynamic host ports, and the container defaults ``HOSTNAME="0.0.0.0"`` so it binds all
-interfaces under both Docker and Podman.
+Fixtures for `MailDotNull <https://github.com/maildotnull/maildotnull>`_, an HTTP email mock and SMTP test server.
+They run the pinned ``maildotnull/maildotnull:0.1.18`` image and default ``HOSTNAME="0.0.0.0"`` so Docker and Podman
+can reach every port.
 
-Readiness is verified with a standard-library TCP probe (``tcp_port_open``) on the plain SMTP port paired with a
-proxy-free HTTP check against ``GET /api/messages``. Built-in helpers for HTTP provider mocking (Resend, SendGrid,
-Mailgun, Postmark, Brevo, Mailjet, and Amazon SES v2), inbox inspection, fault injection, and clearing captured
-messages use Python's standard library, so no third-party HTTP or email client is required in the base package.
+Four container ports map to dynamic host ports:
+
+* ``8025``: HTTP web UI, REST API, and provider send endpoints.
+* ``1025``: plain SMTP.
+* ``1587``: STARTTLS SMTP.
+* ``1465``: implicit-TLS SMTPS.
+
+Startup checks probe the plain SMTP port with ``tcp_port_open`` and send a direct ``GET /api/messages`` request.
+Built-in helpers use Python's standard library for inbox inspection, fault injection, and message cleanup. They also
+emulate Resend, SendGrid, Mailgun, Postmark, Brevo, Mailjet, and Amazon SES v2, so no extra HTTP or email client is
+required.
 
 Installation
 ------------
@@ -22,8 +27,8 @@ Installation
 Usage Example
 -------------
 
-Enable the plugin in ``conftest.py`` and inject ``maildotnull_inbox`` (function-scoped, resets fault injection and
-clears captured messages before and after each test) or ``maildotnull_service`` (session-scoped):
+Enable the plugin in ``conftest.py``. Inject ``maildotnull_inbox`` for a function-scoped inbox that resets fault settings
+and clears messages before and after each test, or inject ``maildotnull_service`` for session scope:
 
 .. code-block:: python
 
@@ -62,8 +67,8 @@ clears captured messages before and after each test) or ``maildotnull_service`` 
        detail = maildotnull_inbox.get_message(messages[0]["id"])
        assert detail["id"] == messages[0]["id"]
 
-You can also simulate transient provider errors with ``error_testing`` and point third-party SDKs (Resend, SendGrid,
-Mailgun, Postmark, Brevo, Mailjet, or Amazon SES v2) at ``provider_base_url`` or ``provider_send_url``:
+Use ``error_testing`` to simulate provider failures. To point an SDK at MailDotNull, pass ``provider_base_url`` or
+``provider_send_url`` for Resend, SendGrid, Mailgun, Postmark, Brevo, Mailjet, or Amazon SES v2:
 
 .. code-block:: python
 
@@ -89,33 +94,39 @@ Mailgun, Postmark, Brevo, Mailjet, or Amazon SES v2) at ``provider_base_url`` or
 Available Fixtures
 ------------------
 
-* ``maildotnull_image``: Container image (default ``maildotnull/maildotnull:0.1.18``, env ``MAILDOTNULL_IMAGE``).
-* ``maildotnull_http_port``: Optional pinned host TCP port for the HTTP UI, REST API, and provider endpoints (env
-  ``MAILDOTNULL_HTTP_PORT``).
-* ``maildotnull_smtp_port``: Optional pinned host TCP port for plain SMTP (env ``MAILDOTNULL_SMTP_PORT``).
+* ``maildotnull_image``: Container image (default: ``"maildotnull/maildotnull:0.1.18"``, env ``MAILDOTNULL_IMAGE``).
+* ``maildotnull_http_port``: Optional pinned host TCP port for HTTP UI, REST API, and provider endpoints (env
+  ``MAILDOTNULL_HTTP_PORT``). Ignored under xdist ``"server"`` isolation.
+* ``maildotnull_smtp_port``: Optional pinned host TCP port for plain SMTP (env ``MAILDOTNULL_SMTP_PORT``). Ignored
+  under xdist ``"server"`` isolation.
 * ``maildotnull_starttls_port``: Optional pinned host TCP port for STARTTLS SMTP (env ``MAILDOTNULL_STARTTLS_PORT``).
+  Ignored under xdist ``"server"`` isolation.
 * ``maildotnull_smtps_port``: Optional pinned host TCP port for implicit-TLS SMTPS (env ``MAILDOTNULL_SMTPS_PORT``).
-* ``maildotnull_service``: Session-scoped :class:`~pytest_databases.docker.maildotnull.MailDotNullService` exposing
-  ``host``, ``port`` / ``http_port``, ``smtp_port``, ``starttls_port``, ``smtps_port``, ``web_url``,
-  ``endpoint_url``, ``api_url``, ``smtp_url``, ``smtps_url``, ``connection_config``, provider helpers
-  (``provider_base_url``, ``provider_send_url``, ``send_provider_email``), REST API helpers (``list_messages``,
-  ``get_message``, ``get_attachment``, ``mark_read``, ``delete_message``, ``delete_messages``, ``clear``,
-  ``wait_for_messages``), and fault-injection helpers (``get_error_testing``, ``set_error_testing``,
-  ``reset_error_testing``, ``error_testing``).
+  Ignored under xdist ``"server"`` isolation.
+* ``maildotnull_service``: Session-scoped :class:`~pytest_databases.docker.maildotnull.MailDotNullService` with
+  connection fields, URLs, and helpers:
+
+  * Connection fields: ``host``, ``port`` (aliased as ``http_port``), ``smtp_port``, ``starttls_port``, ``smtps_port``,
+    ``container``, and ``connection_config``.
+  * URLs: ``web_url``, ``endpoint_url``, ``api_url``, ``smtp_url``, and ``smtps_url``.
+  * Provider helpers: ``provider_base_url``, ``provider_send_url``, and ``send_provider_email``.
+  * REST helpers: ``list_messages``, ``get_message``, ``get_attachment``, ``mark_read``, ``delete_message``,
+    ``delete_messages``, ``clear``, and ``wait_for_messages``.
+  * Fault-injection helpers: ``get_error_testing``, ``set_error_testing``, ``reset_error_testing``, and
+    ``error_testing``.
+
 * ``maildotnull_inbox``: Function-scoped handle to ``maildotnull_service`` that resets ``/api/error-testing`` and
   clears ``/api/messages`` before and after each test.
-* ``xdist_maildotnull_isolation_level``: ``"server"`` (default) gives each ``pytest-xdist`` worker its own transient
-  container (``maildotnull_<worker>``) so inbox clears and fault-injection changes stay isolated; ``"database"`` shares
-  a single container across workers.
+* ``xdist_maildotnull_isolation_level``: Defaults to ``"server"`` so each ``pytest-xdist`` worker gets its own
+  transient ``maildotnull_<worker>`` container. Use ``"database"`` to share one container across workers.
 
 Parallel Testing (xdist)
 ------------------------
 
-MailDotNull stores captured emails and ``/api/error-testing`` fault-injection state globally per container, so
-``xdist_maildotnull_isolation_level`` defaults to ``"server"``. Under ``pytest -n auto``, every worker receives an
-isolated ``maildotnull_<worker>`` container with dynamic host ports so ``maildotnull_inbox`` and
-``maildotnull_service.clear()`` are safe across parallel workers. Override the fixture to ``"database"`` to share one
-container across workers:
+MailDotNull stores emails and fault-injection state globally in each container, so
+``xdist_maildotnull_isolation_level`` defaults to ``"server"``. Under ``pytest -n auto``, each worker gets its own
+``maildotnull_<worker>`` container with dynamic host ports. Clearing the inbox or toggling faults never affects another
+worker. Override the fixture to ``"database"`` to share one container:
 
 .. code-block:: python
 

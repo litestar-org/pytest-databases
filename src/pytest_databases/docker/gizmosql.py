@@ -13,33 +13,48 @@ from typing import TYPE_CHECKING, Any, Literal
 import pytest
 from docker.errors import APIError
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
+from pytest_databases.helpers import (
+    env_port,
+    env_positive_int,
+    env_str,
+    exec_output_to_bytes,
+    get_xdist_worker_num,
+    tcp_port_open,
+)
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
     from docker.models.containers import Container
 
     from pytest_databases._service import DockerService
 
 __all__ = (
+    "DEFAULT_GIZMOSQL_STARTUP_TIMEOUT",
     "TLS_SKIP_VERIFY_OPTION",
     "GizmoSQLBackend",
     "GizmoSQLService",
     "exec_gizmosql",
     "gizmosql_connection",
     "gizmosql_duckdb_service",
+    "gizmosql_env",
     "gizmosql_image",
+    "gizmosql_mem_limit",
     "gizmosql_password",
+    "gizmosql_platform",
+    "gizmosql_port",
     "gizmosql_service",
     "gizmosql_sqlite_service",
+    "gizmosql_startup_timeout",
+    "gizmosql_tmpfs",
     "gizmosql_username",
     "provide_deprecated_gizmosql_connection",
     "provide_gizmosql_service",
     "xdist_gizmosql_isolation_level",
 )
 
+DEFAULT_GIZMOSQL_STARTUP_TIMEOUT = 90
 GizmoSQLBackend = Literal["duckdb", "sqlite"]
 TLS_SKIP_VERIFY_OPTION = "adbc.flight.sql.client_option.tls_skip_verify"
 _PROBE_VALUE_PATTERN = re.compile(rb"\b4242\b")
@@ -132,6 +147,13 @@ def provide_gizmosql_service(
     username: str,
     password: str,
     backend: GizmoSQLBackend,
+    *,
+    host_port: int | None = None,
+    timeout: int = DEFAULT_GIZMOSQL_STARTUP_TIMEOUT,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[GizmoSQLService, None, None]:
     """Start and yield a GizmoSQL container configured for a specific backend.
 
@@ -146,10 +168,22 @@ def provide_gizmosql_service(
         username: Flight SQL username.
         password: Flight SQL password.
         backend: Embedded storage backend (``"duckdb"`` or ``"sqlite"``).
+        host_port: Optional pinned host TCP port for Flight SQL port 31337.
+        timeout: Maximum seconds to wait for container readiness.
+        tmpfs: Optional container tmpfs mount mapping.
+        mem_limit: Optional container memory limit string.
+        env: Optional extra environment variables merged over GizmoSQL's backend and credential variables.
+        platform: Optional container platform override.
 
     Yields:
         A running ``GizmoSQLService`` instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
 
     def check(_service: ServiceContainer) -> bool:
         if not tcp_port_open(_service.host, _service.port):
@@ -167,21 +201,27 @@ def provide_gizmosql_service(
     if worker_num is not None:
         name += f"_{worker_num}"
 
-    env: dict[str, str] = {
+    container_env: dict[str, str] = {
         "DATABASE_BACKEND": backend,
         "GIZMOSQL_PASSWORD": password,
         "GIZMOSQL_USERNAME": username,
     }
+    if env:
+        container_env.update(env)
 
     with docker_service.run(
         image=image,
         check=check,
         container_port=31337,
         name=name,
-        env=env,
-        timeout=90,
+        env=container_env,
+        timeout=timeout,
         pause=1.0,
         transient=isolation_level == "server",
+        host_port=host_port,
+        tmpfs=tmpfs,
+        mem_limit=mem_limit,
+        platform=platform,
     ) as service:
         yield GizmoSQLService(
             host=service.host,
@@ -243,6 +283,42 @@ def gizmosql_password() -> str:
     return "gizmosql_password"
 
 
+@pytest.fixture(scope="session")
+def gizmosql_port() -> int | None:
+    """Return an optional pinned host TCP port for GizmoSQL (``GIZMOSQL_PORT``)."""
+    return env_port("GIZMOSQL_PORT")
+
+
+@pytest.fixture(scope="session")
+def gizmosql_startup_timeout() -> int:
+    """Return the GizmoSQL container startup timeout in seconds (``GIZMOSQL_STARTUP_TIMEOUT``)."""
+    return env_positive_int("GIZMOSQL_STARTUP_TIMEOUT", DEFAULT_GIZMOSQL_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def gizmosql_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for GizmoSQL containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def gizmosql_mem_limit() -> str | None:
+    """Return an optional memory limit override for GizmoSQL containers (``GIZMOSQL_MEM_LIMIT``)."""
+    return env_str("GIZMOSQL_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def gizmosql_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into GizmoSQL containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def gizmosql_platform() -> str | None:
+    """Return an optional container platform override for GizmoSQL (``GIZMOSQL_PLATFORM``)."""
+    return env_str("GIZMOSQL_PLATFORM")
+
+
 @pytest.fixture(autouse=False, scope="session")
 def gizmosql_duckdb_service(
     docker_service: DockerService,
@@ -250,6 +326,12 @@ def gizmosql_duckdb_service(
     gizmosql_image: str,
     gizmosql_username: str,
     gizmosql_password: str,
+    gizmosql_port: int | None,
+    gizmosql_startup_timeout: int,
+    gizmosql_tmpfs: dict[str, str] | None,
+    gizmosql_mem_limit: str | None,
+    gizmosql_env: Mapping[str, str] | None,
+    gizmosql_platform: str | None,
 ) -> Generator[GizmoSQLService, None, None]:
     """Provide a GizmoSQL service configured with the DuckDB backend.
 
@@ -263,6 +345,12 @@ def gizmosql_duckdb_service(
         username=gizmosql_username,
         password=gizmosql_password,
         backend="duckdb",
+        host_port=gizmosql_port,
+        timeout=gizmosql_startup_timeout,
+        tmpfs=gizmosql_tmpfs,
+        mem_limit=gizmosql_mem_limit,
+        env=gizmosql_env,
+        platform=gizmosql_platform,
     ) as service:
         yield service
 
@@ -274,6 +362,12 @@ def gizmosql_sqlite_service(
     gizmosql_image: str,
     gizmosql_username: str,
     gizmosql_password: str,
+    gizmosql_port: int | None,
+    gizmosql_startup_timeout: int,
+    gizmosql_tmpfs: dict[str, str] | None,
+    gizmosql_mem_limit: str | None,
+    gizmosql_env: Mapping[str, str] | None,
+    gizmosql_platform: str | None,
 ) -> Generator[GizmoSQLService, None, None]:
     """Provide a GizmoSQL service configured with the SQLite backend.
 
@@ -287,6 +381,12 @@ def gizmosql_sqlite_service(
         username=gizmosql_username,
         password=gizmosql_password,
         backend="sqlite",
+        host_port=gizmosql_port,
+        timeout=gizmosql_startup_timeout,
+        tmpfs=gizmosql_tmpfs,
+        mem_limit=gizmosql_mem_limit,
+        env=gizmosql_env,
+        platform=gizmosql_platform,
     ) as service:
         yield service
 

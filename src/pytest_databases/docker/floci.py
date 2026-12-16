@@ -29,6 +29,8 @@ from pytest_databases.helpers import (
     TRUE_VALUES,
     build_service_url,
     create_s3_bucket,
+    env_positive_int,
+    env_str,
     get_xdist_worker_num,
     http_get_json,
     http_request,
@@ -40,7 +42,7 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
     from pytest_databases._service import ContainerService
 
@@ -51,6 +53,7 @@ __all__ = (
     "DEFAULT_FLOCI_OCI_COMPARTMENT_ID",
     "DEFAULT_FLOCI_OCI_IMAGE",
     "DEFAULT_FLOCI_OCI_NAMESPACE",
+    "DEFAULT_FLOCI_STARTUP_TIMEOUT",
     "FLOCI_CONTAINER_PORTS",
     "FLOCI_HEALTH_PATHS",
     "FlociAWSService",
@@ -74,18 +77,23 @@ __all__ = (
     "floci_az_default_container_name",
     "floci_az_image",
     "floci_az_service",
+    "floci_env",
     "floci_gcp_compat_proxy",
     "floci_gcp_default_bucket_name",
     "floci_gcp_image",
     "floci_gcp_project",
     "floci_gcp_service",
+    "floci_mem_limit",
     "floci_oci_compartment_id",
     "floci_oci_default_bucket_name",
     "floci_oci_image",
     "floci_oci_namespace",
     "floci_oci_region",
     "floci_oci_service",
+    "floci_platform",
     "floci_resource_prefix",
+    "floci_startup_timeout",
+    "floci_tmpfs",
     "provide_floci_container",
     "provide_floci_gcp_service",
     "xdist_floci_isolation_level",
@@ -106,6 +114,7 @@ DEFAULT_FLOCI_GCP_IMAGE = "floci/floci-gcp:0.15.0"
 DEFAULT_FLOCI_OCI_IMAGE = "floci/floci-oci:0.9.0"
 DEFAULT_FLOCI_OCI_NAMESPACE = "floci-local"
 DEFAULT_FLOCI_OCI_COMPARTMENT_ID = "ocid1.tenancy.oc1..flocilocaltenancy0000000000000000000000000000000000000000"
+DEFAULT_FLOCI_STARTUP_TIMEOUT = 60
 _AZURITE_DEFAULT_ACCOUNT = "devstoreaccount1"
 _AZURITE_DEFAULT_KEY = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset({
@@ -438,6 +447,12 @@ def provide_floci_container(
     container_port: int,
     health_path: str,
     isolation_level: XdistIsolationLevel = "database",
+    host_port: int | None = None,
+    timeout: int = DEFAULT_FLOCI_STARTUP_TIMEOUT,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[ServiceContainer, None, None]:
     """Start and yield a ready Floci emulator container.
 
@@ -448,10 +463,23 @@ def provide_floci_container(
         container_port: Gateway port inside the container, one of ``FLOCI_CONTAINER_PORTS``.
         health_path: Health endpoint path, one of ``FLOCI_HEALTH_PATHS``.
         isolation_level: pytest-xdist isolation level.
+        host_port: Optional pinned host TCP port for the cloud gateway container port.
+        timeout: Maximum seconds to wait for container readiness.
+        tmpfs: Optional container tmpfs mount mapping.
+        mem_limit: Optional container memory limit string.
+        env: Optional extra environment variables passed to the container.
+        platform: Optional container platform override.
 
     Yields:
         A ready ServiceContainer instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
+
     worker_num = get_xdist_worker_num()
     transient = False
     if worker_num is not None and isolation_level == "server":
@@ -463,9 +491,14 @@ def provide_floci_container(
         name=name,
         container_port=container_port,
         check=partial(_is_floci_ready, health_path=health_path),
-        timeout=60,
+        timeout=timeout,
         pause=0.25,
         transient=transient,
+        host_port=host_port,
+        tmpfs=tmpfs,
+        mem_limit=mem_limit,
+        env=dict(env) if env is not None else None,
+        platform=platform,
     ) as service:
         yield service
 
@@ -474,6 +507,36 @@ def provide_floci_container(
 def xdist_floci_isolation_level() -> XdistIsolationLevel:
     """Provide the pytest-xdist isolation level for Floci emulators."""
     return "database"
+
+
+@pytest.fixture(scope="session")
+def floci_startup_timeout() -> int:
+    """Return the Floci emulator startup timeout in seconds (``FLOCI_STARTUP_TIMEOUT``)."""
+    return env_positive_int("FLOCI_STARTUP_TIMEOUT", DEFAULT_FLOCI_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def floci_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for Floci containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def floci_mem_limit() -> str | None:
+    """Return an optional memory limit override for Floci containers (``FLOCI_MEM_LIMIT``)."""
+    return env_str("FLOCI_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def floci_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables passed to Floci containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def floci_platform() -> str | None:
+    """Return an optional container platform override for Floci containers (``FLOCI_PLATFORM``)."""
+    return env_str("FLOCI_PLATFORM")
 
 
 @pytest.fixture(scope="session")
@@ -513,12 +576,39 @@ def provide_floci_gcp_service(
     resource_prefix: str = "pytest-databases-",
     isolation_level: XdistIsolationLevel = "database",
     compat_proxy: bool = True,
+    host_port: int | None = None,
+    timeout: int = DEFAULT_FLOCI_STARTUP_TIMEOUT,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[FlociGCPService, None, None]:
     """Start Floci GCP and optionally front it with the GCS XML/JSON compatibility proxy.
 
+    Args:
+        container_service: Container runtime service.
+        image: Floci GCP image to run.
+        project: GCP project ID.
+        resource_prefix: Worker-scoped resource prefix.
+        isolation_level: ``pytest-xdist`` isolation level.
+        compat_proxy: Whether to front Floci GCP with the GCS compatibility proxy.
+        host_port: Optional pinned host TCP port for the Floci GCP gateway container port.
+        timeout: Maximum seconds to wait for container readiness.
+        tmpfs: Optional container tmpfs mount mapping.
+        mem_limit: Optional container memory limit string.
+        env: Optional extra environment variables passed to the container.
+        platform: Optional container platform override.
+
     Yields:
         A configured FlociGCPService instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
+
     with provide_floci_container(
         container_service,
         image=image,
@@ -526,6 +616,12 @@ def provide_floci_gcp_service(
         container_port=FLOCI_CONTAINER_PORTS["gcp"],
         health_path=FLOCI_HEALTH_PATHS["gcp"],
         isolation_level=isolation_level,
+        host_port=host_port,
+        timeout=timeout,
+        tmpfs=tmpfs,
+        mem_limit=mem_limit,
+        env=env,
+        platform=platform,
     ) as service:
         endpoint_cm = (
             _start_floci_gcp_compat_proxy(service.host, service.port)
@@ -566,6 +662,11 @@ def floci_gcp_service(
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
     floci_gcp_compat_proxy: bool,
+    floci_startup_timeout: int,
+    floci_tmpfs: dict[str, str] | None,
+    floci_mem_limit: str | None,
+    floci_env: Mapping[str, str] | None,
+    floci_platform: str | None,
 ) -> Generator[FlociGCPService, None, None]:
     """Start and yield a ready Floci GCP emulator service container.
 
@@ -579,6 +680,11 @@ def floci_gcp_service(
         resource_prefix=floci_resource_prefix,
         isolation_level=xdist_floci_isolation_level,
         compat_proxy=floci_gcp_compat_proxy,
+        timeout=floci_startup_timeout,
+        tmpfs=floci_tmpfs,
+        mem_limit=floci_mem_limit,
+        env=floci_env,
+        platform=floci_platform,
     ) as service:
         yield service
 
@@ -622,6 +728,11 @@ def floci_oci_service(
     floci_oci_compartment_id: str,
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
+    floci_startup_timeout: int,
+    floci_tmpfs: dict[str, str] | None,
+    floci_mem_limit: str | None,
+    floci_env: Mapping[str, str] | None,
+    floci_platform: str | None,
 ) -> Generator[FlociOCIService, None, None]:
     """Start and yield a ready Floci OCI emulator service container.
 
@@ -635,6 +746,11 @@ def floci_oci_service(
         container_port=FLOCI_CONTAINER_PORTS["oci"],
         health_path=FLOCI_HEALTH_PATHS["oci"],
         isolation_level=xdist_floci_isolation_level,
+        timeout=floci_startup_timeout,
+        tmpfs=floci_tmpfs,
+        mem_limit=floci_mem_limit,
+        env=floci_env,
+        platform=floci_platform,
     ) as service:
         yield FlociOCIService(
             container=service.container,
@@ -687,6 +803,11 @@ def floci_aws_service(
     floci_aws_secret_key: str,
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
+    floci_startup_timeout: int,
+    floci_tmpfs: dict[str, str] | None,
+    floci_mem_limit: str | None,
+    floci_env: Mapping[str, str] | None,
+    floci_platform: str | None,
 ) -> Generator[FlociAWSService, None, None]:
     """Start and yield a ready Floci AWS emulator service container.
 
@@ -700,6 +821,11 @@ def floci_aws_service(
         container_port=FLOCI_CONTAINER_PORTS["aws"],
         health_path=FLOCI_HEALTH_PATHS["aws"],
         isolation_level=xdist_floci_isolation_level,
+        timeout=floci_startup_timeout,
+        tmpfs=floci_tmpfs,
+        mem_limit=floci_mem_limit,
+        env=floci_env,
+        platform=floci_platform,
     ) as service:
         yield FlociAWSService(
             container=service.container,
@@ -745,6 +871,11 @@ def floci_az_service(
     floci_az_account_key: str,
     floci_resource_prefix: str,
     xdist_floci_isolation_level: XdistIsolationLevel,
+    floci_startup_timeout: int,
+    floci_tmpfs: dict[str, str] | None,
+    floci_mem_limit: str | None,
+    floci_env: Mapping[str, str] | None,
+    floci_platform: str | None,
 ) -> Generator[FlociAzureService, None, None]:
     """Start and yield a ready Floci Azure emulator service container.
 
@@ -758,6 +889,11 @@ def floci_az_service(
         container_port=FLOCI_CONTAINER_PORTS["azure"],
         health_path=FLOCI_HEALTH_PATHS["azure"],
         isolation_level=xdist_floci_isolation_level,
+        timeout=floci_startup_timeout,
+        tmpfs=floci_tmpfs,
+        mem_limit=floci_mem_limit,
+        env=floci_env,
+        platform=floci_platform,
     ) as service:
         yield FlociAzureService(
             container=service.container,

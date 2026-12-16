@@ -3,6 +3,114 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+0.22.0 (2026-12-16)
+-------------------
+
+Added
+~~~~~
+
+* Container network helpers and streaming read-replica fixtures for multi-container setups. Added
+  ``ContainerService.ensure_network()``, ``network`` and ``network_aliases`` options on container creation, and
+  ``ServiceContainer.container_port``. Also added ``PostgresReplicationService`` / ``postgres_replication_service`` and
+  ``MySQLReplicationService`` / ``mysql_replication_service``
+  (`#229 <https://github.com/litestar-org/pytest-databases/pull/229>`_,
+  `gh-194 <https://github.com/litestar-org/pytest-databases/issues/194>`_).
+* Clientless MailDotNull HTTP and SMTP mock provider in ``pytest_databases.docker.maildotnull``. Added
+  ``MailDotNullService`` (``maildotnull/maildotnull:0.1.18`` with ``HOSTNAME=0.0.0.0``),
+  ``provide_maildotnull_service``, ``maildotnull_service``, and function-scoped ``maildotnull_inbox``. Includes
+  standard-library REST helpers for ``/api/messages`` and ``/api/error-testing``
+  (`#232 <https://github.com/litestar-org/pytest-databases/pull/232>`_,
+  `gh-211 <https://github.com/litestar-org/pytest-databases/issues/211>`_).
+* ``ServiceReadinessTimeoutError`` exported from ``pytest_databases``. Inherits from both ``TimeoutError`` and
+  ``ValueError`` and is raised on readiness timeouts
+  (`#228 <https://github.com/litestar-org/pytest-databases/pull/228>`_,
+  `gh-212 <https://github.com/litestar-org/pytest-databases/issues/212>`_).
+* PostgreSQL 19 family fixtures (``postgres_19_service``, ``pgvector_19_service``, and ``paradedb_19_service``).
+  Default images moved to PostgreSQL 19 for PostgreSQL, pgvector, and ParadeDB; AlloyDB Omni remains at 18
+  (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_).
+* Flavor-specific PostgreSQL isolation and template overrides (``xdist_pgvector_isolation_level``,
+  ``xdist_paradedb_isolation_level``, ``xdist_alloydb_omni_isolation_level``, plus matching ``*_template_name``,
+  ``*_template_setup``, ``*_template_lock_dir``, ``*_template_fingerprint_sources``, and ``*_template_options``
+  fixtures). Also added container tuning fixtures for Docker and embedded PostgreSQL
+  (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_,
+  `gh-215 <https://github.com/litestar-org/pytest-databases/issues/215>`_).
+* ``mysql_2610_service`` (``mysql:26.10``) and ``mariadb_131_service`` (``mariadb:13.1``) versioned fixtures.
+  Default LTS images remain ``mysql:8.4`` and ``mariadb:11.4``
+  (`#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
+  `gh-224 <https://github.com/litestar-org/pytest-databases/issues/224>`_).
+* ``OracleADBService.mtls_connection_config`` property returning the six mTLS keyword arguments for
+  ``oracledb.connect(**...)``
+  (`#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
+  `gh-217 <https://github.com/litestar-org/pytest-databases/issues/217>`_).
+* ``spanner_startup_timeout``, ``azure_blob_image``, ``azure_blob_startup_timeout``,
+  ``xdist_azure_blob_isolation_level`` (standard-named alias), ``cockroachdb_startup_timeout``, and
+  ``FlociAzureService`` container helpers
+  (`#233 <https://github.com/litestar-org/pytest-databases/pull/233>`_,
+  `#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
+  `gh-218 <https://github.com/litestar-org/pytest-databases/issues/218>`_,
+  `gh-219 <https://github.com/litestar-org/pytest-databases/issues/219>`_,
+  `gh-222 <https://github.com/litestar-org/pytest-databases/issues/222>`_,
+  `gh-224 <https://github.com/litestar-org/pytest-databases/issues/224>`_).
+* Opt-in port, platform, startup timeout, ``init_sql``, and container tuning fixtures for MySQL, MariaDB, SQL Server,
+  Oracle, Db2, CockroachDB, Sybase, MongoDB, YugabyteDB, Spanner, BigQuery, Pub/Sub, Azure Blob, Snowflake, GizmoSQL,
+  Floci, LocalStack, and RustFS
+  (`gh-225 <https://github.com/litestar-org/pytest-databases/issues/225>`_).
+
+Changed
+~~~~~~~
+
+* Updated default images for PgBouncer (``edoburu/pgbouncer:v1.26.1-p1``), IBM Db2
+  (``icr.io/db2_community/db2:12.1.6.0``), Floci (``2.7.0``, ``0.19.0``, ``0.15.0``, ``0.9.0``), Google Cloud Pub/Sub
+  (``596.0.0-emulators``), Elasticsearch (``7.17.28``, ``8.19.26``, ``9.5.7``), RabbitMQ (``4.4-management``), Redpanda
+  (``v26.3.2``), and Cloudflare (``node:24-slim`` with Miniflare ``5.20261210.0``)
+  (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_,
+  `#233 <https://github.com/litestar-org/pytest-databases/pull/233>`_,
+  `#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_).
+* Extracted shared connection, S3, TLS HTTP, file-locking, init-script, loopback proxy, and env-parsing helpers into
+  ``pytest_databases.helpers``. Unified archive validation in ``pytest_databases.types`` with no public API changes
+  (`#227 <https://github.com/litestar-org/pytest-databases/pull/227>`_).
+* Updated CI with a compatibility canary, section-aware ``pyproject.toml`` and ``uv.lock`` diffs, a standalone
+  ``embedded_postgres`` lane, outer ``pytest-xdist`` workers, and scoped extras. Added the manual ``ci-full.yml``
+  workflow and updated dev dependencies and pre-commit hooks
+  (`#226 <https://github.com/litestar-org/pytest-databases/pull/226>`_).
+
+Fixed
+~~~~~
+
+* Recovered non-running HTTP 409 orphan containers and wrapped container startup in per-service ``FileLock`` locks.
+  Bounded readiness log tails to 200 lines with full-log fallback, and switched transient container teardown to
+  immediate ``kill()`` plus ``remove(force=True)``
+  (`#228 <https://github.com/litestar-org/pytest-databases/pull/228>`_,
+  `gh-212 <https://github.com/litestar-org/pytest-databases/issues/212>`_).
+* Updated embedded PostgreSQL with UTF-8 locale fallback, file-locked ``_SharedCluster`` leases, cluster-scoped
+  template locks, and lazy deduplicated ``postgres_any_service``. Added Docker ``exec_sql`` timeouts, template teardown
+  locks, TCP readiness prechecks, and AlloyDB Omni 17 and 18 ``alloydb_omni_command`` override wiring
+  (`#230 <https://github.com/litestar-org/pytest-databases/pull/230>`_,
+  `gh-213 <https://github.com/litestar-org/pytest-databases/issues/213>`_,
+  `gh-214 <https://github.com/litestar-org/pytest-databases/issues/214>`_).
+* Fixed single-pass ``1521``/``1522`` port substitution in ``rewrite_tnsnames``. Propagated session ``lock_dir`` across
+  Oracle user locks, process config, and ``init_sql`` markers
+  (`#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
+  `gh-216 <https://github.com/litestar-org/pytest-databases/issues/216>`_).
+* Guarded Spanner shutdown logging against re-entrant stderr errors and isolated Azure Blob containers per xdist
+  worker. Added per-worker Snowflake database isolation with locked bootstrap, switched BigQuery default datasets to
+  ``test_dataset`` with ``0.5s`` polling, and kept xdist worker suffixes on Floci and RustFS env overrides
+  (`#233 <https://github.com/litestar-org/pytest-databases/pull/233>`_,
+  `gh-218 <https://github.com/litestar-org/pytest-databases/issues/218>`_,
+  `gh-219 <https://github.com/litestar-org/pytest-databases/issues/219>`_,
+  `gh-220 <https://github.com/litestar-org/pytest-databases/issues/220>`_,
+  `gh-221 <https://github.com/litestar-org/pytest-databases/issues/221>`_,
+  `gh-222 <https://github.com/litestar-org/pytest-databases/issues/222>`_).
+* Seeded ``DBNAME=ptdb_0`` on IBM Db2 under xdist ``"database"`` isolation so worker 0 skips duplicate database
+  creation. Narrowed log error suppression to ``(DockerException, OSError)``
+  (`#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
+  `gh-223 <https://github.com/litestar-org/pytest-databases/issues/223>`_).
+* Added ``tcp_port_open`` readiness prechecks before CLI probes in MySQL, MariaDB, and SQL Server, plus thread-safe
+  per-container ``sqlcmd`` path caching. Propagated session ``lock_dir`` across SQL Server, MongoDB, and Sybase, and
+  preserved ``ServiceReadinessTimeoutError`` on Sybase timeouts
+  (`#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
+  `gh-224 <https://github.com/litestar-org/pytest-databases/issues/224>`_).
+
 0.21.0 (2026-12-08)
 -------------------
 

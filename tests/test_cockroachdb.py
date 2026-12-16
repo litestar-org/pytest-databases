@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,8 @@ from pytest_databases.types import ServiceContainer
 from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from _pytest.pytester import Pytester
 
 
@@ -361,7 +364,15 @@ def test_cockroachdb_service_exec_sql_and_public_helper(
 
 def test_cockroachdb_all_fixtures_inprocess(monkeypatch: pytest.MonkeyPatch, pytester: Pytester) -> None:
     """Exercise all CockroachDB session fixtures in-process with a mocked provide_cockroachdb_service."""
-    monkeypatch.delenv("COCKROACHDB_STARTUP_TIMEOUT", raising=False)
+    for var in (
+        "COCKROACHDB_STARTUP_TIMEOUT",
+        "COCKROACHDB_PORT",
+        "COCKROACHDB_SHM_SIZE",
+        "COCKROACHDB_MEM_LIMIT",
+        "COCKROACHDB_COMMAND",
+        "COCKROACHDB_PLATFORM",
+    ):
+        monkeypatch.delenv(var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
@@ -386,6 +397,15 @@ def test_cockroachdb_all_fixtures_inprocess(monkeypatch: pytest.MonkeyPatch, pyt
         )
 
     def test_all(request):
+        none_fixtures = {
+            "cockroachdb_command",
+            "cockroachdb_env",
+            "cockroachdb_mem_limit",
+            "cockroachdb_platform",
+            "cockroachdb_port",
+            "cockroachdb_shm_size",
+            "cockroachdb_tmpfs",
+        }
         with patch.object(crdb_mod, "provide_cockroachdb_service", _fake_provide):
             for name in crdb_mod.__all__:
                 if name.isupper() or name in {
@@ -398,6 +418,8 @@ def test_cockroachdb_all_fixtures_inprocess(monkeypatch: pytest.MonkeyPatch, pyt
                 value = request.getfixturevalue(name)
                 if name == "cockroachdb_startup_timeout":
                     assert value == 60
+                elif name in none_fixtures:
+                    assert value is None
                 else:
                     assert value is not None
     """)
@@ -485,3 +507,175 @@ def test_provide_cockroachdb_service_timeout_validation(
         ):
             pass
         assert mock_docker.run.call_args.kwargs["timeout"] == timeout
+
+
+@pytest.mark.parametrize(
+    (
+        "env_overrides",
+        "command_override",
+        "tmpfs_override",
+        "env_override",
+        "expected_port",
+        "expected_shm",
+        "expected_mem",
+        "expected_cmd",
+        "expected_platform",
+    ),
+    [
+        pytest.param(
+            {},
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "start-single-node --insecure",
+            None,
+            id="defaults-none",
+        ),
+        pytest.param(
+            {
+                "COCKROACHDB_PORT": " ",
+                "COCKROACHDB_SHM_SIZE": " ",
+                "COCKROACHDB_MEM_LIMIT": "",
+                "COCKROACHDB_COMMAND": "   ",
+                "COCKROACHDB_PLATFORM": "",
+            },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "start-single-node --insecure",
+            None,
+            id="blank-env",
+        ),
+        pytest.param(
+            {
+                "COCKROACHDB_PORT": "26258",
+                "COCKROACHDB_SHM_SIZE": " 512m ",
+                "COCKROACHDB_MEM_LIMIT": " 2g ",
+                "COCKROACHDB_COMMAND": 'start-single-node --insecure "--max-sql-memory=25%"',
+                "COCKROACHDB_PLATFORM": " linux/amd64 ",
+            },
+            None,
+            {"/cockroach/cockroach-data": "size=256m"},
+            MappingProxyType({"COCKROACH_SKIP_ENABLING_DIAGNOSTIC_REPORTING": "true"}),
+            26258,
+            "512m",
+            "2g",
+            ["start-single-node", "--insecure", "--max-sql-memory=25%"],
+            "linux/amd64",
+            id="env-parsed",
+        ),
+        pytest.param(
+            {},
+            ("start-single-node", "--insecure", "--max-sql-memory=25%"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ["start-single-node", "--insecure", "--max-sql-memory=25%"],
+            None,
+            id="tuple-command-normalized",
+        ),
+        pytest.param(
+            {},
+            "start-single-node --insecure --cache=25%",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "start-single-node --insecure --cache=25%",
+            None,
+            id="str-command-preserved",
+        ),
+    ],
+)
+def test_cockroachdb_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_overrides: dict[str, str],
+    command_override: str | Sequence[str] | None,
+    tmpfs_override: dict[str, str] | None,
+    env_override: Mapping[str, str] | None,
+    expected_port: int | None,
+    expected_shm: str | None,
+    expected_mem: str | None,
+    expected_cmd: str | list[str],
+    expected_platform: str | None,
+) -> None:
+    """Verify CockroachDB tuning env parsing, command normalization, and docker_service.run forwarding."""
+    for var in (
+        "COCKROACHDB_PORT",
+        "COCKROACHDB_SHM_SIZE",
+        "COCKROACHDB_MEM_LIMIT",
+        "COCKROACHDB_COMMAND",
+        "COCKROACHDB_PLATFORM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for key, value in env_overrides.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("pytest_databases.docker.cockroachdb.get_xdist_worker_num", lambda: None)
+
+    resolved_port = unwrap_fixture(cockroachdb.cockroachdb_port)()
+    resolved_shm = unwrap_fixture(cockroachdb.cockroachdb_shm_size)()
+    resolved_mem = unwrap_fixture(cockroachdb.cockroachdb_mem_limit)()
+    resolved_cmd = unwrap_fixture(cockroachdb.cockroachdb_command)()
+    resolved_platform = unwrap_fixture(cockroachdb.cockroachdb_platform)()
+    assert resolved_port == expected_port
+    assert resolved_shm == expected_shm
+    assert resolved_mem == expected_mem
+    assert resolved_platform == expected_platform
+    assert unwrap_fixture(cockroachdb.cockroachdb_tmpfs)() is None
+    assert unwrap_fixture(cockroachdb.cockroachdb_env)() is None
+    if env_overrides.get("COCKROACHDB_COMMAND", "").strip():
+        assert resolved_cmd == expected_cmd
+    else:
+        assert resolved_cmd is None
+
+    mock_docker = MagicMock()
+    mock_container = MagicMock()
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=expected_port or 26257,
+        container=mock_container,
+    )
+
+    effective_cmd_arg = command_override if command_override is not None else resolved_cmd
+    service_gen = unwrap_fixture(cockroachdb.cockroachdb_service)(
+        mock_docker,
+        "database",
+        {"sslmode": "disable"},
+        "cockroachdb/cockroach:latest",
+        60,
+        resolved_port,
+        effective_cmd_arg,
+        tmpfs_override,
+        resolved_shm,
+        resolved_mem,
+        env_override,
+        resolved_platform,
+    )
+    svc = next(service_gen)
+    assert svc.database == "pytest_databases"
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == expected_port
+    assert run_kwargs["command"] == expected_cmd
+    assert type(run_kwargs["command"]) is type(expected_cmd)
+    assert run_kwargs["shm_size"] == expected_shm
+    assert run_kwargs["mem_limit"] == expected_mem
+    assert run_kwargs["tmpfs"] == tmpfs_override
+    assert run_kwargs["platform"] == expected_platform
+    if env_override is not None:
+        assert type(run_kwargs["env"]) is dict
+        assert run_kwargs["env"] == dict(env_override)
+    else:
+        assert run_kwargs["env"] is None

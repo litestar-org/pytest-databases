@@ -19,9 +19,13 @@ from docker.errors import APIError
 from pytest_databases.helpers import (
     build_service_url,
     container_file_lock,
+    env_command,
     env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     run_container_init_scripts,
     tcp_port_open,
 )
@@ -36,6 +40,7 @@ if TYPE_CHECKING:
     from pytest_databases.types import XdistIsolationLevel
 
 __all__ = (
+    "DEFAULT_MSSQL_STARTUP_TIMEOUT",
     "MSSQL_DATABASE",
     "MSSQL_PASSWORD",
     "MSSQL_USER",
@@ -48,16 +53,25 @@ __all__ = (
     "mssql_2022_service",
     "mssql_2025_image",
     "mssql_2025_service",
+    "mssql_command",
     "mssql_database",
+    "mssql_env",
     "mssql_image",
+    "mssql_init_sql",
+    "mssql_mem_limit",
     "mssql_password",
+    "mssql_platform",
     "mssql_port",
     "mssql_service",
+    "mssql_shm_size",
+    "mssql_startup_timeout",
+    "mssql_tmpfs",
     "mssql_user",
     "provide_mssql_service",
     "xdist_mssql_isolation_level",
 )
 
+DEFAULT_MSSQL_STARTUP_TIMEOUT = 180
 MSSQL_USER = "sa"
 MSSQL_PASSWORD = "Super-secret1"
 MSSQL_DATABASE = "pytest_databases"
@@ -324,8 +338,11 @@ def provide_mssql_service(
     env: Mapping[str, str] | None = None,
     mem_limit: str | None = None,
     shm_size: int | str | None = None,
+    tmpfs: dict[str, str] | None = None,
+    command: str | Sequence[str] | None = None,
+    platform: str | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
-    timeout: int = 180,
+    timeout: int = DEFAULT_MSSQL_STARTUP_TIMEOUT,
     pause: float = 1.0,
 ) -> Generator[MSSQLService, None, None]:
     """Start and manage a SQL Server container service.
@@ -334,9 +351,35 @@ def provide_mssql_service(
     ``env`` values (such as ``MSSQL_AGENT_ENABLED="true"``, ``MSSQL_PID``, or ``MSSQL_COLLATION``)
     merge over the default container environment, and ``init_sql`` runs once per database.
 
+    Args:
+        docker_service: The container service manager.
+        xdist_mssql_isolation_level: xdist isolation strategy (``"database"`` or ``"server"``).
+        image: SQL Server container image.
+        name: Logical container service name.
+        mssql_user: Application or SA login name.
+        mssql_password: Login password.
+        mssql_database: Base database name to prepare.
+        host_port: Optional pinned host TCP port for SQL Server port 1433.
+        env: Optional extra container environment variables merged over defaults.
+        mem_limit: Optional container memory limit (for example ``"4g"``).
+        shm_size: Optional ``/dev/shm`` size forwarded to container creation.
+        tmpfs: Optional container tmpfs mount mapping.
+        command: Optional container command override.
+        platform: Optional target container platform (for example ``"linux/amd64"``).
+        init_sql: Optional T-SQL statement, file path, or sequence executed once per database.
+        timeout: Maximum startup wait time in seconds (must be a positive integer).
+        pause: Sleep interval in seconds between readiness polling attempts.
+
     Yields:
         Active :class:`MSSQLService` instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}"
+        raise ValueError(msg)
+    effective_command = normalize_command(command)
     resolved_name, db_name = _resolve_mssql_targets(name, mssql_database, xdist_mssql_isolation_level)
     sa_password = str(env["MSSQL_SA_PASSWORD"]) if env and "MSSQL_SA_PASSWORD" in env else mssql_password
 
@@ -364,6 +407,7 @@ def provide_mssql_service(
         check=check,
         container_port=1433,
         name=resolved_name,
+        command=effective_command,
         env=container_env,
         timeout=timeout,
         pause=pause,
@@ -371,6 +415,8 @@ def provide_mssql_service(
         host_port=host_port,
         mem_limit=mem_limit,
         shm_size=shm_size,
+        tmpfs=tmpfs,
+        platform=platform,
     ) as service:
         _prepare_database(
             service.container,
@@ -456,6 +502,54 @@ def mssql_port() -> int | None:
     return env_port("MSSQL_PORT")
 
 
+@pytest.fixture(scope="session")
+def mssql_startup_timeout() -> int:
+    """Return the startup timeout in seconds for SQL Server containers from ``MSSQL_STARTUP_TIMEOUT``."""
+    return env_positive_int("MSSQL_STARTUP_TIMEOUT", DEFAULT_MSSQL_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def mssql_shm_size() -> int | str | None:
+    """Return an optional ``/dev/shm`` size override for SQL Server containers from ``MSSQL_SHM_SIZE``."""
+    return env_str("MSSQL_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def mssql_mem_limit() -> str | None:
+    """Return an optional memory limit override for SQL Server containers from ``MSSQL_MEM_LIMIT``."""
+    return env_str("MSSQL_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def mssql_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for SQL Server containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def mssql_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into SQL Server containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def mssql_command() -> str | Sequence[str] | None:
+    """Return an optional container command override for SQL Server containers from ``MSSQL_COMMAND``."""
+    return env_command("MSSQL_COMMAND")
+
+
+@pytest.fixture(scope="session")
+def mssql_platform() -> str | None:
+    """Return an optional container platform override for SQL Server containers from ``MSSQL_PLATFORM``."""
+    return env_str("MSSQL_PLATFORM")
+
+
+@pytest.fixture(scope="session")
+def mssql_init_sql() -> str | Path | Sequence[str | Path] | None:
+    """Return optional one-shot T-SQL statements or ``.sql`` paths executed after database preparation."""
+    return None
+
+
 @pytest.fixture(autouse=False, scope="session")
 def mssql_2022_service(
     docker_service: DockerService,
@@ -465,6 +559,14 @@ def mssql_2022_service(
     mssql_password: str,
     mssql_database: str,
     mssql_port: int | None,
+    mssql_startup_timeout: int,
+    mssql_shm_size: int | str | None,
+    mssql_mem_limit: str | None,
+    mssql_tmpfs: dict[str, str] | None,
+    mssql_env: Mapping[str, str] | None,
+    mssql_command: str | Sequence[str] | None,
+    mssql_platform: str | None,
+    mssql_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[MSSQLService, None, None]:
     """Provide a running SQL Server 2022 container service.
 
@@ -480,6 +582,14 @@ def mssql_2022_service(
         mssql_password=mssql_password,
         mssql_database=mssql_database,
         host_port=mssql_port,
+        env=mssql_env,
+        mem_limit=mssql_mem_limit,
+        shm_size=mssql_shm_size,
+        tmpfs=mssql_tmpfs,
+        command=mssql_command,
+        platform=mssql_platform,
+        init_sql=mssql_init_sql,
+        timeout=mssql_startup_timeout,
     ) as service:
         yield service
 
@@ -493,6 +603,14 @@ def mssql_2025_service(
     mssql_password: str,
     mssql_database: str,
     mssql_port: int | None,
+    mssql_startup_timeout: int,
+    mssql_shm_size: int | str | None,
+    mssql_mem_limit: str | None,
+    mssql_tmpfs: dict[str, str] | None,
+    mssql_env: Mapping[str, str] | None,
+    mssql_command: str | Sequence[str] | None,
+    mssql_platform: str | None,
+    mssql_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[MSSQLService, None, None]:
     """Provide a running SQL Server 2025 container service.
 
@@ -508,6 +626,14 @@ def mssql_2025_service(
         mssql_password=mssql_password,
         mssql_database=mssql_database,
         host_port=mssql_port,
+        env=mssql_env,
+        mem_limit=mssql_mem_limit,
+        shm_size=mssql_shm_size,
+        tmpfs=mssql_tmpfs,
+        command=mssql_command,
+        platform=mssql_platform,
+        init_sql=mssql_init_sql,
+        timeout=mssql_startup_timeout,
     ) as service:
         yield service
 
@@ -522,6 +648,14 @@ def mssql_service(
     mssql_password: str,
     mssql_database: str,
     mssql_port: int | None,
+    mssql_startup_timeout: int,
+    mssql_shm_size: int | str | None,
+    mssql_mem_limit: str | None,
+    mssql_tmpfs: dict[str, str] | None,
+    mssql_env: Mapping[str, str] | None,
+    mssql_command: str | Sequence[str] | None,
+    mssql_platform: str | None,
+    mssql_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[MSSQLService, None, None]:
     """Provide the default SQL Server container service.
 
@@ -540,6 +674,14 @@ def mssql_service(
         mssql_password=mssql_password,
         mssql_database=mssql_database,
         host_port=mssql_port,
+        env=mssql_env,
+        mem_limit=mssql_mem_limit,
+        shm_size=mssql_shm_size,
+        tmpfs=mssql_tmpfs,
+        command=mssql_command,
+        platform=mssql_platform,
+        init_sql=mssql_init_sql,
+        timeout=mssql_startup_timeout,
     ) as service:
         yield service
 

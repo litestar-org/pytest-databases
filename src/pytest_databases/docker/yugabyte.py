@@ -13,14 +13,19 @@ from docker.errors import APIError
 
 from pytest_databases.helpers import (
     container_file_lock,
+    env_command,
+    env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     tcp_port_open,
 )
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
@@ -28,6 +33,7 @@ if TYPE_CHECKING:
     from pytest_databases.types import XdistIsolationLevel
 
 __all__ = (
+    "DEFAULT_YUGABYTE_STARTUP_TIMEOUT",
     "YUGABYTE_DATABASE",
     "YUGABYTE_DB",
     "YUGABYTE_PASSWORD",
@@ -37,13 +43,22 @@ __all__ = (
     "is_transient_yugabyte_error",
     "provide_yugabyte_service",
     "xdist_yugabyte_isolation_level",
+    "yugabyte_command",
     "yugabyte_database",
+    "yugabyte_env",
     "yugabyte_image",
+    "yugabyte_mem_limit",
     "yugabyte_password",
+    "yugabyte_platform",
+    "yugabyte_port",
     "yugabyte_service",
+    "yugabyte_shm_size",
+    "yugabyte_startup_timeout",
+    "yugabyte_tmpfs",
     "yugabyte_user",
 )
 
+DEFAULT_YUGABYTE_STARTUP_TIMEOUT = 120
 YUGABYTE_USER = "yugabyte"
 YUGABYTE_PASSWORD = "yugabyte"
 YUGABYTE_DB = "yugabyte"
@@ -84,12 +99,26 @@ def provide_yugabyte_service(
     user: str,
     password: str,
     database: str,
+    host_port: int | None = None,
+    timeout: int = DEFAULT_YUGABYTE_STARTUP_TIMEOUT,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    command: str | Sequence[str] | None = None,
+    platform: str | None = None,
 ) -> Generator[YugabyteService, None, None]:
     """Start a YugabyteDB container, provision the test role and database, and verify readiness.
 
     Yields:
         YugabyteService: Started YugabyteDB container service metadata.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
 
     def yugabyte_responsive(_service: ServiceContainer) -> bool:
         exit_code, output = _exec_ysqlsh(_service.container, "SELECT 1")
@@ -105,14 +134,24 @@ def provide_yugabyte_service(
         else:
             db_name += suffix
 
+    effective_command = (
+        normalize_command(command) or f"bin/yugabyted start --background=false --tserver_flags={YUGABYTE_TSERVER_FLAGS}"
+    )
+
     with docker_service.run(
         image=image,
         container_port=5433,
         check=yugabyte_responsive,
         name=container_name,
-        command=f"bin/yugabyted start --background=false --tserver_flags={YUGABYTE_TSERVER_FLAGS}",
+        command=effective_command,
+        env=dict(env) if env is not None else None,
+        host_port=host_port,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        tmpfs=tmpfs,
+        platform=platform,
         transient=isolation_level == "server",
-        timeout=120,
+        timeout=timeout,
         pause=1.0,
     ) as service:
         with container_file_lock(
@@ -188,6 +227,54 @@ def yugabyte_database() -> str:
 
 
 @pytest.fixture(scope="session")
+def yugabyte_port() -> int | None:
+    """Optional pinned host TCP port for YugabyteDB (``YUGABYTE_PORT``)."""
+    return env_port("YUGABYTE_PORT")
+
+
+@pytest.fixture(scope="session")
+def yugabyte_startup_timeout() -> int:
+    """Maximum seconds to wait for YugabyteDB container startup (``YUGABYTE_STARTUP_TIMEOUT``)."""
+    return env_positive_int("YUGABYTE_STARTUP_TIMEOUT", DEFAULT_YUGABYTE_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def yugabyte_shm_size() -> int | str | None:
+    """Optional shared-memory size override for the YugabyteDB container (``YUGABYTE_SHM_SIZE``)."""
+    return env_str("YUGABYTE_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def yugabyte_mem_limit() -> str | None:
+    """Optional memory limit override for the YugabyteDB container (``YUGABYTE_MEM_LIMIT``)."""
+    return env_str("YUGABYTE_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def yugabyte_tmpfs() -> dict[str, str] | None:
+    """Optional tmpfs mount mapping for the YugabyteDB container."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def yugabyte_env() -> Mapping[str, str] | None:
+    """Optional extra environment variables for the YugabyteDB container."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def yugabyte_command() -> str | Sequence[str] | None:
+    """Optional container command override for YugabyteDB (``YUGABYTE_COMMAND``)."""
+    return env_command("YUGABYTE_COMMAND")
+
+
+@pytest.fixture(scope="session")
+def yugabyte_platform() -> str | None:
+    """Optional container platform override for YugabyteDB (``YUGABYTE_PLATFORM``)."""
+    return env_str("YUGABYTE_PLATFORM")
+
+
+@pytest.fixture(scope="session")
 def yugabyte_service(
     docker_service: DockerService,
     xdist_yugabyte_isolation_level: XdistIsolationLevel,
@@ -195,6 +282,14 @@ def yugabyte_service(
     yugabyte_user: str,
     yugabyte_password: str,
     yugabyte_database: str,
+    yugabyte_port: int | None,
+    yugabyte_startup_timeout: int,
+    yugabyte_shm_size: int | str | None,
+    yugabyte_mem_limit: str | None,
+    yugabyte_tmpfs: dict[str, str] | None,
+    yugabyte_env: Mapping[str, str] | None,
+    yugabyte_command: str | Sequence[str] | None,
+    yugabyte_platform: str | None,
 ) -> Generator[YugabyteService, None, None]:
     """Provide a session-scoped YugabyteDB service container.
 
@@ -208,6 +303,14 @@ def yugabyte_service(
         user=yugabyte_user,
         password=yugabyte_password,
         database=yugabyte_database,
+        host_port=yugabyte_port,
+        timeout=yugabyte_startup_timeout,
+        shm_size=yugabyte_shm_size,
+        mem_limit=yugabyte_mem_limit,
+        tmpfs=yugabyte_tmpfs,
+        env=yugabyte_env,
+        command=yugabyte_command,
+        platform=yugabyte_platform,
     ) as service:
         yield service
 

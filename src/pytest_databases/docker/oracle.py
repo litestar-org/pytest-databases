@@ -25,10 +25,13 @@ from pytest_databases._service import ContainerService
 from pytest_databases.helpers import (
     build_service_url,
     container_file_lock,
+    env_command,
     env_port,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
     has_external_fixture_override,
+    normalize_command,
     run_container_init_once,
     run_container_init_scripts,
     simple_string_hash,
@@ -93,14 +96,21 @@ __all__ = (
     "oracle_adb_wallet_dir",
     "oracle_adb_wallet_password",
     "oracle_adb_workload_type",
+    "oracle_command",
+    "oracle_env",
+    "oracle_init_sql",
+    "oracle_mem_limit",
     "oracle_password",
+    "oracle_platform",
     "oracle_port",
     "oracle_processes",
     "oracle_responsive",
     "oracle_service",
+    "oracle_shm_size",
     "oracle_startup_connection",
     "oracle_startup_timeout",
     "oracle_system_password",
+    "oracle_tmpfs",
     "oracle_user",
     "parse_tnsnames",
     "provide_oracle_adb_service",
@@ -1078,6 +1088,9 @@ def provide_oracle_service(
     volumes: dict[str, dict[str, str]] | list[str] | None = None,
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
+    command: str | Sequence[str] | None = None,
+    platform: str | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
     processes: int | None = None,
     timeout: int = 180,
@@ -1103,6 +1116,9 @@ def provide_oracle_service(
         volumes: Optional container volume mounts.
         shm_size: Optional ``/dev/shm`` size (important for larger Oracle SGA configurations).
         mem_limit: Optional container memory limit (for example ``"4g"``).
+        tmpfs: Optional container tmpfs mount mapping.
+        command: Optional container command override.
+        platform: Optional target container platform (for example ``"linux/amd64"``).
         init_sql: Optional SQL/PLSQL statement, file path, or sequence executed once per target user/PDB.
         processes: Optional positive integer target for Oracle's ``processes`` SPFILE parameter.
         timeout: Maximum startup wait time in seconds.
@@ -1118,6 +1134,7 @@ def provide_oracle_service(
     pause = _validate_positive_pause(pause, name="pause")
     if processes is not None:
         _validate_positive_timeout(processes, name="processes")
+    effective_command = normalize_command(command)
     worker_num, resolved_name, effective_user = _resolve_oracle_targets(name, user, isolation_level)
     check = _build_oracle_readiness_check(
         effective_user=effective_user,
@@ -1138,6 +1155,9 @@ def provide_oracle_service(
         volumes=volumes,
         shm_size=shm_size,
         mem_limit=mem_limit,
+        tmpfs=tmpfs,
+        command=effective_command,
+        platform=platform,
         env=_build_oracle_env(user=user, password=password, system_password=system_password, extra_env=env),
     ) as service:
         yield _finalize_oracle_service(
@@ -1173,6 +1193,8 @@ def provide_oracle_adb_service(
     devices: list[str] | None = None,
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
+    platform: str | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
     filesystemio_options: str | None = DEFAULT_ORACLE_ADB_FILESYSTEMIO_OPTIONS,
     timeout: int = 420,
@@ -1205,6 +1227,8 @@ def provide_oracle_adb_service(
         devices: Optional device mappings for the container runtime host (for example ``["/dev/fuse"]``).
         shm_size: Optional ``/dev/shm`` size forwarded to container creation.
         mem_limit: Optional container memory limit forwarded to container creation.
+        tmpfs: Optional container tmpfs mount mapping.
+        platform: Optional target container platform (for example ``"linux/amd64"``).
         init_sql: Optional SQL/PLSQL statement, file path, or sequence executed once per target user/service.
         filesystemio_options: ``filesystemio_options`` value written to the server parameter file before the
             database starts (``NONE``, ``ASYNC``, ``DIRECTIO``, or ``SETALL``), or ``None`` for the image default.
@@ -1249,6 +1273,8 @@ def provide_oracle_adb_service(
         volumes=volumes,
         shm_size=shm_size,
         mem_limit=mem_limit,
+        tmpfs=tmpfs,
+        platform=platform,
         entrypoint=entrypoint,
         command=command,
         env=_build_oracle_adb_env(
@@ -1488,6 +1514,48 @@ def oracle_processes() -> int | None:
 
 
 @pytest.fixture(autouse=False, scope="session")
+def oracle_shm_size() -> int | str | None:
+    """Return an optional ``/dev/shm`` size override for Oracle containers from ``ORACLE_SHM_SIZE``."""
+    return env_str("ORACLE_SHM_SIZE")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def oracle_mem_limit() -> str | None:
+    """Return an optional memory limit override for Oracle containers from ``ORACLE_MEM_LIMIT``."""
+    return env_str("ORACLE_MEM_LIMIT")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def oracle_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for Oracle containers."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def oracle_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into Oracle containers."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def oracle_command() -> str | Sequence[str] | None:
+    """Return an optional command override for Oracle 18c and 26ai containers from ``ORACLE_COMMAND``."""
+    return env_command("ORACLE_COMMAND")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def oracle_platform() -> str | None:
+    """Return an optional container platform override for Oracle containers from ``ORACLE_PLATFORM``."""
+    return env_str("ORACLE_PLATFORM")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def oracle_init_sql() -> str | Path | Sequence[str | Path] | None:
+    """Return optional one-shot SQL or PL/SQL statements or ``.sql`` paths run after user provisioning."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
 def oracle_26ai_service(
     docker_service: DockerService,
     xdist_oracle_isolation_level: XdistIsolationLevel,
@@ -1499,6 +1567,13 @@ def oracle_26ai_service(
     oracle_startup_timeout: int,
     oracle_26ai_port: int | None,
     oracle_processes: int | None,
+    oracle_shm_size: int | str | None,
+    oracle_mem_limit: str | None,
+    oracle_tmpfs: dict[str, str] | None,
+    oracle_env: Mapping[str, str] | None,
+    oracle_command: str | Sequence[str] | None,
+    oracle_platform: str | None,
+    oracle_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[OracleService, None, None]:
     """Session fixture providing an Oracle AI Database 26ai Free container service.
 
@@ -1515,6 +1590,13 @@ def oracle_26ai_service(
         docker_service=docker_service,
         isolation_level=xdist_oracle_isolation_level,
         host_port=oracle_26ai_port,
+        env=oracle_env,
+        shm_size=oracle_shm_size,
+        mem_limit=oracle_mem_limit,
+        tmpfs=oracle_tmpfs,
+        command=oracle_command,
+        platform=oracle_platform,
+        init_sql=oracle_init_sql,
         processes=oracle_processes,
         timeout=oracle_startup_timeout,
     ) as service:
@@ -1533,6 +1615,13 @@ def oracle_18c_service(
     oracle_startup_timeout: int,
     oracle_18c_port: int | None,
     oracle_processes: int | None,
+    oracle_shm_size: int | str | None,
+    oracle_mem_limit: str | None,
+    oracle_tmpfs: dict[str, str] | None,
+    oracle_env: Mapping[str, str] | None,
+    oracle_command: str | Sequence[str] | None,
+    oracle_platform: str | None,
+    oracle_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[OracleService, None, None]:
     """Session fixture providing an Oracle Database 18c XE container service.
 
@@ -1549,6 +1638,13 @@ def oracle_18c_service(
         docker_service=docker_service,
         isolation_level=xdist_oracle_isolation_level,
         host_port=oracle_18c_port,
+        env=oracle_env,
+        shm_size=oracle_shm_size,
+        mem_limit=oracle_mem_limit,
+        tmpfs=oracle_tmpfs,
+        command=oracle_command,
+        platform=oracle_platform,
+        init_sql=oracle_init_sql,
         processes=oracle_processes,
         timeout=oracle_startup_timeout,
     ) as service:
@@ -1573,6 +1669,12 @@ def oracle_adb_service(
     oracle_adb_filesystemio_options: str | None,
     oracle_adb_startup_timeout: int,
     oracle_adb_port: int | None,
+    oracle_shm_size: int | str | None,
+    oracle_mem_limit: str | None,
+    oracle_tmpfs: dict[str, str] | None,
+    oracle_env: Mapping[str, str] | None,
+    oracle_platform: str | None,
+    oracle_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[OracleADBService, None, None]:
     """Session fixture providing an Oracle Autonomous AI Database Free (26ai) container service.
 
@@ -1592,9 +1694,15 @@ def oracle_adb_service(
         isolation_level=xdist_oracle_isolation_level,
         tz=oracle_adb_tz,
         host_port=oracle_adb_port,
+        env=oracle_env,
         wallet_dir=oracle_adb_wallet_dir,
         volumes=oracle_adb_volumes,
         devices=oracle_adb_devices,
+        shm_size=oracle_shm_size,
+        mem_limit=oracle_mem_limit,
+        tmpfs=oracle_tmpfs,
+        platform=oracle_platform,
+        init_sql=oracle_init_sql,
         filesystemio_options=oracle_adb_filesystemio_options,
         timeout=oracle_adb_startup_timeout,
     ) as service:

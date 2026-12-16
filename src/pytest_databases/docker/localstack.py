@@ -9,30 +9,45 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, http_get_ok
+from pytest_databases.helpers import (
+    env_port,
+    env_positive_int,
+    env_str,
+    exec_output_to_bytes,
+    get_xdist_worker_num,
+    http_get_ok,
+)
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
     from pytest_databases._service import ContainerService
 
 __all__ = (
+    "DEFAULT_LOCALSTACK_STARTUP_TIMEOUT",
     "LocalStackService",
     "localstack_access_key",
     "localstack_auth_token",
+    "localstack_env",
     "localstack_image",
+    "localstack_mem_limit",
+    "localstack_platform",
+    "localstack_port",
     "localstack_region",
     "localstack_resource_prefix",
     "localstack_secret_key",
     "localstack_service",
     "localstack_services",
+    "localstack_startup_timeout",
+    "localstack_tmpfs",
     "provide_localstack_service",
     "xdist_localstack_isolation_level",
 )
 
+DEFAULT_LOCALSTACK_STARTUP_TIMEOUT = 60
 _LOCALSTACK_GATEWAY_PORT = 4566
 _DEFAULT_EMULATOR_IMAGE = "ministackorg/ministack:latest"
 
@@ -87,12 +102,43 @@ def provide_localstack_service(
     localstack_services: tuple[str, ...] | None,
     localstack_resource_prefix: str,
     xdist_localstack_isolation_level: XdistIsolationLevel,
+    *,
+    host_port: int | None = None,
+    timeout: int = DEFAULT_LOCALSTACK_STARTUP_TIMEOUT,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[LocalStackService, None, None]:
     """Start and yield a ready MiniStack or LocalStack service container.
 
+    Args:
+        container_service: Container lifecycle manager.
+        localstack_image: Container image tag.
+        localstack_region: Default AWS region.
+        localstack_access_key: AWS access key ID.
+        localstack_secret_key: AWS secret access key.
+        localstack_auth_token: Optional LocalStack auth token.
+        localstack_services: Optional allowlist of AWS service names.
+        localstack_resource_prefix: Worker-scoped resource prefix.
+        xdist_localstack_isolation_level: ``pytest-xdist`` isolation level.
+        host_port: Optional pinned host TCP port for gateway port 4566.
+        timeout: Maximum seconds to wait for container readiness.
+        tmpfs: Optional container tmpfs mount mapping.
+        mem_limit: Optional container memory limit string.
+        env: Optional extra environment variables merged over AWS credentials, ``SERVICES``, and auth token.
+        platform: Optional container platform override.
+
     Yields:
         A configured LocalStackService instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
+
     worker_num = get_xdist_worker_num()
     name = "localstack"
     transient = False
@@ -100,7 +146,7 @@ def provide_localstack_service(
         name = f"{name}_{worker_num}"
         transient = True
 
-    environment = {
+    environment: dict[str, str] = {
         "AWS_ACCESS_KEY_ID": localstack_access_key,
         "AWS_DEFAULT_REGION": localstack_region,
         "AWS_SECRET_ACCESS_KEY": localstack_secret_key,
@@ -109,6 +155,8 @@ def provide_localstack_service(
         environment["SERVICES"] = ",".join(localstack_services)
     if localstack_auth_token is not None:
         environment["LOCALSTACK_AUTH_TOKEN"] = localstack_auth_token
+    if env:
+        environment.update(env)
 
     def check(service: ServiceContainer) -> bool:
         if not _health_is_ready(service.host, service.port):
@@ -124,9 +172,13 @@ def provide_localstack_service(
         container_port=_LOCALSTACK_GATEWAY_PORT,
         env=environment,
         check=check,
-        timeout=60,
+        timeout=timeout,
         pause=0.5,
         transient=transient,
+        host_port=host_port,
+        tmpfs=tmpfs,
+        mem_limit=mem_limit,
+        platform=platform,
     ) as service:
         yield LocalStackService(
             host=service.host,
@@ -199,6 +251,42 @@ def localstack_resource_prefix() -> str:
 
 
 @pytest.fixture(scope="session")
+def localstack_port() -> int | None:
+    """Return an optional pinned host TCP port for LocalStack (``LOCALSTACK_PORT``)."""
+    return env_port("LOCALSTACK_PORT")
+
+
+@pytest.fixture(scope="session")
+def localstack_startup_timeout() -> int:
+    """Return the LocalStack emulator startup timeout in seconds (``LOCALSTACK_STARTUP_TIMEOUT``)."""
+    return env_positive_int("LOCALSTACK_STARTUP_TIMEOUT", DEFAULT_LOCALSTACK_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def localstack_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for LocalStack containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def localstack_mem_limit() -> str | None:
+    """Return an optional memory limit override for LocalStack containers (``LOCALSTACK_MEM_LIMIT``)."""
+    return env_str("LOCALSTACK_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def localstack_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into LocalStack containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def localstack_platform() -> str | None:
+    """Return an optional container platform override for LocalStack (``LOCALSTACK_PLATFORM``)."""
+    return env_str("LOCALSTACK_PLATFORM")
+
+
+@pytest.fixture(scope="session")
 def localstack_service(
     container_service: ContainerService,
     localstack_image: str,
@@ -209,6 +297,12 @@ def localstack_service(
     localstack_services: tuple[str, ...] | None,
     localstack_resource_prefix: str,
     xdist_localstack_isolation_level: XdistIsolationLevel,
+    localstack_port: int | None,
+    localstack_startup_timeout: int,
+    localstack_tmpfs: dict[str, str] | None,
+    localstack_mem_limit: str | None,
+    localstack_env: Mapping[str, str] | None,
+    localstack_platform: str | None,
 ) -> Generator[LocalStackService, None, None]:
     """Start and yield a ready LocalStack service container.
 
@@ -225,6 +319,12 @@ def localstack_service(
         localstack_services=localstack_services,
         localstack_resource_prefix=localstack_resource_prefix,
         xdist_localstack_isolation_level=xdist_localstack_isolation_level,
+        host_port=localstack_port,
+        timeout=localstack_startup_timeout,
+        tmpfs=localstack_tmpfs,
+        mem_limit=localstack_mem_limit,
+        env=localstack_env,
+        platform=localstack_platform,
     ) as service:
         yield service
 

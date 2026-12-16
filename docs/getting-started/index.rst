@@ -16,7 +16,7 @@ Install ``pytest-databases``, enable the provider plugins your tests need, and i
       :link: enabling-plugins
       :link-type: doc
 
-      Register provider plugins via ``pytest_plugins`` or ``register_plugins()``.
+      Register provider plugins with ``pytest_plugins`` or ``register_plugins()``.
 
    .. grid-item-card:: :octicon:`play` Basic Usage
       :link: basic-usage
@@ -28,7 +28,7 @@ Install ``pytest-databases``, enable the provider plugins your tests need, and i
       :link: configuration
       :link-type: doc
 
-      Configure Docker/Podman runtimes, container ownership, ``pytest-xdist`` isolation, and helpers.
+      Configure Docker or Podman runtimes, container ownership, ``pytest-xdist`` isolation, and helpers.
 
 .. toctree::
    :maxdepth: 1

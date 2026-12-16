@@ -1,7 +1,7 @@
 Supported Providers
 ===================
 
-``pytest-databases`` ships clientless fixture plugins across relational databases, distributed and analytical engines, document/KV/search stores, object storage, message brokers, and cloud emulators.
+``pytest-databases`` ships clientless fixture plugins for relational databases, analytical engines, document, key-value, and search stores, object storage, message brokers, and cloud emulators.
 
 Relational SQL
 --------------
@@ -103,12 +103,12 @@ Distributed and Analytical Engines
      - ``yugabyte_service``
      - ``database``
      - :doc:`yugabyte`
-   * - Google Cloud Spanner
+   * - Spanner
      - ``pytest_databases.docker.spanner``
      - ``spanner_service``
      - ``database``
      - :doc:`spanner`
-   * - Google BigQuery
+   * - BigQuery
      - ``pytest_databases.docker.bigquery``
      - ``bigquery_service``
      - ``server``
@@ -121,7 +121,7 @@ Distributed and Analytical Engines
    * - Teradata Vantage
      - ``pytest_databases.docker.teradata``
      - ``teradata_service`` / ``teradata_external_service``
-     - ``database``
+     - ``server``
      - :doc:`teradata`
    * - GizmoSQL (Arrow Flight SQL)
      - ``pytest_databases.docker.gizmosql``
@@ -209,7 +209,7 @@ Object Storage, Messaging, and Cloud Emulators
      - ``rabbitmq_service``
      - ``database``
      - :doc:`rabbitmq`
-   * - Google Cloud Pub/Sub
+   * - Pub/Sub
      - ``pytest_databases.docker.pubsub``
      - ``pubsub_service``
      - ``database``
@@ -219,7 +219,7 @@ Object Storage, Messaging, and Cloud Emulators
      - ``localstack_service``
      - ``database``
      - :doc:`localstack`
-   * - Floci (AWS, Azure, GCP, OCI)
+   * - Floci (AWS, Azure, Google Cloud, OCI)
      - ``pytest_databases.docker.floci``
      - ``floci_*_service``
      - ``database``
@@ -229,7 +229,7 @@ Object Storage, Messaging, and Cloud Emulators
      - ``cloudflare_service``
      - ``database``
      - :doc:`cloudflare`
-   * - MailDotNull (HTTP & SMTP)
+   * - MailDotNull (HTTP and SMTP)
      - ``pytest_databases.docker.maildotnull``
      - ``maildotnull_service`` / ``maildotnull_inbox``
      - ``server``

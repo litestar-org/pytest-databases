@@ -5,7 +5,7 @@ from __future__ import annotations
 import configparser
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -413,12 +413,27 @@ def test_sybase_service_live_database_isolation(pytester: pytest.Pytester) -> No
     result.assert_outcomes(passed=2)
 
 
-def test_sybase_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_sybase_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Sybase config and service fixtures execute in-process with mocked provider."""
+    for env_var in (
+        "SYBASE_IMAGE",
+        "SYBASE_USER",
+        "SYBASE_PASSWORD",
+        "SYBASE_DATABASE",
+        "SYBASE_STARTUP_TIMEOUT",
+        "SYBASE_ENABLE_MONITORING",
+        "SYBASE_PORT",
+        "SYBASE_SHM_SIZE",
+        "SYBASE_MEM_LIMIT",
+        "SYBASE_COMMAND",
+        "SYBASE_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
     import pytest
+    from pytest_databases.docker import sybase as sybase_mod
 
     pytest_plugins = ["pytest_databases.docker.sybase"]
 
@@ -428,21 +443,52 @@ def test_sybase_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     def test_fixtures(request: pytest.FixtureRequest) -> None:
         mock_svc = MagicMock()
+        captured_kwargs: dict[str, object] = {}
 
         @contextmanager
         def fake_svc(*args, **kwargs):
+            captured_kwargs.update(kwargs)
             yield mock_svc
 
+        nullable_defaults = {
+            "sybase_port",
+            "sybase_shm_size",
+            "sybase_mem_limit",
+            "sybase_tmpfs",
+            "sybase_env",
+            "sybase_command",
+            "sybase_platform",
+        }
+        skip_exports = {
+            "SybaseService",
+            "configure_sybase_monitoring",
+            "create_worker_database",
+            "exec_isql",
+            "provide_sybase_service",
+            "sybase_freetds_alias",
+            "validate_sybase_database_name",
+        }
         with patch("pytest_databases.docker.sybase.provide_sybase_service", side_effect=fake_svc):
-            assert request.getfixturevalue("sybase_image")
-            assert request.getfixturevalue("sybase_user") == "sa"
-            assert request.getfixturevalue("sybase_password")
-            assert request.getfixturevalue("sybase_database") == "master"
-            assert request.getfixturevalue("sybase_startup_timeout") == 300
-            assert request.getfixturevalue("sybase_enable_monitoring") is False
-            assert request.getfixturevalue("sybase_port") is None
-            assert request.getfixturevalue("xdist_sybase_isolation_level") == "database"
-            assert request.getfixturevalue("sybase_service") is mock_svc
+            for name in sybase_mod.__all__:
+                if name.isupper() or name in skip_exports:
+                    continue
+                value = request.getfixturevalue(name)
+                if name in nullable_defaults:
+                    assert value is None
+                elif name == "sybase_startup_timeout":
+                    assert value == 300
+                elif name == "sybase_enable_monitoring":
+                    assert value is False
+                elif name == "sybase_service":
+                    assert value is mock_svc
+                else:
+                    assert value is not None
+            assert captured_kwargs["shm_size"] is None
+            assert captured_kwargs["mem_limit"] is None
+            assert captured_kwargs["tmpfs"] is None
+            assert captured_kwargs["env"] is None
+            assert captured_kwargs["command"] is None
+            assert captured_kwargs["platform"] is None
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
@@ -783,3 +829,91 @@ def test_sybase_timeout_diagnostics_propagates_unrelated_errors(failing_method: 
 
     with pytest.raises(RuntimeError, match="unexpected failure"):
         _sybase_startup_timeout_error(ServiceReadinessTimeoutError("timed out"), fake_container, "isql")
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("SYBASE_SHM_SIZE", None, "sybase_shm_size", None, id="shm-unset"),
+        pytest.param("SYBASE_SHM_SIZE", "   ", "sybase_shm_size", None, id="shm-blank"),
+        pytest.param("SYBASE_SHM_SIZE", " 512m ", "sybase_shm_size", "512m", id="shm-set"),
+        pytest.param("SYBASE_MEM_LIMIT", None, "sybase_mem_limit", None, id="mem-unset"),
+        pytest.param("SYBASE_MEM_LIMIT", "   ", "sybase_mem_limit", None, id="mem-blank"),
+        pytest.param("SYBASE_MEM_LIMIT", " 2g ", "sybase_mem_limit", "2g", id="mem-set"),
+        pytest.param("SYBASE_COMMAND", None, "sybase_command", None, id="command-unset"),
+        pytest.param("SYBASE_COMMAND", "   ", "sybase_command", None, id="command-blank"),
+        pytest.param(
+            "SYBASE_COMMAND",
+            'start-ase --flag "two words"',
+            "sybase_command",
+            ["start-ase", "--flag", "two words"],
+            id="command-parsed",
+        ),
+        pytest.param("SYBASE_PLATFORM", None, "sybase_platform", None, id="platform-unset"),
+        pytest.param("SYBASE_PLATFORM", "   ", "sybase_platform", None, id="platform-blank"),
+        pytest.param("SYBASE_PLATFORM", " linux/amd64 ", "sybase_platform", "linux/amd64", id="platform-set"),
+    ],
+)
+def test_sybase_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify Sybase tuning fixtures parse env overrides and forward normalized options to ContainerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    assert unwrap_fixture(getattr(sybase_mod, fixture_name))() == expected
+    assert unwrap_fixture(sybase_mod.sybase_tmpfs)() is None
+    assert unwrap_fixture(sybase_mod.sybase_env)() is None
+
+    monkeypatch.setattr(sybase_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(sybase_mod, "tcp_port_open", lambda *_args, **_kwargs: True)
+    fake_container = MagicMock()
+    fake_container.logs.return_value = b"=============== SYBASE INITIALIZED =========================="
+    fake_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=ISQL_SELECT_OUTPUT)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15001, container=fake_container)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    container_service = MagicMock()
+    container_service.run.return_value = run_ctx
+
+    service_gen: Any = unwrap_fixture(sybase_mod.sybase_service)(
+        container_service,
+        DEFAULT_SYBASE_IMAGE,
+        SYBASE_USER,
+        SYBASE_PASSWORD,
+        SYBASE_DATABASE,
+        90,
+        False,
+        15001,
+        256 * 1024 * 1024,
+        "2g",
+        {"/opt/sybase/data": "size=64m"},
+        MappingProxyType({"SYBASE_EXTRA": "yes"}),
+        ("sh", "-c", "start-ase"),
+        "linux/amd64",
+        "database",
+    )
+    svc = next(service_gen)
+    assert svc.port == 15001
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = container_service.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 15001
+    assert run_kwargs["shm_size"] == 256 * 1024 * 1024
+    assert run_kwargs["mem_limit"] == "2g"
+    assert run_kwargs["tmpfs"] == {"/opt/sybase/data": "size=64m"}
+    assert run_kwargs["command"] == ["sh", "-c", "start-ase"]
+    assert run_kwargs["platform"] == "linux/amd64"
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"] == {
+        "SYBASE_PASSWORD": SYBASE_PASSWORD,
+        "SA_PASSWORD": SYBASE_PASSWORD,
+        "SYBASE_EXTRA": "yes",
+    }

@@ -15,9 +15,13 @@ from docker.errors import APIError
 from pytest_databases.helpers import (
     build_service_url,
     container_file_lock,
+    env_command,
     env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     run_container_init_scripts,
     tcp_port_open,
 )
@@ -32,9 +36,11 @@ if TYPE_CHECKING:
     from pytest_databases._service import DockerService
     from pytest_databases.types import XdistIsolationLevel
 
+DEFAULT_MARIADB_STARTUP_TIMEOUT = 120
 _DB_INIT_LOCK_TIMEOUT: float = 180.0
 
 __all__ = (
+    "DEFAULT_MARIADB_STARTUP_TIMEOUT",
     "MariaDBService",
     "exec_mariadb",
     "mariadb_113_service",
@@ -44,12 +50,20 @@ __all__ = (
     "mariadb_123_service",
     "mariadb_130_service",
     "mariadb_131_service",
+    "mariadb_command",
     "mariadb_database",
+    "mariadb_env",
     "mariadb_image",
+    "mariadb_init_sql",
+    "mariadb_mem_limit",
     "mariadb_password",
+    "mariadb_platform",
     "mariadb_port",
     "mariadb_root_password",
     "mariadb_service",
+    "mariadb_shm_size",
+    "mariadb_startup_timeout",
+    "mariadb_tmpfs",
     "mariadb_user",
     "provide_mariadb_service",
     "xdist_mariadb_isolation_level",
@@ -180,9 +194,12 @@ def provide_mariadb_service(
     host_port: int | None = None,
     command: str | Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
     tmpfs: dict[str, str] | None = None,
+    platform: str | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
-    timeout: int = 120,
+    timeout: int = DEFAULT_MARIADB_STARTUP_TIMEOUT,
     pause: float = 1.0,
 ) -> Generator[MariaDBService, None, None]:
     """Start and manage a MariaDB container service with ``performance_schema`` enabled by default.
@@ -195,9 +212,12 @@ def provide_mariadb_service(
         Active :class:`MariaDBService` instance bound to ``database`` (or ``<database>_<worker>`` under xdist).
 
     Raises:
-        ValueError: If ``database`` or ``user`` is invalid.
+        ValueError: If ``database``, ``user``, or ``timeout`` is invalid.
         RuntimeError: If database provisioning, user grants, or ``init_sql`` fails.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
     base_db = _validate_mariadb_identifier(database)
     if not user:
         msg = "MariaDB user must be non-empty."
@@ -235,6 +255,9 @@ def provide_mariadb_service(
         timeout=timeout,
         pause=pause,
         transient=isolation_level == "server",
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        platform=platform,
         host_port=host_port,
         tmpfs=tmpfs,
     ) as service:
@@ -312,6 +335,54 @@ def mariadb_port() -> int | None:
     return env_port("MARIADB_PORT")
 
 
+@pytest.fixture(scope="session")
+def mariadb_startup_timeout() -> int:
+    """Return the startup readiness timeout in seconds for MariaDB containers."""
+    return env_positive_int("MARIADB_STARTUP_TIMEOUT", DEFAULT_MARIADB_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def mariadb_shm_size() -> int | str | None:
+    """Return an optional shared-memory size override for MariaDB containers."""
+    return env_str("MARIADB_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def mariadb_mem_limit() -> str | None:
+    """Return an optional memory limit override for MariaDB containers."""
+    return env_str("MARIADB_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def mariadb_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for MariaDB containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def mariadb_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables for MariaDB containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def mariadb_command() -> str | Sequence[str] | None:
+    """Return an optional ``mariadbd`` command override for MariaDB containers."""
+    return env_command("MARIADB_COMMAND")
+
+
+@pytest.fixture(scope="session")
+def mariadb_platform() -> str | None:
+    """Return an optional container platform override for MariaDB containers."""
+    return env_str("MARIADB_PLATFORM")
+
+
+@pytest.fixture(scope="session")
+def mariadb_init_sql() -> str | Path | Sequence[str | Path] | None:
+    """Return optional initialization SQL statements or file paths for MariaDB databases."""
+    return None
+
+
 @pytest.fixture(autouse=False, scope="session")
 def mariadb_service(
     docker_service: DockerService,
@@ -322,6 +393,14 @@ def mariadb_service(
     mariadb_root_password: str,
     mariadb_database: str,
     mariadb_port: int | None,
+    mariadb_startup_timeout: int,
+    mariadb_shm_size: int | str | None,
+    mariadb_mem_limit: str | None,
+    mariadb_tmpfs: dict[str, str] | None,
+    mariadb_env: Mapping[str, str] | None,
+    mariadb_command: str | Sequence[str] | None,
+    mariadb_platform: str | None,
+    mariadb_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[MariaDBService, None, None]:
     """Provide the default MariaDB container service.
 
@@ -338,6 +417,14 @@ def mariadb_service(
         root_password=mariadb_root_password,
         database=mariadb_database,
         host_port=mariadb_port,
+        command=mariadb_command,
+        env=mariadb_env,
+        shm_size=mariadb_shm_size,
+        mem_limit=mariadb_mem_limit,
+        tmpfs=mariadb_tmpfs,
+        platform=mariadb_platform,
+        init_sql=mariadb_init_sql,
+        timeout=mariadb_startup_timeout,
     ) as service:
         yield service
 
@@ -353,6 +440,14 @@ def _make_mariadb_service_fixture(fixture_name: str, image: str, name: str, doc:
         mariadb_root_password: str,
         mariadb_database: str,
         mariadb_port: int | None,
+        mariadb_startup_timeout: int,
+        mariadb_shm_size: int | str | None,
+        mariadb_mem_limit: str | None,
+        mariadb_tmpfs: dict[str, str] | None,
+        mariadb_env: Mapping[str, str] | None,
+        mariadb_command: str | Sequence[str] | None,
+        mariadb_platform: str | None,
+        mariadb_init_sql: str | Path | Sequence[str | Path] | None,
     ) -> Generator[MariaDBService, None, None]:
         with provide_mariadb_service(
             docker_service=docker_service,
@@ -364,6 +459,14 @@ def _make_mariadb_service_fixture(fixture_name: str, image: str, name: str, doc:
             root_password=mariadb_root_password,
             database=mariadb_database,
             host_port=mariadb_port,
+            command=mariadb_command,
+            env=mariadb_env,
+            shm_size=mariadb_shm_size,
+            mem_limit=mariadb_mem_limit,
+            tmpfs=mariadb_tmpfs,
+            platform=mariadb_platform,
+            init_sql=mariadb_init_sql,
+            timeout=mariadb_startup_timeout,
         ) as service:
             yield service
 
@@ -450,9 +553,10 @@ def _resolve_mariadb_targets(name: str, base_db: str, isolation_level: XdistIsol
 
 def _build_mariadb_command(command: str | Sequence[str] | None) -> str | list[str]:
     """Build ``mariadbd`` command flags keeping ``--performance-schema=ON`` unless explicitly overridden."""
-    if command is None:
+    normalized = normalize_command(command)
+    if normalized is None:
         return "--performance-schema=ON"
-    args = shlex.split(command) if isinstance(command, str) else list(command)
+    args = shlex.split(normalized) if isinstance(normalized, str) else normalized
     has_perf_flag = any(
         arg.startswith(("--performance-schema", "--performance_schema", "--skip-performance-schema")) for arg in args
     )
@@ -477,8 +581,8 @@ def _build_mariadb_env(
     if user != "root":
         container_env["MARIADB_USER"] = user
         container_env["MARIADB_PASSWORD"] = password
-    if extra_env:
-        container_env.update(extra_env)
+    if extra_env is not None:
+        container_env.update(dict(extra_env))
     return container_env
 
 

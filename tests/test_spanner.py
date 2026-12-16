@@ -14,11 +14,13 @@ import urllib.error
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from pytest_databases.docker import spanner as spanner_mod
 from pytest_databases.docker.spanner import (
     _SPANNER_LOGGER_NAMES,
     DEFAULT_SPANNER_STARTUP_TIMEOUT,
@@ -38,7 +40,7 @@ from pytest_databases.types import ServiceContainer
 from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
 pytest_plugins = ["pytest_databases.docker.spanner"]
 pytestmark = pytest.mark.usefixtures("_restore_spanner_guards")
@@ -674,11 +676,116 @@ def test_spanner_startup_timeout_fixture_and_wiring(
         "i",
         "d",
         resolved,
+        None,
+        None,
+        None,
+        None,
+        None,
     )
     next(gen)
     with pytest.raises(StopIteration):
         next(gen)
     assert mock_docker.run.call_args.kwargs["timeout"] == resolved
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("SPANNER_PORT", None, "spanner_port", None, id="port-unset"),
+        pytest.param("SPANNER_PORT", "   ", "spanner_port", None, id="port-blank"),
+        pytest.param("SPANNER_PORT", " 19010 ", "spanner_port", 19010, id="port-set"),
+        pytest.param("SPANNER_PORT", "0", "spanner_port", ValueError, id="port-zero"),
+        pytest.param("SPANNER_PORT", "70000", "spanner_port", ValueError, id="port-high"),
+        pytest.param("SPANNER_PORT", "bad", "spanner_port", ValueError, id="port-non-int"),
+        pytest.param("SPANNER_MEM_LIMIT", None, "spanner_mem_limit", None, id="mem-unset"),
+        pytest.param("SPANNER_MEM_LIMIT", "   ", "spanner_mem_limit", None, id="mem-blank"),
+        pytest.param("SPANNER_MEM_LIMIT", " 1g ", "spanner_mem_limit", "1g", id="mem-set"),
+        pytest.param("SPANNER_PLATFORM", None, "spanner_platform", None, id="platform-unset"),
+        pytest.param("SPANNER_PLATFORM", "   ", "spanner_platform", None, id="platform-blank"),
+        pytest.param("SPANNER_PLATFORM", " linux/amd64 ", "spanner_platform", "linux/amd64", id="platform-set"),
+    ],
+)
+def test_spanner_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify Spanner tuning fixtures parse env overrides and forward options to DockerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+
+    fixture_fn = unwrap_fixture(getattr(spanner_mod, fixture_name))
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            fixture_fn()
+        return
+
+    assert fixture_fn() == expected
+    assert unwrap_fixture(spanner_mod.spanner_tmpfs)() is None
+    assert unwrap_fixture(spanner_mod.spanner_env)() is None
+
+    monkeypatch.setattr(spanner_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(spanner_mod, "bootstrap_spanner_emulator", lambda *_a, **_kw: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=19010,
+        container=MagicMock(),
+    )
+    mock_docker.run.return_value.__exit__.return_value = False
+    mock_docker.resolve_port.return_value = 9020
+
+    env_override: Mapping[str, str] = MappingProxyType({"SPANNER_EMULATOR_LOG_LEVEL": "debug"})
+    gen = unwrap_fixture(spanner_service)(
+        mock_docker,
+        "database",
+        "emulator:latest",
+        "p",
+        "i",
+        "d",
+        90,
+        19010,
+        {"/var/lib/spanner": "size=64m"},
+        "1g",
+        env_override,
+        "linux/amd64",
+    )
+    svc = next(gen)
+    assert svc.port == 19010
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 19010
+    assert run_kwargs["timeout"] == 90
+    assert run_kwargs["tmpfs"] == {"/var/lib/spanner": "size=64m"}
+    assert run_kwargs["mem_limit"] == "1g"
+    assert run_kwargs["platform"] == "linux/amd64"
+    assert run_kwargs["extra_ports"] == {9020: None}
+    assert type(run_kwargs["env"]) is dict
+    assert run_kwargs["env"] == {"SPANNER_EMULATOR_LOG_LEVEL": "debug"}
+
+    mock_docker.reset_mock()
+    with provide_spanner_service(
+        mock_docker,
+        "emulator:latest",
+        "p",
+        "i",
+        "d",
+    ):
+        pass
+    default_kwargs = mock_docker.run.call_args.kwargs
+    assert default_kwargs["host_port"] is None
+    assert default_kwargs["timeout"] == DEFAULT_SPANNER_STARTUP_TIMEOUT
+    assert default_kwargs["tmpfs"] is None
+    assert default_kwargs["mem_limit"] is None
+    assert default_kwargs["env"] is None
+    assert default_kwargs["platform"] is None
+    assert default_kwargs["extra_ports"] == {9020: None}
 
 
 def test_provide_spanner_service_activates_emulator_guards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -738,36 +845,66 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     @pytest.fixture(scope="session")
     def docker_service():
+        captured_kwargs = {}
         mock_ds = MagicMock(spec=DockerService)
         mock_ds.resolve_port.return_value = 9020
         @contextmanager
         def _run(image, **kwargs):
+            captured_kwargs.update(kwargs)
             yield ServiceContainer(host="127.0.0.1", port=9010, container=MagicMock())
         mock_ds.run.side_effect = _run
+        mock_ds.captured_kwargs = captured_kwargs
         return mock_ds
 
-    def test_fixtures(
-        docker_service,
-        xdist_spanner_isolation_level,
-        spanner_project,
-        spanner_instance_name,
-        spanner_database_name,
-        spanner_image,
-        spanner_startup_timeout,
-        spanner_service,
-        spanner_connection,
-    ):
-        assert xdist_spanner_isolation_level == "database"
-        assert spanner_project == "emulator-test-project"
-        assert spanner_instance_name == "emulator-test-instance"
-        assert spanner_database_name == "emulator-test-database"
-        assert "cloud-spanner-emulator" in spanner_image
-        assert spanner_startup_timeout == 60
-        assert spanner_service.port == 9010
-        assert spanner_service.rest_port == 9020
-        assert spanner_service.rest_endpoint == "127.0.0.1:9020"
-        assert spanner_connection is not None
-        docker_service.resolve_port.assert_called_once_with(spanner_service.container, 9020)
+    def test_fixtures(request, docker_service):
+        import pytest_databases.docker.spanner as sp_mod
+        nullable_defaults = {
+            "spanner_port",
+            "spanner_tmpfs",
+            "spanner_mem_limit",
+            "spanner_env",
+            "spanner_platform",
+        }
+        skip_exports = {
+            "SpannerService",
+            "bootstrap_spanner_emulator",
+            "configure_spanner_emulator_client_guards",
+            "provide_spanner_service",
+            "pytest_unconfigure",
+            "restore_spanner_closed_stream_guards",
+        }
+        for name in sp_mod.__all__:
+            if name.isupper() or name in skip_exports:
+                continue
+            value = request.getfixturevalue(name)
+            if name in nullable_defaults:
+                assert value is None
+            elif name == "spanner_startup_timeout":
+                assert value == 60
+            elif name == "xdist_spanner_isolation_level":
+                assert value == "database"
+            elif name == "spanner_project":
+                assert value == "emulator-test-project"
+            elif name == "spanner_instance_name":
+                assert value == "emulator-test-instance"
+            elif name == "spanner_database_name":
+                assert value == "emulator-test-database"
+            elif name == "spanner_image":
+                assert "cloud-spanner-emulator" in value
+            elif name == "spanner_service":
+                assert value.port == 9010
+                assert value.rest_port == 9020
+                assert value.rest_endpoint == "127.0.0.1:9020"
+            else:
+                assert value is not None
+        assert docker_service.captured_kwargs["host_port"] is None
+        assert docker_service.captured_kwargs["timeout"] == 60
+        assert docker_service.captured_kwargs["tmpfs"] is None
+        assert docker_service.captured_kwargs["mem_limit"] is None
+        assert docker_service.captured_kwargs["env"] is None
+        assert docker_service.captured_kwargs["platform"] is None
+        assert docker_service.captured_kwargs["extra_ports"] == {9020: None}
+        docker_service.resolve_port.assert_called_once_with(request.getfixturevalue("spanner_service").container, 9020)
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)

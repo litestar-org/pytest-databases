@@ -19,6 +19,7 @@ from docker.errors import DockerException
 from pytest_databases.helpers import (
     container_file_lock,
     env_port,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
     read_init_scripts,
@@ -46,12 +47,17 @@ __all__ = (
     "db2_4k_device_support",
     "db2_activate_database",
     "db2_dbname",
+    "db2_env",
     "db2_image",
     "db2_ipc_mode",
+    "db2_mem_limit",
     "db2_password",
+    "db2_platform",
     "db2_port",
     "db2_service",
+    "db2_shm_size",
     "db2_startup_timeout",
+    "db2_tmpfs",
     "db2_username",
     "db2_volumes",
     "exec_db2_sql",
@@ -296,6 +302,7 @@ def provide_db2_service(
     registry_vars: Mapping[str, str] | None = None,
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
     platform: str | None = None,
     ipc_mode: str | None = DEFAULT_DB2_IPC_MODE,
     volumes: dict[str, dict[str, str]] | list[str] | None = None,
@@ -324,6 +331,7 @@ def provide_db2_service(
         registry_vars: Optional extra ``db2set`` registry ``KEY=VALUE`` settings applied before ``db2start``.
         shm_size: Optional ``/dev/shm`` size forwarded to container creation.
         mem_limit: Optional memory limit forwarded to container creation.
+        tmpfs: Optional container tmpfs mount mapping (for example ``{"/run": "size=64m"}``).
         platform: Optional OCI platform override (for example ``"linux/amd64"`` on Apple Silicon).
         ipc_mode: Container IPC mode (defaults to ``"host"``; pass ``None`` or ``""`` to omit).
         volumes: Optional container volume mounts (for example ``/database`` persistence).
@@ -357,6 +365,7 @@ def provide_db2_service(
         host_port=host_port,
         shm_size=shm_size,
         mem_limit=mem_limit,
+        tmpfs=tmpfs,
         platform=platform,
         ipc_mode=ipc_mode or None,
         volumes=volumes,
@@ -457,6 +466,36 @@ def db2_volumes() -> dict[str, dict[str, str]] | list[str] | None:
 
 
 @pytest.fixture(scope="session")
+def db2_shm_size() -> int | str | None:
+    """Return an optional shared-memory size override for Db2 containers (``DB2_SHM_SIZE``)."""
+    return env_str("DB2_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def db2_mem_limit() -> str | None:
+    """Return an optional memory limit override for Db2 containers (``DB2_MEM_LIMIT``)."""
+    return env_str("DB2_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def db2_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for Db2 containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def db2_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables for Db2 containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def db2_platform() -> str | None:
+    """Return an optional OCI platform override for Db2 containers (``DB2_PLATFORM``)."""
+    return env_str("DB2_PLATFORM")
+
+
+@pytest.fixture(scope="session")
 def db2_service(
     container_service: ContainerService,
     db2_image: str,
@@ -470,6 +509,11 @@ def db2_service(
     db2_port: int | None,
     db2_ipc_mode: str | None,
     db2_volumes: dict[str, dict[str, str]] | list[str] | None,
+    db2_shm_size: int | str | None,
+    db2_mem_limit: str | None,
+    db2_tmpfs: dict[str, str] | None,
+    db2_env: Mapping[str, str] | None,
+    db2_platform: str | None,
 ) -> Generator[Db2Service, None, None]:
     """Start and yield a ready IBM Db2 Community Edition service container.
 
@@ -487,6 +531,11 @@ def db2_service(
         enable_4k_device_support=db2_4k_device_support,
         activate_database=db2_activate_database,
         host_port=db2_port,
+        env=db2_env,
+        shm_size=db2_shm_size,
+        mem_limit=db2_mem_limit,
+        tmpfs=db2_tmpfs,
+        platform=db2_platform,
         ipc_mode=db2_ipc_mode,
         volumes=db2_volumes,
     ) as service:

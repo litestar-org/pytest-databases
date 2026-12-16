@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from pytest_databases.helpers import (
+    env_port,
     env_positive_int,
+    env_str,
     get_xdist_worker_num,
     raise_for_http_status,
     send_http_request,
@@ -29,7 +31,7 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
     from docker.models.containers import Container
 
@@ -46,11 +48,16 @@ __all__ = (
     "restore_spanner_closed_stream_guards",
     "spanner_connection",
     "spanner_database_name",
+    "spanner_env",
     "spanner_image",
     "spanner_instance_name",
+    "spanner_mem_limit",
+    "spanner_platform",
+    "spanner_port",
     "spanner_project",
     "spanner_service",
     "spanner_startup_timeout",
+    "spanner_tmpfs",
     "xdist_spanner_isolation_level",
 )
 
@@ -341,6 +348,11 @@ def provide_spanner_service(
     isolation_level: XdistIsolationLevel = "database",
     *,
     timeout: int = DEFAULT_SPANNER_STARTUP_TIMEOUT,
+    host_port: int | None = None,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[SpannerService, None, None]:
     """Start and manage a Google Cloud Spanner emulator container.
 
@@ -352,6 +364,11 @@ def provide_spanner_service(
         spanner_database_name: Database identifier.
         isolation_level: Isolation level for xdist workers (database or server).
         timeout: Maximum seconds to wait for emulator readiness.
+        host_port: Optional pinned host TCP port for Spanner gRPC port 9010.
+        tmpfs: Optional container tmpfs mount mapping.
+        mem_limit: Optional container memory limit string.
+        env: Optional extra environment variables passed to the container.
+        platform: Optional container platform override.
 
     Yields:
         A SpannerService handle with host and port bindings.
@@ -365,6 +382,8 @@ def provide_spanner_service(
         else:
             effective_db = f"{spanner_database_name}_{worker_num}"
 
+    container_env: dict[str, str] | None = dict(env) if env is not None else None
+
     with (
         configure_spanner_emulator_client_guards(),
         docker_service.run(
@@ -375,6 +394,11 @@ def provide_spanner_service(
             wait_for_log="gRPC server listening at",
             check=_is_spanner_ready,
             timeout=timeout,
+            host_port=host_port,
+            tmpfs=tmpfs,
+            mem_limit=mem_limit,
+            env=container_env,
+            platform=platform,
             transient=worker_num is not None and isolation_level == "server",
         ) as service,
     ):
@@ -433,6 +457,36 @@ def spanner_startup_timeout() -> int:
     return env_positive_int("SPANNER_STARTUP_TIMEOUT", DEFAULT_SPANNER_STARTUP_TIMEOUT)
 
 
+@pytest.fixture(scope="session")
+def spanner_port() -> int | None:
+    """Return an optional pinned host TCP port for Spanner gRPC (``SPANNER_PORT``)."""
+    return env_port("SPANNER_PORT")
+
+
+@pytest.fixture(scope="session")
+def spanner_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for Spanner emulator containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def spanner_mem_limit() -> str | None:
+    """Return an optional memory limit override for Spanner emulator containers (``SPANNER_MEM_LIMIT``)."""
+    return env_str("SPANNER_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def spanner_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables for Spanner emulator containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def spanner_platform() -> str | None:
+    """Return an optional container platform override for Spanner emulator (``SPANNER_PLATFORM``)."""
+    return env_str("SPANNER_PLATFORM")
+
+
 @pytest.fixture(autouse=False, scope="session")
 def spanner_service(
     docker_service: DockerService,
@@ -442,6 +496,11 @@ def spanner_service(
     spanner_instance_name: str,
     spanner_database_name: str,
     spanner_startup_timeout: int,
+    spanner_port: int | None,
+    spanner_tmpfs: dict[str, str] | None,
+    spanner_mem_limit: str | None,
+    spanner_env: Mapping[str, str] | None,
+    spanner_platform: str | None,
 ) -> Generator[SpannerService, None, None]:
     """Start and manage a Google Cloud Spanner emulator container.
 
@@ -456,6 +515,11 @@ def spanner_service(
         spanner_database_name=spanner_database_name,
         isolation_level=xdist_spanner_isolation_level,
         timeout=spanner_startup_timeout,
+        host_port=spanner_port,
+        tmpfs=spanner_tmpfs,
+        mem_limit=spanner_mem_limit,
+        env=spanner_env,
+        platform=spanner_platform,
     ) as service:
         yield service
 

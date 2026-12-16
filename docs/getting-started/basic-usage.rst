@@ -6,7 +6,7 @@ Once a provider plugin is enabled (for example ``pytest_databases.docker.postgre
 Service Fixtures (Recommended)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Service fixtures start and verify the container and return a typed ``ServiceContainer`` handle with connection metadata (``host``, ``port``, credentials, database name, and endpoints) that you pass to your own driver, connection pool, or ORM:
+Service fixtures start and verify the container, then return a typed ``ServiceContainer`` handle. Pass its ``host``, ``port``, credentials, database name, or endpoints to your own driver, pool, or ORM:
 
 .. code-block:: python
 

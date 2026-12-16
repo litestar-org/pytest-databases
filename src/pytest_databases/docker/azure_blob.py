@@ -26,7 +26,7 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Generator, Mapping
 
     from pytest_databases._service import DockerService
 
@@ -40,9 +40,14 @@ __all__ = (
     "azure_blob_async_container_client",
     "azure_blob_container_client",
     "azure_blob_default_container_name",
+    "azure_blob_env",
     "azure_blob_image",
+    "azure_blob_mem_limit",
+    "azure_blob_platform",
+    "azure_blob_port",
     "azure_blob_service",
     "azure_blob_startup_timeout",
+    "azure_blob_tmpfs",
     "azure_blob_xdist_isolation_level",
     "azurite_container_exists",
     "azurite_in_memory",
@@ -285,6 +290,36 @@ def azure_blob_default_container_name(xdist_azure_blob_isolation_level: XdistIso
     return base
 
 
+@pytest.fixture(scope="session")
+def azure_blob_port() -> int | None:
+    """Return an optional pinned host TCP port for Azurite (``AZURE_BLOB_PORT``)."""
+    return helpers.env_port("AZURE_BLOB_PORT")
+
+
+@pytest.fixture(scope="session")
+def azure_blob_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for Azurite containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def azure_blob_mem_limit() -> str | None:
+    """Return an optional memory limit override for Azurite containers (``AZURE_BLOB_MEM_LIMIT``)."""
+    return helpers.env_str("AZURE_BLOB_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def azure_blob_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into the Azurite container environment."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def azure_blob_platform() -> str | None:
+    """Return an optional container platform override for Azurite (``AZURE_BLOB_PLATFORM``)."""
+    return helpers.env_str("AZURE_BLOB_PLATFORM")
+
+
 @contextmanager
 def provide_azure_blob_service(
     docker_service: DockerService,
@@ -294,6 +329,11 @@ def provide_azure_blob_service(
     azure_blob_default_container_name: str,
     image: str = DEFAULT_AZURE_BLOB_IMAGE,
     timeout: int = DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT,
+    host_port: int | None = None,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[AzureBlobService, None, None]:
     """Start and manage an Azurite Blob Storage container with the default container initialized.
 
@@ -305,7 +345,7 @@ def provide_azure_blob_service(
         command += " --inMemoryPersistence"
 
     name = "azurite-blob"
-    env: dict[str, str] = {}
+    container_env: dict[str, str] = {}
     account_name = DEFAULT_ACCOUNT_NAME
     account_key = DEFAULT_ACCOUNT_KEY
 
@@ -316,8 +356,11 @@ def provide_azure_blob_service(
             name = f"{name}_{worker_num}"
         else:
             accounts = _create_account_options(max(get_xdist_worker_count(), worker_num + 1))
-            env["AZURITE_ACCOUNTS"] = ";".join(f"{acct_name}:{key}" for acct_name, key in accounts)
+            container_env["AZURITE_ACCOUNTS"] = ";".join(f"{acct_name}:{key}" for acct_name, key in accounts)
             account_name, account_key = accounts[worker_num]
+
+    if env:
+        container_env.update(env)
 
     def check(_service: ServiceContainer) -> bool:
         account_url = f"http://{_service.host}:{_service.port}/{account_name}"
@@ -336,7 +379,11 @@ def provide_azure_blob_service(
         check=check,
         container_port=10000,
         timeout=timeout,
-        env=env,
+        host_port=host_port,
+        tmpfs=tmpfs,
+        mem_limit=mem_limit,
+        env=container_env,
+        platform=platform,
         transient=worker_num is not None and azure_blob_xdist_isolation_level == "server",
     ) as service:
         account_url = f"http://{service.host}:{service.port}/{account_name}"
@@ -366,6 +413,11 @@ def azure_blob_service(
     azure_blob_default_container_name: str,
     azure_blob_image: str,
     azure_blob_startup_timeout: int,
+    azure_blob_port: int | None,
+    azure_blob_tmpfs: dict[str, str] | None,
+    azure_blob_mem_limit: str | None,
+    azure_blob_env: Mapping[str, str] | None,
+    azure_blob_platform: str | None,
 ) -> Generator[AzureBlobService, None, None]:
     """Provide a session-scoped Azurite Blob Storage service with the default container initialized.
 
@@ -379,6 +431,11 @@ def azure_blob_service(
         azure_blob_default_container_name=azure_blob_default_container_name,
         image=azure_blob_image,
         timeout=azure_blob_startup_timeout,
+        host_port=azure_blob_port,
+        tmpfs=azure_blob_tmpfs,
+        mem_limit=azure_blob_mem_limit,
+        env=azure_blob_env,
+        platform=azure_blob_platform,
     ) as service:
         yield service
 

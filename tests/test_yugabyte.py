@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from docker.errors import APIError
 
+from pytest_databases.docker import yugabyte as yugabyte_mod
 from pytest_databases.docker.yugabyte import (
     YUGABYTE_DATABASE,
     YUGABYTE_PASSWORD,
+    YUGABYTE_TSERVER_FLAGS,
     YUGABYTE_USER,
     _ensure_yugabyte_database,
     _exec_ysqlsh,
@@ -22,7 +25,7 @@ from pytest_databases.docker.yugabyte import (
     provide_yugabyte_service,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import assert_plugin_imports_without
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -313,53 +316,86 @@ def test_yugabyte_helpers_and_error_branches(monkeypatch: pytest.MonkeyPatch) ->
     assert _validate_mapped_endpoint(svc, "db", "usr", "pwd")[0] == 1
 
 
-def test_yugabyte_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_yugabyte_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all Yugabyte fixtures execute in-process with mocked docker_service."""
+    for env_var in (
+        "YUGABYTE_PORT",
+        "YUGABYTE_STARTUP_TIMEOUT",
+        "YUGABYTE_SHM_SIZE",
+        "YUGABYTE_MEM_LIMIT",
+        "YUGABYTE_COMMAND",
+        "YUGABYTE_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, patch
     import pytest
     import pytest_databases.docker.yugabyte as yb_mod
     from pytest_databases.types import ServiceContainer
 
     pytest_plugins = ["pytest_databases.docker.yugabyte"]
 
-    @pytest.fixture(autouse=True, scope="session")
-    def mock_yb():
-        orig_prep = yb_mod._prepare_yugabyte_database
-        orig_val = yb_mod._validate_mapped_endpoint
-        yb_mod._prepare_yugabyte_database = lambda *a, **kw: None
-        yb_mod._validate_mapped_endpoint = lambda *a, **kw: (0, b"1")
-        yield
-        yb_mod._prepare_yugabyte_database = orig_prep
-        yb_mod._validate_mapped_endpoint = orig_val
-
     @pytest.fixture(scope="session")
     def docker_service(tmp_path_factory):
         mock_ds = MagicMock()
         mock_ds.temp_dir = tmp_path_factory.mktemp("yb-locks")
+        captured_kwargs = {}
+
         @contextmanager
         def _run(image, **kwargs):
+            captured_kwargs.update(kwargs)
             c = MagicMock()
             c.id = "yb-cid-3"
             yield ServiceContainer(host="127.0.0.1", port=5433, container=c)
+
         mock_ds.run.side_effect = _run
+        mock_ds.captured_kwargs = captured_kwargs
         return mock_ds
 
-    def test_fixtures(
-        xdist_yugabyte_isolation_level,
-        yugabyte_image,
-        yugabyte_user,
-        yugabyte_password,
-        yugabyte_database,
-        yugabyte_service,
-    ):
-        assert xdist_yugabyte_isolation_level == "database"
-        assert "yugabyte" in yugabyte_image
-        assert yugabyte_user == "yugabyte"
-        assert yugabyte_password == "yugabyte"
-        assert yugabyte_database == "pytest_databases"
-        assert yugabyte_service.port == 5433
+    def test_fixtures(request: pytest.FixtureRequest, docker_service: MagicMock) -> None:
+        nullable_defaults = {
+            "yugabyte_port",
+            "yugabyte_shm_size",
+            "yugabyte_mem_limit",
+            "yugabyte_tmpfs",
+            "yugabyte_env",
+            "yugabyte_command",
+            "yugabyte_platform",
+        }
+        skip_exports = {"YugabyteService", "is_transient_yugabyte_error", "provide_yugabyte_service"}
+        with (
+            patch.object(yb_mod, "_prepare_yugabyte_database", lambda *a, **kw: None),
+            patch.object(yb_mod, "_validate_mapped_endpoint", lambda *a, **kw: (0, b"1")),
+        ):
+            for name in yb_mod.__all__:
+                if name.isupper() or name in skip_exports:
+                    continue
+                value = request.getfixturevalue(name)
+                if name in nullable_defaults:
+                    assert value is None
+                elif name == "yugabyte_startup_timeout":
+                    assert value == 120
+                elif name == "xdist_yugabyte_isolation_level":
+                    assert value == "database"
+                elif name == "yugabyte_user":
+                    assert value == "yugabyte"
+                elif name == "yugabyte_password":
+                    assert value == "yugabyte"
+                elif name == "yugabyte_database":
+                    assert value == "pytest_databases"
+                elif name == "yugabyte_service":
+                    assert value.port == 5433
+                else:
+                    assert value is not None
+        assert docker_service.captured_kwargs["host_port"] is None
+        assert docker_service.captured_kwargs["timeout"] == 120
+        assert docker_service.captured_kwargs["shm_size"] is None
+        assert docker_service.captured_kwargs["mem_limit"] is None
+        assert docker_service.captured_kwargs["tmpfs"] is None
+        assert docker_service.captured_kwargs["env"] is None
+        assert docker_service.captured_kwargs["platform"] is None
+        assert "--tserver_flags=reject_writes_min_disk_space_mb=128" in docker_service.captured_kwargs["command"]
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
@@ -373,3 +409,141 @@ def test_plugin_imports_without_yugabyte(pytester: pytest.Pytester) -> None:
         ("psycopg", "asyncpg"),
         expected_attrs=("YugabyteService", "provide_yugabyte_service", "yugabyte_service"),
     )
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("YUGABYTE_PORT", None, "yugabyte_port", None, id="port-unset"),
+        pytest.param("YUGABYTE_PORT", "   ", "yugabyte_port", None, id="port-blank"),
+        pytest.param("YUGABYTE_PORT", " 15433 ", "yugabyte_port", 15433, id="port-set"),
+        pytest.param("YUGABYTE_PORT", "0", "yugabyte_port", ValueError, id="port-zero"),
+        pytest.param("YUGABYTE_PORT", "70000", "yugabyte_port", ValueError, id="port-high"),
+        pytest.param("YUGABYTE_STARTUP_TIMEOUT", None, "yugabyte_startup_timeout", 120, id="timeout-unset"),
+        pytest.param("YUGABYTE_STARTUP_TIMEOUT", "   ", "yugabyte_startup_timeout", 120, id="timeout-blank"),
+        pytest.param("YUGABYTE_STARTUP_TIMEOUT", "180", "yugabyte_startup_timeout", 180, id="timeout-valid"),
+        pytest.param("YUGABYTE_STARTUP_TIMEOUT", "0", "yugabyte_startup_timeout", ValueError, id="timeout-zero"),
+        pytest.param("YUGABYTE_STARTUP_TIMEOUT", "-5", "yugabyte_startup_timeout", ValueError, id="timeout-negative"),
+        pytest.param("YUGABYTE_STARTUP_TIMEOUT", "abc", "yugabyte_startup_timeout", ValueError, id="timeout-non-int"),
+        pytest.param("YUGABYTE_SHM_SIZE", None, "yugabyte_shm_size", None, id="shm-unset"),
+        pytest.param("YUGABYTE_SHM_SIZE", "   ", "yugabyte_shm_size", None, id="shm-blank"),
+        pytest.param("YUGABYTE_SHM_SIZE", " 512m ", "yugabyte_shm_size", "512m", id="shm-set"),
+        pytest.param("YUGABYTE_MEM_LIMIT", None, "yugabyte_mem_limit", None, id="mem-unset"),
+        pytest.param("YUGABYTE_MEM_LIMIT", "   ", "yugabyte_mem_limit", None, id="mem-blank"),
+        pytest.param("YUGABYTE_MEM_LIMIT", " 2g ", "yugabyte_mem_limit", "2g", id="mem-set"),
+        pytest.param("YUGABYTE_COMMAND", None, "yugabyte_command", None, id="command-unset"),
+        pytest.param("YUGABYTE_COMMAND", "   ", "yugabyte_command", None, id="command-blank"),
+        pytest.param(
+            "YUGABYTE_COMMAND",
+            "bin/yugabyted start --background=false --ui=false",
+            "yugabyte_command",
+            ["bin/yugabyted", "start", "--background=false", "--ui=false"],
+            id="command-parsed",
+        ),
+        pytest.param("YUGABYTE_PLATFORM", None, "yugabyte_platform", None, id="platform-unset"),
+        pytest.param("YUGABYTE_PLATFORM", "   ", "yugabyte_platform", None, id="platform-blank"),
+        pytest.param("YUGABYTE_PLATFORM", " linux/amd64 ", "yugabyte_platform", "linux/amd64", id="platform-set"),
+    ],
+)
+def test_yugabyte_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify YugabyteDB tuning fixtures parse env overrides and forward normalized options to DockerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    fixture_fn = unwrap_fixture(getattr(yugabyte_mod, fixture_name))
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            fixture_fn()
+        return
+    assert fixture_fn() == expected
+    assert unwrap_fixture(yugabyte_mod.yugabyte_tmpfs)() is None
+    assert unwrap_fixture(yugabyte_mod.yugabyte_env)() is None
+
+    monkeypatch.setattr(yugabyte_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(yugabyte_mod, "_prepare_yugabyte_database", lambda *_a, **_kw: None)
+    monkeypatch.setattr(yugabyte_mod, "_validate_mapped_endpoint", lambda *_a, **_kw: (0, b"1"))
+    mock_container = MagicMock()
+    mock_container.id = "ybtuning01"
+    docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
+    docker_service.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=15433,
+        container=mock_container,
+    )
+
+    service_gen: Any = unwrap_fixture(yugabyte_mod.yugabyte_service)(
+        docker_service,
+        "database",
+        "software.yugabyte.com/yugabytedb/yugabyte:latest",
+        YUGABYTE_USER,
+        YUGABYTE_PASSWORD,
+        YUGABYTE_DATABASE,
+        15433,
+        180,
+        "512m",
+        "2g",
+        {"/var/yb": "size=128m"},
+        MappingProxyType({"YB_CUSTOM_ENV": "enabled"}),
+        ("bin/yugabyted", "start", "--background=false", "--ui=false"),
+        "linux/amd64",
+    )
+    svc = next(service_gen)
+    assert svc.port == 15433
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = docker_service.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 15433
+    assert run_kwargs["timeout"] == 180
+    assert run_kwargs["shm_size"] == "512m"
+    assert run_kwargs["mem_limit"] == "2g"
+    assert run_kwargs["tmpfs"] == {"/var/yb": "size=128m"}
+    assert run_kwargs["platform"] == "linux/amd64"
+    assert run_kwargs["command"] == ["bin/yugabyted", "start", "--background=false", "--ui=false"]
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"] == {"YB_CUSTOM_ENV": "enabled"}
+
+    with provide_yugabyte_service(
+        docker_service,
+        isolation_level="database",
+        image="yugabyte:latest",
+        user=YUGABYTE_USER,
+        password=YUGABYTE_PASSWORD,
+        database=YUGABYTE_DATABASE,
+        command=None,
+    ):
+        pass
+    default_kwargs = docker_service.run.call_args.kwargs
+    assert (
+        default_kwargs["command"] == f"bin/yugabyted start --background=false --tserver_flags={YUGABYTE_TSERVER_FLAGS}"
+    )
+    assert default_kwargs["env"] is None
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -5, True])
+def test_provide_yugabyte_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_yugabyte_service rejects non-positive or boolean startup timeouts."""
+    docker_service = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_yugabyte_service(
+            docker_service,
+            isolation_level="database",
+            image="yugabyte:latest",
+            user=YUGABYTE_USER,
+            password=YUGABYTE_PASSWORD,
+            database=YUGABYTE_DATABASE,
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    docker_service.run.assert_not_called()

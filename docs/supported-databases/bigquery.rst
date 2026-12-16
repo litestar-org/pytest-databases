@@ -1,12 +1,12 @@
 BigQuery
 ========
 
-Integration with `Google BigQuery <https://cloud.google.com/bigquery>`_ using the `BigQuery Emulator <https://github.com/goccy/bigquery-emulator>`_.
+Container fixtures for `BigQuery <https://cloud.google.com/bigquery>`_ using the `BigQuery Emulator <https://github.com/goccy/bigquery-emulator>`_.
 
 Installation
 ------------
 
-The BigQuery emulator fixture validates readiness using Python stdlib HTTP requests against the emulator REST API, so no Google Cloud Python SDK dependency is required to start the service:
+The fixture checks readiness over the emulator REST API using the Python standard library. You do not need the Google Cloud SDK to start the container:
 
 .. code-block:: bash
 
@@ -40,12 +40,18 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``bigquery_image``: The Docker image to use for the BigQuery emulator (default ``ghcr.io/goccy/bigquery-emulator:0.8.1`` via ``DEFAULT_BIGQUERY_IMAGE``, env ``BIGQUERY_IMAGE``; note that the image tag omits a leading ``v``).
-* ``bigquery_service``: A fixture that provides a :class:`~pytest_databases.docker.bigquery.BigQueryService` instance (with ``is_healthy(*, timeout=5.0) -> bool``).
-* ``bigquery_client``: Deprecated fixture that provides a ``google.cloud.bigquery.Client``.
-* ``xdist_bigquery_isolation_level``: ``"server"`` (default) or ``"database"``.
+* ``bigquery_image``: Container image (default ``ghcr.io/goccy/bigquery-emulator:0.8.1`` via ``DEFAULT_BIGQUERY_IMAGE``, env ``BIGQUERY_IMAGE``). The tag omits a leading ``v``.
+* ``bigquery_platform``: Target container platform (default ``"linux/x86_64"``). The legacy ``platform`` fixture is deprecated. Removal in ``v1.0.0``.
+* ``bigquery_port``: Optional pinned host TCP port for port ``9050`` (default ``None``, env ``BIGQUERY_PORT``).
+* ``bigquery_startup_timeout``: Startup timeout in seconds (default ``60`` via ``DEFAULT_BIGQUERY_STARTUP_TIMEOUT``, env ``BIGQUERY_STARTUP_TIMEOUT``).
+* ``bigquery_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``bigquery_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``BIGQUERY_MEM_LIMIT``).
+* ``bigquery_env``: Optional extra container environment variables (default ``None``).
+* ``bigquery_service``: Yields a :class:`~pytest_databases.docker.bigquery.BigQueryService` instance. Call ``is_healthy(timeout=5.0)`` to run a ``SELECT 1`` check.
+* ``bigquery_client``: Deprecated fixture returning a ``google.cloud.bigquery.Client``. Use ``bigquery_service`` instead. Removal in ``v1.0.0``.
+* ``xdist_bigquery_isolation_level``: Worker isolation mode: ``"server"`` (default) or ``"database"``.
 
-By default (``"server"``), single-process sessions reuse a non-transient shared container while ``pytest-xdist`` gives each worker its own isolated container to avoid ``goccy/bigquery-emulator`` SQLite catalog DDL races. With opt-in ``"database"`` isolation, workers share one emulator and each worker receives ``test_dataset_<worker>`` in ``BigQueryService.dataset``. Read ``bigquery_service.dataset`` instead of hard-coding it; the default ``test_dataset`` identifier uses underscores so it requires no backtick quoting in Standard SQL.
+Under the default ``"server"`` isolation, single-process runs reuse one container. With ``pytest-xdist``, each worker gets its own container to avoid SQLite catalog races in ``goccy/bigquery-emulator``. With opt-in ``"database"`` isolation, workers share one emulator and each gets ``test_dataset_<worker>`` in ``BigQueryService.dataset``. Read ``bigquery_service.dataset`` instead of hard-coding it. The default ``test_dataset`` name uses an underscore so Standard SQL needs no backtick quoting.
 
 Service API
 -----------

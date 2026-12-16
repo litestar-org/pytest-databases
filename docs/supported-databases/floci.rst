@@ -1,9 +1,9 @@
-Floci Cloud Emulators (GCP, OCI, AWS, Azure)
-============================================
+Floci Cloud Emulators (Google Cloud, OCI, AWS, Azure)
+=====================================================
 
-Integration with `Floci <https://github.com/floci-io/floci>`_ cloud service emulators for Amazon Web Services
-(``floci/floci``), Microsoft Azure (``floci/floci-az``), Google Cloud Platform (``floci/floci-gcp``), and Oracle Cloud
-Infrastructure (``floci/floci-oci``). Each image serves every emulated service of its cloud on one gateway port:
+Container fixtures for `Floci <https://github.com/floci-io/floci>`_ cloud emulators covering AWS (``floci/floci``),
+Azure (``floci/floci-az``), Google Cloud (``floci/floci-gcp``), and OCI (``floci/floci-oci``). Each image serves its
+emulated services on one gateway port:
 
 .. list-table::
    :header-rows: 1
@@ -23,7 +23,7 @@ Infrastructure (``floci/floci-oci``). Each image serves every emulated service o
      - ``floci/floci-az:0.19.0``
      - ``4577``
      - ``/_floci/health`` (also ``/health``)
-   * - GCP
+   * - Google Cloud
      - ``floci_gcp_service``
      - ``floci/floci-gcp:0.15.0``
      - ``4588``
@@ -34,8 +34,8 @@ Infrastructure (``floci/floci-oci``). Each image serves every emulated service o
      - ``4599``
      - ``/_floci-oci/health``
 
-The fixtures are clientless: readiness probes and the bucket helpers use the standard library, so
-``google-cloud-storage``, ``oci``, ``boto3``, and ``azure-storage-blob`` are not required.
+Readiness probes and bucket helpers use the Python standard library. You do not need ``google-cloud-storage``, ``oci``,
+``boto3``, or ``azure-storage-blob``.
 
 Installation
 ------------
@@ -44,16 +44,17 @@ Installation
 
    pip install pytest-databases
 
-Google Cloud Platform
----------------------
+Google Cloud
+------------
 
 Emulates Cloud Storage, Pub/Sub, Firestore, Bigtable, Cloud KMS, Secret Manager, and more. By default,
-``floci_gcp_compat_proxy`` (``FLOCI_GCP_COMPAT_PROXY``, default ``True``) places a stdlib loopback compatibility proxy
-in front of Floci GCP that injects missing ``ETag`` and RFC-2822 ``Last-Modified`` headers and
-``<ListBucketResult><Contents>`` XML fields, translates XML ``PUT`` with ``x-goog-copy-source`` into JSON ``copyTo``
-responses (``<CopyObjectResult>``), and serves XML ``HEAD`` requests via upstream ``GET`` with accurate
-``Content-Length`` and an empty body so ``obstore`` (``GCSStore``), ``gcsfs``, and ``google-cloud-storage`` work out of
-the box. Set ``FLOCI_GCP_COMPAT_PROXY=0`` to target the raw container port directly:
+``floci_gcp_compat_proxy`` (env ``FLOCI_GCP_COMPAT_PROXY``, default ``True``) puts a loopback proxy in front of the
+container. The proxy fills missing ``ETag``, RFC-2822 ``Last-Modified``, and XML listing fields so ``obstore``,
+``gcsfs``, and ``google-cloud-storage`` work as expected.
+
+It also turns XML ``PUT`` requests with ``x-goog-copy-source`` into JSON ``copyTo`` calls (``<CopyObjectResult>``).
+XML ``HEAD`` requests run through upstream ``GET`` with an empty body and exact ``Content-Length``. Set
+``FLOCI_GCP_COMPAT_PROXY=0`` to hit the container port directly:
 
 .. code-block:: python
 
@@ -70,9 +71,9 @@ the box. Set ``FLOCI_GCP_COMPAT_PROXY=0`` to target the raw container port direc
 Oracle Cloud Infrastructure
 ---------------------------
 
-Emulates Object Storage, Queue, Vault, Secrets, Streaming, and more. Floci OCI accepts unsigned requests and attributes
-them to its local tenancy, so ``floci_oci_namespace`` defaults to that tenancy's namespace ``floci-local`` and
-``floci_oci_compartment_id`` to its root compartment OCID:
+Emulates Object Storage, Queue, Vault, Secrets, Streaming, and more. Floci OCI accepts unsigned requests under its
+local tenancy. By default, ``floci_oci_namespace`` uses ``floci-local`` and ``floci_oci_compartment_id`` uses that
+tenancy's root compartment OCID:
 
 .. code-block:: python
 
@@ -88,10 +89,10 @@ them to its local tenancy, so ``floci_oci_namespace`` defaults to that tenancy's
 Amazon Web Services
 -------------------
 
-Tokenless AWS emulator (S3, SQS, SNS, DynamoDB, Secrets Manager, KMS, Lambda, and more). Point an SDK at
+Tokenless AWS emulator covering S3, SQS, SNS, DynamoDB, Secrets Manager, KMS, Lambda, and more. Point your SDK at
 ``floci_aws_service.endpoint_url`` with ``region``, ``access_key``, and ``secret_key``. Use
-:meth:`~pytest_databases.docker.floci.FlociAWSService.ensure_bucket` (returns ``None``, raising ``RuntimeError`` on
-failure) or top-level :func:`pytest_databases.create_s3_bucket` (returning ``bool``):
+:meth:`~pytest_databases.docker.floci.FlociAWSService.ensure_bucket` (raises ``RuntimeError`` on failure) or
+:func:`pytest_databases.create_s3_bucket` (returns a boolean):
 
 .. code-block:: python
 
@@ -115,12 +116,11 @@ failure) or top-level :func:`pytest_databases.create_s3_bucket` (returning ``boo
 Microsoft Azure
 ---------------
 
-Azure emulator (Blob Storage, Queue Storage, Service Bus, Key Vault, Cosmos DB, and more). Blob Storage is path-style
-at ``floci_az_service.blob_endpoint`` (``<endpoint_url>/<account_name>``); any account name and key are accepted.
-Use :meth:`~pytest_databases.docker.floci.FlociAzureService.ensure_container` (returns ``None``, raising
-``RuntimeError`` on failure) or :func:`~pytest_databases.docker.floci.ensure_az_container` (returning ``bool``), and
-pass ``floci_az_service.connection_string``, ``floci_az_service.fsspec_kwargs``, or ``floci_az_service.obstore_kwargs``
-to your Azure Blob client:
+Azure emulator covering Blob Storage, Queue Storage, Service Bus, Key Vault, Cosmos DB, and more. Blob Storage uses
+path-style URLs at ``<endpoint_url>/<account_name>`` and accepts any account name and key. Create containers with
+:meth:`~pytest_databases.docker.floci.FlociAzureService.ensure_container` (raises ``RuntimeError`` on failure) or
+:func:`~pytest_databases.docker.floci.ensure_az_container` (returns a boolean). Pass ``connection_string``,
+``fsspec_kwargs``, or ``obstore_kwargs`` to your Blob client:
 
 .. code-block:: python
 
@@ -136,11 +136,11 @@ to your Azure Blob client:
 Isolation
 ---------
 
-With the default ``xdist_floci_isolation_level`` (``database``) all pytest-xdist workers share one container per
-cloud; ``floci_resource_prefix`` (``pytest-databases-<worker>-``) and ``floci_gcp_project``
-(``pytest-databases-<worker>``) append the worker index even when ``FLOCI_RESOURCE_PREFIX`` or ``FLOCI_GCP_PROJECT``
-environment overrides are set. With ``server`` each worker starts its own container named ``floci_<cloud>_<worker>``
-and explicit ``FLOCI_RESOURCE_PREFIX`` or ``FLOCI_GCP_PROJECT`` overrides are kept verbatim.
+Under default ``"database"`` isolation, all ``pytest-xdist`` workers share one container per cloud.
+``floci_resource_prefix`` (``pytest-databases-<worker>-``) and ``floci_gcp_project`` (``pytest-databases-<worker>``)
+append the worker index even when their env vars are set. Under ``"server"`` isolation, each worker starts a
+``floci_<cloud>_<worker>`` container. Explicit ``FLOCI_RESOURCE_PREFIX`` and ``FLOCI_GCP_PROJECT`` overrides stay
+unchanged.
 
 Available Fixtures
 ------------------
@@ -153,11 +153,18 @@ Available Fixtures
   ``floci_aws_default_bucket_name``, ``floci_aws_service``
 * ``floci_az_image``, ``floci_az_account_name``, ``floci_az_account_key``, ``floci_az_default_container_name``,
   ``floci_az_service``
+* ``floci_startup_timeout``: Startup timeout in seconds (default ``60``, env ``FLOCI_STARTUP_TIMEOUT``).
+* ``floci_tmpfs``: Optional container tmpfs mount mapping for all Floci containers (default ``None``).
+* ``floci_mem_limit``: Optional container memory limit such as ``"1g"`` for all Floci containers (default ``None``,
+  env ``FLOCI_MEM_LIMIT``).
+* ``floci_env``: Optional extra container environment variables for all Floci containers (default ``None``).
+* ``floci_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env
+  ``FLOCI_PLATFORM``).
 * ``floci_resource_prefix`` and ``xdist_floci_isolation_level``
 
-Each image fixture reads an environment variable (``FLOCI_AWS_IMAGE``, ``FLOCI_AZ_IMAGE``, ``FLOCI_GCP_IMAGE``,
-``FLOCI_OCI_IMAGE``), as do the other settings (``FLOCI_GCP_PROJECT``, ``FLOCI_OCI_NAMESPACE``,
-``FLOCI_AZ_DEFAULT_CONTAINER_NAME``, ``FLOCI_RESOURCE_PREFIX``, ...).
+Each image and configuration fixture reads its matching ``FLOCI_*`` environment variable, such as
+``FLOCI_AWS_IMAGE``, ``FLOCI_AZ_IMAGE``, ``FLOCI_GCP_IMAGE``, ``FLOCI_OCI_IMAGE``, ``FLOCI_GCP_PROJECT``,
+``FLOCI_OCI_NAMESPACE``, ``FLOCI_AZ_DEFAULT_CONTAINER_NAME``, and ``FLOCI_RESOURCE_PREFIX``.
 
 Service API
 -----------

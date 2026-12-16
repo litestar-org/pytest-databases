@@ -1,7 +1,7 @@
 Redis
 =====
 
-Integration with `Redis <https://redis.io/>`_ using the `Redis Docker Image <https://hub.docker.com/_/redis>`_, `KeyDB <https://docs.keydb.dev/>`_, or `Dragonfly <https://www.dragonflydb.io/>`_. KeyDB and Dragonfly are wire-compatible with Redis, so a ``redis.Redis`` client works against all three services.
+Integration with `Redis <https://redis.io/>`_, `KeyDB <https://docs.keydb.dev/>`_, and `Dragonfly <https://www.dragonflydb.io/>`_. KeyDB and Dragonfly speak the Redis wire protocol, so a ``redis.Redis`` client works with all three.
 
 Installation
 ------------
@@ -10,14 +10,13 @@ Installation
 
    pip install pytest-databases
 
-Readiness is verified directly over a Python stdlib TCP socket using the RESP protocol without requiring ``redis`` at container startup or pulling a sidecar container.
+Startup checks send a RESP ``PING`` over a Python standard-library TCP socket. You do not need the ``redis`` package or a sidecar container to start these services. Install ``redis`` (or ``pytest-databases[redis]``) if your tests import it.
 
 Usage Example
 -------------
 
 .. code-block:: python
 
-    import pytest
     import redis
     from pytest_databases.docker.redis import RedisService
 
@@ -45,20 +44,21 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``redis_port``: The port number for the Redis service.
-* ``redis_host``: The host name for the Redis service.
-* ``redis_image``: The Docker image to use for Redis.
-* ``redis_service``: A fixture that provides a ``RedisService`` (``host``, ``port``, ``container``, ``db``).
+* ``redis_port``: Host port for the Redis service.
+* ``redis_host``: Host address for the Redis service.
+* ``redis_image``: Container image for Redis (default: ``"redis:latest"``).
+* ``redis_service``: Returns a ``RedisService`` with ``host``, ``port``, ``container``, ``db``, and ``url``.
 
-The following compatible-service fixtures are also available:
+Compatible services share the same fixture pattern:
 
-* ``dragonfly_port``, ``dragonfly_host``, ``dragonfly_image``, ``dragonfly_service``: Latest available DragonflyDB Docker image.
-* ``keydb_port``, ``keydb_host``, ``keydb_image``, ``keydb_service``: Latest available KeyDB Docker image.
-* ``xdist_redis_isolation_level``: ``database`` (default) or ``server``, shared by all three services.
+* ``dragonfly_port``, ``dragonfly_host``, ``dragonfly_image``, ``dragonfly_service``: Default image is
+  ``"docker.dragonflydb.io/dragonflydb/dragonfly"``.
+* ``keydb_port``, ``keydb_host``, ``keydb_image``, ``keydb_service``: Default image is ``"eqalpha/keydb"``.
+* ``xdist_redis_isolation_level``: ``"database"`` (default) or ``"server"``, shared by Redis, KeyDB, and Dragonfly.
 
-Under ``pytest-xdist`` with ``database`` isolation, workers share one container and each worker uses its own
-logical database (``RedisService.db``). Every 16 workers get an additional shared container. With ``server``
-isolation every worker gets its own container.
+Under ``pytest-xdist`` with ``"database"`` isolation, workers share one container and each uses its own logical
+database (``RedisService.db``). A new shared container starts for every 16 workers. With ``"server"`` isolation,
+each worker gets its own container.
 
 Service API
 -----------

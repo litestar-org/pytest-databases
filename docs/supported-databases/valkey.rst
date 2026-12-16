@@ -10,20 +10,19 @@ Installation
 
    pip install pytest-databases valkey
 
-The ``valkey`` extra no longer installs the ``valkey`` client. Readiness is verified over a Python stdlib TCP socket using the RESP protocol, so install your own client alongside ``pytest-databases``.
+Startup checks send a RESP ``PING`` over a Python standard-library TCP socket, so no client package is needed to start the container. The ``valkey`` extra is empty for compatibility, so install ``valkey`` directly if your tests import it.
 
 Usage Example
 -------------
 
 .. code-block:: python
 
-    import pytest
     from valkey import Valkey
     from pytest_databases.docker.valkey import ValkeyService
 
     pytest_plugins = ["pytest_databases.docker.valkey"]
 
-    def test(valkey_service: ValkeyService) -> None:
+    def test_valkey(valkey_service: ValkeyService) -> None:
         client = Valkey(
             host=valkey_service.host,
             port=valkey_service.port,
@@ -35,15 +34,15 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``valkey_port``: The port number for the Valkey service.
-* ``valkey_host``: The host name for the Valkey service.
-* ``valkey_image``: The Docker image to use for Valkey.
-* ``valkey_service``: A fixture that provides a ``ValkeyService`` (``host``, ``port``, ``container``, ``db``).
-* ``xdist_valkey_isolation_level``: ``database`` (default) or ``server``.
+* ``valkey_port``: Host port for the Valkey service.
+* ``valkey_host``: Host address for the Valkey service.
+* ``valkey_image``: Container image for Valkey (default: ``"valkey/valkey:latest"``).
+* ``valkey_service``: Returns a ``ValkeyService`` with ``host``, ``port``, ``container``, ``db``, and ``url``.
+* ``xdist_valkey_isolation_level``: ``"database"`` (default) or ``"server"``.
 
-Under ``pytest-xdist`` with ``database`` isolation, workers share one container and each worker uses its own
-logical database (``ValkeyService.db``). Every 16 workers get an additional shared container. With ``server``
-isolation every worker gets its own container.
+Under ``pytest-xdist`` with ``"database"`` isolation, workers share one container and each uses its own logical
+database (``ValkeyService.db``). A new shared container starts for every 16 workers. With ``"server"`` isolation,
+each worker gets its own container.
 
 Service API
 -----------

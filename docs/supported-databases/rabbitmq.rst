@@ -7,17 +7,17 @@ Integration with `RabbitMQ 4.4 <https://www.rabbitmq.com/docs>`_ using the offic
 Installation
 ------------
 
-Install ``pytest-databases`` and the AMQP client used by your application. The fixture itself does not install or
-import an AMQP client:
+Install ``pytest-databases`` alongside the AMQP client your application uses. The fixture does not install or import an
+AMQP client:
 
 .. code-block:: bash
 
    pip install pytest-databases pika
 
-Readiness and the pytest-databases smoke tests use ``rabbitmq-diagnostics`` and ``rabbitmqadmin`` from inside the
-container. Both the AMQP port (5672) and the HTTP management port (15672) are mapped.
+Startup checks run ``rabbitmq-diagnostics`` inside the container, and virtual host setup runs ``rabbitmqctl``. Both the
+AMQP port (5672) and the HTTP management port (15672) map to host ports.
 
-Usage example
+Usage Example
 -------------
 
 .. code-block:: python
@@ -39,16 +39,18 @@ Usage example
        assert body == b"message"
        connection.close()
 
-Available fixtures
+Available Fixtures
 ------------------
 
-* ``rabbitmq_image``: Container image, defaulting to ``rabbitmq:4.4-management``.
-* ``rabbitmq_username`` and ``rabbitmq_password``: Non-guest test credentials.
-* ``rabbitmq_vhost``: Worker-specific virtual host with default xdist isolation.
-* ``rabbitmq_service``: ``RabbitMQService`` with host, port, ``management_port``, ``management_url``, container,
-  credentials, virtual host, and ``amqp_url``.
-* ``xdist_rabbitmq_isolation_level``: ``"database"`` for one virtual host per worker, or ``"server"`` for one
-  transient broker per xdist worker (``rabbitmq_<worker>``).
+* ``rabbitmq_image``: Container image (default: ``"rabbitmq:4.4-management"``).
+* ``rabbitmq_username`` and ``rabbitmq_password``: Non-guest credentials (defaults: ``"pytest-databases"`` and
+  ``"pytest-databases-secret"``).
+* ``rabbitmq_vhost``: Virtual host name (``"pytest_databases"``, or ``"pytest_databases_<worker>"`` under xdist
+  ``"database"`` isolation).
+* ``rabbitmq_service``: Returns a ``RabbitMQService`` with ``host``, ``port``, ``container``, ``management_port``,
+  ``management_url``, ``username``, ``password``, ``vhost``, and ``amqp_url``.
+* ``xdist_rabbitmq_isolation_level``: ``"database"`` (default, one virtual host per worker) or ``"server"`` (one
+  transient container per worker, ``rabbitmq_<worker>``).
 
 Service API
 -----------

@@ -7,8 +7,8 @@ import http.server
 import socket
 import threading
 from contextlib import contextmanager
-from types import SimpleNamespace
-from typing import Any
+from types import MappingProxyType, SimpleNamespace
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -23,6 +23,7 @@ from pytest_databases.docker.azure_blob import (
     AzureBlobService,
     azure_blob_default_container_name,
     azure_blob_image,
+    azure_blob_service,
     azure_blob_startup_timeout,
     azurite_container_exists,
     build_shared_key_authorization,
@@ -33,6 +34,9 @@ from pytest_databases.docker.azure_blob import (
 )
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 def test_plugin_imports_without_azure_storage_blob(pytester: pytest.Pytester) -> None:
@@ -638,31 +642,64 @@ def test_azure_blob_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     @pytest.fixture(scope="session")
     def docker_service():
+        captured_kwargs = {}
         mock_ds = MagicMock()
         @contextmanager
         def _run(image, **kwargs):
+            captured_kwargs.update(kwargs)
             yield ServiceContainer(host="127.0.0.1", port=10000, container=MagicMock())
         mock_ds.run.side_effect = _run
+        mock_ds.captured_kwargs = captured_kwargs
         return mock_ds
 
-    def test_fixtures(
-        azurite_in_memory,
-        xdist_azure_blob_isolation_level,
-        azure_blob_xdist_isolation_level,
-        azure_blob_image,
-        azure_blob_startup_timeout,
-        azure_blob_default_container_name,
-        azure_blob_service,
-        azure_blob_container_client,
-    ):
-        assert azurite_in_memory is True
-        assert xdist_azure_blob_isolation_level == "database"
-        assert azure_blob_xdist_isolation_level == "database"
-        assert azure_blob_image == ab_mod.DEFAULT_AZURE_BLOB_IMAGE
-        assert azure_blob_startup_timeout == ab_mod.DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
-        assert azure_blob_default_container_name == "pytest-databases"
-        assert azure_blob_service.port == 10000
-        assert azure_blob_container_client is not None
+    def test_fixtures(request, docker_service):
+        nullable_defaults = {
+            "azure_blob_port",
+            "azure_blob_tmpfs",
+            "azure_blob_mem_limit",
+            "azure_blob_env",
+            "azure_blob_platform",
+        }
+        skip_exports = {
+            "AzureBlobService",
+            "azure_blob_async_container_client",
+            "azurite_container_exists",
+            "build_shared_key_authorization",
+            "ensure_azurite_container",
+            "provide_azure_blob_async_container_client",
+            "provide_azure_blob_container_client",
+            "provide_azure_blob_service",
+        }
+        for name in ab_mod.__all__:
+            if name.isupper() or name in skip_exports:
+                continue
+            value = request.getfixturevalue(name)
+            if name in nullable_defaults:
+                assert value is None
+            elif name == "azurite_in_memory":
+                assert value is True
+            elif name in {"xdist_azure_blob_isolation_level", "azure_blob_xdist_isolation_level"}:
+                assert value == "database"
+            elif name == "azure_blob_image":
+                assert value == ab_mod.DEFAULT_AZURE_BLOB_IMAGE
+            elif name == "azure_blob_startup_timeout":
+                assert value == ab_mod.DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
+            elif name == "azure_blob_default_container_name":
+                assert value == "pytest-databases"
+            elif name == "azure_blob_service":
+                assert value.port == 10000
+            else:
+                assert value is not None
+
+        assert docker_service.captured_kwargs["host_port"] is None
+        assert docker_service.captured_kwargs["timeout"] == ab_mod.DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
+        assert docker_service.captured_kwargs["tmpfs"] is None
+        assert docker_service.captured_kwargs["mem_limit"] is None
+        assert docker_service.captured_kwargs["env"] == {}
+        assert docker_service.captured_kwargs["platform"] is None
+
+        azure_blob_service = request.getfixturevalue("azure_blob_service")
+        azure_blob_default_container_name = request.getfixturevalue("azure_blob_default_container_name")
 
         async def _run_async_fixture() -> None:
             agen = ab_mod.azure_blob_async_container_client.__wrapped__(
@@ -680,6 +717,118 @@ def test_azure_blob_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("AZURE_BLOB_PORT", None, "azure_blob_port", None, id="port-unset"),
+        pytest.param("AZURE_BLOB_PORT", "   ", "azure_blob_port", None, id="port-blank"),
+        pytest.param("AZURE_BLOB_PORT", " 10001 ", "azure_blob_port", 10001, id="port-set"),
+        pytest.param("AZURE_BLOB_PORT", "0", "azure_blob_port", ValueError, id="port-zero"),
+        pytest.param("AZURE_BLOB_PORT", "70000", "azure_blob_port", ValueError, id="port-high"),
+        pytest.param("AZURE_BLOB_PORT", "bad", "azure_blob_port", ValueError, id="port-non-int"),
+        pytest.param("AZURE_BLOB_MEM_LIMIT", None, "azure_blob_mem_limit", None, id="mem-unset"),
+        pytest.param("AZURE_BLOB_MEM_LIMIT", "   ", "azure_blob_mem_limit", None, id="mem-blank"),
+        pytest.param("AZURE_BLOB_MEM_LIMIT", " 512m ", "azure_blob_mem_limit", "512m", id="mem-set"),
+        pytest.param("AZURE_BLOB_PLATFORM", None, "azure_blob_platform", None, id="platform-unset"),
+        pytest.param("AZURE_BLOB_PLATFORM", "   ", "azure_blob_platform", None, id="platform-blank"),
+        pytest.param("AZURE_BLOB_PLATFORM", " linux/amd64 ", "azure_blob_platform", "linux/amd64", id="platform-set"),
+    ],
+)
+def test_azure_blob_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify Azure Blob tuning fixtures parse env overrides, merge AZURITE_ACCOUNTS, and forward to run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+
+    fixture_fn = unwrap_fixture(getattr(azure_blob_mod, fixture_name))
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            fixture_fn()
+        return
+
+    assert fixture_fn() == expected
+    assert unwrap_fixture(azure_blob_mod.azure_blob_tmpfs)() is None
+    assert unwrap_fixture(azure_blob_mod.azure_blob_env)() is None
+
+    monkeypatch.setattr(azure_blob_mod, "ensure_azurite_container", lambda **_kw: True)
+    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_num", lambda: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=10001,
+        container=MagicMock(),
+    )
+    mock_docker.run.return_value.__exit__.return_value = False
+
+    env_override: Mapping[str, str] = MappingProxyType({"AZURITE_CUSTOM": "enabled"})
+    gen = unwrap_fixture(azure_blob_service)(
+        mock_docker,
+        True,
+        "database",
+        "pytest-databases",
+        DEFAULT_AZURE_BLOB_IMAGE,
+        90,
+        10001,
+        {"/var/lib/azurite": "size=64m"},
+        "512m",
+        env_override,
+        "linux/amd64",
+    )
+    svc = next(gen)
+    assert svc.port == 10001
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 10001
+    assert run_kwargs["timeout"] == 90
+    assert run_kwargs["tmpfs"] == {"/var/lib/azurite": "size=64m"}
+    assert run_kwargs["mem_limit"] == "512m"
+    assert run_kwargs["platform"] == "linux/amd64"
+    assert type(run_kwargs["env"]) is dict
+    assert run_kwargs["env"] == {"AZURITE_CUSTOM": "enabled"}
+
+    mock_docker.reset_mock()
+    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_num", lambda: 1)
+    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_count", lambda: 2)
+    with provide_azure_blob_service(
+        mock_docker,
+        azurite_in_memory=True,
+        azure_blob_xdist_isolation_level="database",
+        azure_blob_default_container_name="pytest-databases-1",
+        env=env_override,
+    ):
+        pass
+    worker_kwargs = mock_docker.run.call_args.kwargs
+    assert type(worker_kwargs["env"]) is dict
+    assert "AZURITE_ACCOUNTS" in worker_kwargs["env"]
+    assert worker_kwargs["env"]["AZURITE_CUSTOM"] == "enabled"
+
+    mock_docker.reset_mock()
+    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_num", lambda: None)
+    with provide_azure_blob_service(
+        mock_docker,
+        azurite_in_memory=True,
+        azure_blob_xdist_isolation_level="database",
+        azure_blob_default_container_name="pytest-databases",
+    ):
+        pass
+    default_kwargs = mock_docker.run.call_args.kwargs
+    assert default_kwargs["host_port"] is None
+    assert default_kwargs["timeout"] == DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
+    assert default_kwargs["tmpfs"] is None
+    assert default_kwargs["mem_limit"] is None
+    assert default_kwargs["env"] == {}
+    assert default_kwargs["platform"] is None
 
 
 def test_azure_blob_service_storage_kwargs() -> None:

@@ -1,10 +1,10 @@
 Google Pub/Sub
 ==============
 
-Integration with `Google Cloud Pub/Sub <https://cloud.google.com/pubsub>`_ using Google's official
-`Pub/Sub emulator <https://cloud.google.com/pubsub/docs/emulator>`_. The fixture starts the version-pinned Google Cloud
-CLI emulator image and checks readiness over the emulator REST API with the Python standard library. The package does
-not depend on ``google-cloud-pubsub`` or mutate Google credential environment variables.
+Container fixtures for `Pub/Sub <https://cloud.google.com/pubsub>`_ using the official
+`Pub/Sub emulator <https://cloud.google.com/pubsub/docs/emulator>`_. The fixture runs the pinned Google Cloud CLI
+emulator image and checks readiness over REST with the standard library. It does not require ``google-cloud-pubsub``
+or change Google credential environment variables.
 
 Installation
 ------------
@@ -20,9 +20,8 @@ Install the Pub/Sub client used by your application separately, if it needs one.
 Usage
 -----
 
-Enable the plugin and pass the service metadata to your application. Standard Google clients recognize
-``PUBSUB_EMULATOR_HOST``; set it in your own fixture or application configuration so the parent test process remains
-under your control.
+Enable the plugin and pass the service details to your application. Google clients read ``PUBSUB_EMULATOR_HOST``. Set
+it in your own fixture or config so your tests keep control of the process environment.
 
 .. code-block:: python
 
@@ -46,21 +45,28 @@ under your control.
        )
        assert pubsub_environment.endpoint == f"http://{pubsub_environment.emulator_host}"
 
-The service fixture waits for the emulator's documented ``Server started`` log and then for
-``GET /v1/projects/<project>/topics`` on the mapped port to answer with HTTP 200. No host-side Google client or
-credentials are involved.
+The fixture waits for the ``Server started`` log line. It then checks that ``GET /v1/projects/<project>/topics``
+returns HTTP 200 on the mapped port. No host Google client or credentials are needed.
 
 Available fixtures
 ------------------
 
-* ``pubsub_image``: Google Cloud CLI ``596.0.0-emulators`` image, or the ``PUBSUB_IMAGE`` environment variable.
-  Override it to test a newer compatible release.
-* ``pubsub_project``: ``pytest-databases`` outside xdist and ``pytest-databases-<worker>`` under xdist (for example
+* ``pubsub_image``: Container image (default ``gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.0-emulators``,
+  env ``PUBSUB_IMAGE``). Override it to test a newer release.
+* ``pubsub_project``: ``pytest-databases`` outside xdist, or ``pytest-databases-<worker>`` under xdist (for example
   ``pytest-databases-0``).
-* ``xdist_pubsub_isolation_level``: ``database`` by default; override with ``server`` for one transient container per
-  xdist worker (``pubsub_<worker>``).
-* ``pubsub_service``: :class:`~pytest_databases.docker.pubsub.PubSubService` containing ``host``, ``port``, ``project``,
-  ``emulator_host``, ``endpoint``, and the underlying container.
+* ``pubsub_port``: Optional pinned host TCP port for port ``8085`` (default ``None``, env ``PUBSUB_PORT``).
+* ``pubsub_startup_timeout``: Startup timeout in seconds (default ``60`` via ``DEFAULT_PUBSUB_STARTUP_TIMEOUT``, env
+  ``PUBSUB_STARTUP_TIMEOUT``).
+* ``pubsub_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``pubsub_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``PUBSUB_MEM_LIMIT``).
+* ``pubsub_env``: Optional extra container environment variables (default ``None``).
+* ``pubsub_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env
+  ``PUBSUB_PLATFORM``).
+* ``xdist_pubsub_isolation_level``: Worker isolation mode: ``"database"`` (default) or ``"server"`` (one transient
+  ``pubsub_<worker>`` container per worker).
+* ``pubsub_service``: Yields a :class:`~pytest_databases.docker.pubsub.PubSubService` with ``host``, ``port``,
+  ``project``, ``emulator_host``, ``endpoint``, and ``container``.
 
 Parallel isolation
 ------------------

@@ -6,12 +6,13 @@ Gives each test run its own `SQLite <https://sqlite.org/>`_ database file, witho
 Overview
 --------
 
-SQLite runs inside the test process, so there is no server or container to start: the service only owns a directory and
-a file path in it. ``pytest_databases.embedded.sqlite`` creates a private temporary directory and yields a
-:class:`~pytest_databases.embedded.sqlite.SqliteService` pointing at a database file inside it. The file itself is not
-created: the first connection creates it. On exit the whole directory is removed, together with the ``-wal``, ``-shm``
-and ``-journal`` files SQLite writes next to the database. The module uses only the standard library and imports no
-driver; connect with the client you already use (``sqlite3``, ``aiosqlite``, SQLAlchemy, SQLSpec).
+SQLite runs inside the test process, so no server or container starts. The service only owns a directory and a file
+path. ``pytest_databases.embedded.sqlite`` creates a private temporary directory and yields a
+:class:`~pytest_databases.embedded.sqlite.SqliteService`.
+
+The fixture does not create the file; the first connection creates it. On exit, the directory is removed along with any
+``-wal``, ``-shm``, and ``-journal`` files. The module uses only the standard library, so connect with ``sqlite3``,
+``aiosqlite``, SQLAlchemy, or SQLSpec.
 
 Installation
 ------------
@@ -22,8 +23,8 @@ No extra is needed:
 
     pip install pytest-databases
 
-Install your own driver if the standard library ``sqlite3`` module is not enough, for example ``aiosqlite`` for async
-tests or ``sqlalchemy``.
+Install a third-party driver only if you need one beyond the standard library ``sqlite3`` module, such as ``aiosqlite``
+or ``sqlalchemy``.
 
 Usage Example
 -------------
@@ -48,19 +49,17 @@ Usage Example
             row = conn.execute("SELECT count(*) FROM users WHERE name = 'alice'").fetchone()
             assert row is not None and row[0] >= 1
 
-``dsn`` is the database path as a string, the form ``sqlite3.connect`` and ``aiosqlite.connect`` accept. ``db_path``
-is the same path as a :class:`pathlib.Path`. The ``with closing(...)`` blocks matter: ``sqlite3``'s own
-``with conn:`` only commits or rolls back and leaves the connection open.
+``dsn`` is the database path as a string for ``sqlite3.connect`` and ``aiosqlite.connect``. ``db_path`` is the same
+path as a :class:`pathlib.Path`. Use ``with closing(...)`` because ``sqlite3``'s own ``with conn:`` commits or rolls
+back without closing the connection.
 
 Session and Function Fixtures
 -----------------------------
 
-* ``sqlite_service`` is session scoped: each process (each ``pytest-xdist`` worker) gets one file, shared by every
-  test that process runs. Data written by one test is still there in the next, as in the example above, so create
-  tables with ``IF NOT EXISTS`` or clean up after yourself. Use it when building the schema once per worker is worth
-  the shared state.
-* ``sqlite_function_service`` gives every test a new, empty file in its own directory, removed when the test ends.
-  Use it when a test needs a clean database:
+* ``sqlite_service`` is session-scoped. Each process or xdist worker gets one file shared by all its tests. Data
+  persists across tests, so use ``IF NOT EXISTS`` or clean up tables yourself.
+* ``sqlite_function_service`` is function-scoped. Every test gets a new, empty file in its own directory, removed when
+  the test ends:
 
 .. code-block:: python
 
@@ -85,31 +84,34 @@ A test can request both fixtures; they never point at the same file.
 Parallel Testing (xdist)
 ------------------------
 
-Both fixtures create their directories under pytest's base temporary directory
-(``tmp_path_factory.getbasetemp()``), which ``pytest-xdist`` already makes per worker
-(``/tmp/pytest-of-<user>/pytest-<N>/popen-gw0``, ``popen-gw1``, ...). Every worker therefore gets its own directory and
-file, and workers never write to the same database. The file is named ``pytest_databases_<worker>.db`` under xdist
-(``pytest_databases_0.db`` on ``gw0``) and ``pytest_databases.db`` without it; the directories provide the isolation,
-and the name only makes failure messages easier to read. Nothing needs configuring: run ``pytest -n auto`` as usual.
+Both fixtures create their directories under ``tmp_path_factory.getbasetemp()``. Because ``pytest-xdist`` isolates
+that directory per worker (such as ``popen-gw0`` and ``popen-gw1``), workers never write to the same file.
+
+Under xdist the file is named ``pytest_databases_<worker>.db``; otherwise it is ``pytest_databases.db``. The separate
+directories isolate workers, and the name makes failures easier to read. Run ``pytest -n auto`` with no extra config.
 
 Cleanup
 -------
 
-On exit, the fixtures (and ``provide_sqlite_service``) remove the directory they created and everything in it: the
-database file and its ``-wal``, ``-shm`` and ``-journal`` files. Nothing outside that directory is touched. Deletion is
-best effort: if a file cannot be removed (for example, one still open on Windows), the error is ignored and the test
-result is unchanged. The fixtures' leftovers stay under pytest's base temporary directory, which pytest prunes after a
-few runs; leftovers from a standalone ``provide_sqlite_service`` call are yours to remove. Close your connections, and
-dispose of SQLAlchemy engines, before the fixture tears down.
+On exit, the fixtures and ``provide_sqlite_service`` remove the directory they created, including ``-wal``, ``-shm``,
+and ``-journal`` files. Nothing outside that directory is touched. Deletion ignores errors (such as a file still open
+on Windows), so teardown does not fail your test.
+
+Close connections and dispose of SQLAlchemy engines before teardown. Fixture leftovers stay under pytest's base
+temporary directory, which pytest prunes after a few runs. Standalone callers of ``provide_sqlite_service`` should
+remove any leftovers themselves.
 
 Outside pytest
 --------------
 
-``provide_sqlite_service`` is the context manager the fixtures wrap, and it works without pytest. ``directory`` is the
-parent of the temporary directory it creates (``None``, the default, means the system temporary directory, and the
-parent must already exist), ``name`` is the file name without the ``.db`` suffix (default ``"pytest_databases"``; a
-name with directory parts raises :class:`ValueError`), and ``cleanup_mode="delete"`` (the default) removes the
-temporary directory on exit while ``"keep"`` leaves it for inspection. A ``directory`` you pass is never deleted.
+``provide_sqlite_service`` is the context manager behind the fixtures, and it works without pytest:
+
+* ``directory``: Parent directory for the temporary directory. Defaults to ``None`` (the system temporary directory).
+  The parent must exist and is never deleted.
+* ``name``: File name without the ``.db`` suffix (default: ``"pytest_databases"``). Empty names or values with
+  directory parts raise :class:`ValueError`.
+* ``cleanup_mode``: ``"delete"`` (default) removes the temporary directory on exit. ``"keep"`` leaves it for
+  inspection.
 
 .. code-block:: python
 
@@ -129,10 +131,10 @@ temporary directory on exit while ``"keep"`` leaves it for inspection. A ``direc
 Available Fixtures
 ------------------
 
-* ``sqlite_service``: A :class:`~pytest_databases.embedded.sqlite.SqliteService` pointed at this process's database
-  file (session scoped; one file per xdist worker, ``pytest_databases_<worker>.db``).
-* ``sqlite_function_service``: A :class:`~pytest_databases.embedded.sqlite.SqliteService` pointed at a new database
-  file for each test.
+* ``sqlite_service``: Session-scoped :class:`~pytest_databases.embedded.sqlite.SqliteService` pointed at this
+  process's file (one per xdist worker, ``pytest_databases_<worker>.db``).
+* ``sqlite_function_service``: Function-scoped :class:`~pytest_databases.embedded.sqlite.SqliteService` pointed at a
+  new file for each test.
 
 Service API
 -----------

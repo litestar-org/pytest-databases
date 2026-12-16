@@ -8,6 +8,7 @@ import io
 import socket
 import threading
 import urllib.error
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -15,7 +16,18 @@ import pytest
 
 from pytest_databases import helpers
 from pytest_databases.docker import localstack
-from pytest_databases.docker.localstack import LocalStackService
+from pytest_databases.docker.localstack import (
+    DEFAULT_LOCALSTACK_STARTUP_TIMEOUT,
+    LocalStackService,
+    localstack_env,
+    localstack_mem_limit,
+    localstack_platform,
+    localstack_port,
+    localstack_service,
+    localstack_startup_timeout,
+    localstack_tmpfs,
+    provide_localstack_service,
+)
 from pytest_databases.types import ServiceContainer
 from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
@@ -379,6 +391,19 @@ def test_provide_localstack_service_and_cli_errors(
 
 def test_localstack_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise all LocalStack session fixtures in-process with a mocked provide_localstack_service."""
+    for env_var in (
+        "LOCALSTACK_IMAGE",
+        "LOCALSTACK_AUTH_TOKEN",
+        "LOCALSTACK_REGION",
+        "LOCALSTACK_ACCESS_KEY",
+        "LOCALSTACK_SECRET_KEY",
+        "LOCALSTACK_RESOURCE_PREFIX",
+        "LOCALSTACK_PORT",
+        "LOCALSTACK_STARTUP_TIMEOUT",
+        "LOCALSTACK_MEM_LIMIT",
+        "LOCALSTACK_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setenv("LOCALSTACK_SERVICES", "s3, sqs")
     pytester.makepyfile("""
     from contextlib import contextmanager
@@ -408,12 +433,24 @@ def test_localstack_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatc
         )
 
     def test_all(request, monkeypatch):
+        nullable_fixtures = {
+            "localstack_auth_token",
+            "localstack_port",
+            "localstack_tmpfs",
+            "localstack_mem_limit",
+            "localstack_env",
+            "localstack_platform",
+        }
         with patch.object(ls_mod, "provide_localstack_service", _fake_provide):
             for name in ls_mod.__all__:
-                if name in {"LocalStackService", "provide_localstack_service"}:
+                if name.isupper() or name in {"LocalStackService", "provide_localstack_service"}:
                     continue
                 val = request.getfixturevalue(name)
-                if name != "localstack_auth_token":
+                if name in nullable_fixtures:
+                    assert val is None
+                elif name == "localstack_startup_timeout":
+                    assert val == 60
+                else:
                     assert val is not None
         monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw3")
         monkeypatch.delenv("LOCALSTACK_RESOURCE_PREFIX", raising=False)
@@ -425,3 +462,124 @@ def test_localstack_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatc
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_fn", "expected"),
+    [
+        pytest.param("LOCALSTACK_PORT", None, localstack_port, None, id="port-unset"),
+        pytest.param("LOCALSTACK_PORT", "   ", localstack_port, None, id="port-blank"),
+        pytest.param("LOCALSTACK_PORT", " 14566 ", localstack_port, 14566, id="port-set"),
+        pytest.param("LOCALSTACK_PORT", "0", localstack_port, ValueError, id="port-zero"),
+        pytest.param("LOCALSTACK_PORT", "bad", localstack_port, ValueError, id="port-nonint"),
+        pytest.param(
+            "LOCALSTACK_STARTUP_TIMEOUT",
+            None,
+            localstack_startup_timeout,
+            DEFAULT_LOCALSTACK_STARTUP_TIMEOUT,
+            id="timeout-unset",
+        ),
+        pytest.param(
+            "LOCALSTACK_STARTUP_TIMEOUT",
+            "   ",
+            localstack_startup_timeout,
+            DEFAULT_LOCALSTACK_STARTUP_TIMEOUT,
+            id="timeout-blank",
+        ),
+        pytest.param("LOCALSTACK_STARTUP_TIMEOUT", "120", localstack_startup_timeout, 120, id="timeout-set"),
+        pytest.param("LOCALSTACK_STARTUP_TIMEOUT", "0", localstack_startup_timeout, ValueError, id="timeout-zero"),
+        pytest.param("LOCALSTACK_STARTUP_TIMEOUT", "-4", localstack_startup_timeout, ValueError, id="timeout-negative"),
+        pytest.param("LOCALSTACK_STARTUP_TIMEOUT", "nope", localstack_startup_timeout, ValueError, id="timeout-nonint"),
+        pytest.param("LOCALSTACK_MEM_LIMIT", None, localstack_mem_limit, None, id="mem-unset"),
+        pytest.param("LOCALSTACK_MEM_LIMIT", "   ", localstack_mem_limit, None, id="mem-blank"),
+        pytest.param("LOCALSTACK_MEM_LIMIT", " 1g ", localstack_mem_limit, "1g", id="mem-set"),
+        pytest.param("LOCALSTACK_PLATFORM", None, localstack_platform, None, id="platform-unset"),
+        pytest.param("LOCALSTACK_PLATFORM", "   ", localstack_platform, None, id="platform-blank"),
+        pytest.param("LOCALSTACK_PLATFORM", " linux/arm64 ", localstack_platform, "linux/arm64", id="platform-set"),
+    ],
+)
+def test_localstack_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_fn: Any,
+    expected: object,
+) -> None:
+    """Verify LocalStack tuning fixtures parse env overrides and forward normalized options to ContainerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    unwrapped = unwrap_fixture(fixture_fn)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped()
+        return
+    assert unwrapped() == expected
+    assert unwrap_fixture(localstack_tmpfs)() is None
+    assert unwrap_fixture(localstack_env)() is None
+
+    monkeypatch.setattr(localstack, "get_xdist_worker_num", lambda: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=14566,
+        container=MagicMock(),
+    )
+
+    service_gen: Any = unwrap_fixture(localstack_service)(
+        mock_docker,
+        localstack._DEFAULT_EMULATOR_IMAGE,
+        "us-east-1",
+        "test",
+        "test",
+        "tok-1",
+        ("s3",),
+        "pfx-",
+        "database",
+        14566,
+        120,
+        {"/var/lib/localstack": "size=64m"},
+        "1g",
+        MappingProxyType({"DEBUG": "1", "AWS_DEFAULT_REGION": "eu-west-1"}),
+        "linux/arm64",
+    )
+    svc = next(service_gen)
+    assert svc.port == 14566
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 14566
+    assert run_kwargs["timeout"] == 120
+    assert run_kwargs["tmpfs"] == {"/var/lib/localstack": "size=64m"}
+    assert run_kwargs["mem_limit"] == "1g"
+    assert run_kwargs["platform"] == "linux/arm64"
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"]["SERVICES"] == "s3"
+    assert run_kwargs["env"]["LOCALSTACK_AUTH_TOKEN"] == "tok-1"
+    assert run_kwargs["env"]["DEBUG"] == "1"
+    assert run_kwargs["env"]["AWS_DEFAULT_REGION"] == "eu-west-1"
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, True])
+def test_provide_localstack_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_localstack_service rejects non-positive or boolean startup timeouts."""
+    mock_docker = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_localstack_service(
+            mock_docker,
+            localstack._DEFAULT_EMULATOR_IMAGE,
+            "us-east-1",
+            "test",
+            "test",
+            None,
+            None,
+            "pfx-",
+            "database",
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    mock_docker.run.assert_not_called()

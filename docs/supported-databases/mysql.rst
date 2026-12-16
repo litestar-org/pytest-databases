@@ -1,13 +1,13 @@
 MySQL
 =====
 
-Integration with `MySQL <https://www.mysql.com/>`_
+Container fixtures for `MySQL <https://www.mysql.com/>`_.
 
 Installation
 ------------
 
-The fixture provides a running MySQL service and validates availability with the container's bundled tools. Use the
-service attributes with the MySQL client, ORM, or application configuration you normally use.
+The fixture starts MySQL and checks readiness with the container's bundled tools. Connect
+using whichever MySQL client or ORM your app uses.
 
 Usage Example
 -------------
@@ -34,21 +34,24 @@ Usage Example
         assert exit_code == 0
         assert output.strip().decode() == mysql_service.db
 
-MySQL containers start with ``--performance-schema=ON`` by default and grant global privileges to ``mysql_user`` (or
-use ``root`` directly when ``mysql_user`` is ``"root"``). Under ``pytest-xdist`` with the default ``"database"``
-isolation level, workers share one container per version and connect to ``<mysql_database>_<worker>``. Custom
-fixtures calling :func:`~pytest_databases.docker.mysql.provide_mysql_service` can pass extra ``mysqld`` ``command``
-flags, ``env`` variables, ``host_port``, ``network``, ``network_aliases``, and one-shot ``init_sql`` statements or
-``.sql`` files.
+Containers start with ``--performance-schema=ON`` and grant global privileges to
+``mysql_user``. When ``mysql_user`` is ``"root"``, the fixture connects as ``root``.
+Under ``pytest-xdist`` with default ``"database"`` isolation, workers share one
+container per version and use ``<mysql_database>_<worker>``.
+
+Custom fixtures calling :func:`~pytest_databases.docker.mysql.provide_mysql_service`
+accept ``command``, ``env``, ``shm_size``, ``mem_limit``, ``tmpfs``, ``timeout``,
+``host_port``, ``network``, ``network_aliases``, and one-shot ``init_sql``.
 
 Streaming Read Replicas
 -----------------------
 
-Use ``mysql_replication_service`` (:class:`~pytest_databases.docker.mysql.MySQLReplicationService`) to test
-read/write splitting and GTID replication lag without any third-party driver dependencies. Streaming replication targets
-**MySQL 8.0.23+**, **8.4 LTS** (the default ``mysql_image`` is ``"mysql:8.4"``), and **9.x** using GTID
-auto-positioning (``CHANGE REPLICATION SOURCE TO``, ``SOURCE_AUTO_POSITION=1``, ``GET_SOURCE_PUBLIC_KEY=1``,
-``START REPLICA``) and ``performance_schema`` replication status tables; MySQL 5.6 and 5.7 are not supported.
+Use ``mysql_replication_service`` to test read/write splitting and GTID lag without
+extra drivers. It targets **MySQL 8.0.23+**, **8.4 LTS** (default ``mysql:8.4``), and
+**9.x**. MySQL 5.6 and 5.7 are not supported.
+
+Replication uses GTID auto-positioning (``SOURCE_AUTO_POSITION=1`` and
+``GET_SOURCE_PUBLIC_KEY=1``) and ``performance_schema`` status tables.
 
 .. code-block:: python
 
@@ -79,47 +82,59 @@ auto-positioning (``CHANGE REPLICATION SOURCE TO``, ``SOURCE_AUTO_POSITION=1``, 
         )
         assert write_code != 0
 
-The primary boots with ``--server-id=1 --gtid-mode=ON --enforce-gtid-consistency=ON --log-bin=mysql-bin``. The replica
-boots with ``--server-id=2 --gtid-mode=ON --enforce-gtid-consistency=ON --read-only=ON`` and omits ``MYSQL_DATABASE``,
-``MYSQL_USER``, and ``MYSQL_PASSWORD`` from its environment so schema and users arrive solely through primary binlog
-replication with zero local GTID divergence. After ``START REPLICA``, the replica enables ``GLOBAL read_only = ON`` and
-``GLOBAL super_read_only = ON`` so even the privileged ``mysql_user`` cannot write to the replica while replication
-applier threads continue applying primary changes.
+The primary starts with ``--server-id=1``, ``--gtid-mode=ON``,
+``--enforce-gtid-consistency=ON``, and ``--log-bin=mysql-bin``. The replica starts with
+``--server-id=2``, GTID flags, and ``--read-only=ON``. It omits ``MYSQL_DATABASE``,
+``MYSQL_USER``, and ``MYSQL_PASSWORD`` so schema and users arrive only through the
+binlog.
 
-:class:`~pytest_databases.docker.mysql.MySQLReplicationService` exposes ``primary`` and ``replica``
-(:class:`~pytest_databases.docker.mysql.MySQLService` instances with ``container_port=3306``), ``network`` (the
-session-scoped container network name), ``replication_user``, ``replication_password``, ``root_password``, and
-:meth:`~pytest_databases.docker.mysql.MySQLReplicationService.wait_for_sync`
-(``wait_for_sync(*, timeout=15.0, user=None, password=None)``), which reads ``@@GLOBAL.gtid_executed`` on ``primary``
-and blocks on ``WAIT_FOR_EXECUTED_GTID_SET`` on ``replica``.
+After ``START REPLICA``, the replica sets ``read_only = ON`` and
+``super_read_only = ON``. Even ``mysql_user`` cannot write to the replica while the
+applier threads apply primary changes.
 
-Under ``pytest-xdist``, ``mysql_replication_service`` honors ``xdist_mysql_isolation_level``:
+:class:`~pytest_databases.docker.mysql.MySQLReplicationService` exposes ``primary`` and
+``replica`` as :class:`~pytest_databases.docker.mysql.MySQLService` instances on port
+``3306``. It also exposes ``network``, ``replication_user``, ``replication_password``,
+and ``root_password``. Call
+:meth:`~pytest_databases.docker.mysql.MySQLReplicationService.wait_for_sync` (default
+``timeout=15.0``) to wait until ``replica`` runs the primary's ``gtid_executed`` set.
 
-* ``"database"`` (the default): workers share one primary/replica container pair and session network while each worker
-  connects to ``<mysql_database>_<worker>``.
-* ``"server"``: each worker runs its own transient primary/replica pair and isolated network (with pinned port fixtures
-  ignored under ``pytest-xdist`` workers so parallel workers never collide).
+Under ``pytest-xdist``, ``mysql_replication_service`` honors
+``xdist_mysql_isolation_level``:
 
-Pin host ports with ``mysql_replication_primary_port`` (env ``MYSQL_REPLICATION_PRIMARY_PORT``) and
-``mysql_replication_replica_port`` (env ``MYSQL_REPLICATION_REPLICA_PORT``), or build custom replication fixtures with
+* ``"database"`` (default): workers share one primary/replica pair and network. Each
+  worker connects to ``<mysql_database>_<worker>``.
+* ``"server"``: each worker gets its own transient primary/replica pair and network.
+  Pinned port fixtures are ignored under xdist workers so ports do not collide.
+
+Pin host ports with ``mysql_replication_primary_port`` and
+``mysql_replication_replica_port``. Build custom replication fixtures with
 :func:`~pytest_databases.docker.mysql.provide_mysql_replication_service`.
 
 Available Fixtures
 ------------------
 
-* ``mysql_service``: A fixture that provides a MySQL service (8.4 LTS).
-* ``mysql_user``: The application user configured in the container (default: ``"app"``, env ``MYSQL_USER``).
-* ``mysql_password``: The application user password configured in the container (default: ``"super-secret"``, env ``MYSQL_PASSWORD``).
-* ``mysql_root_password``: The root password configured in the container (default: ``"super-secret"``, env ``MYSQL_ROOT_PASSWORD``).
-* ``mysql_database``: The base database configured in the container (default: ``"db"``, env ``MYSQL_DATABASE``; ``<mysql_database>_<worker>`` under ``pytest-xdist`` ``"database"`` isolation).
-* ``mysql_port``: Optional pinned host port for MySQL containers (default: ``None``, env ``MYSQL_PORT``).
-* ``mysql_replication_primary_port``: Optional pinned host port for the primary container of ``mysql_replication_service`` (default: ``None``, env ``MYSQL_REPLICATION_PRIMARY_PORT``).
-* ``mysql_replication_replica_port``: Optional pinned host port for the replica container of ``mysql_replication_service`` (default: ``None``, env ``MYSQL_REPLICATION_REPLICA_PORT``).
-* ``mysql_replication_service``: Session fixture yielding a :class:`~pytest_databases.docker.mysql.MySQLReplicationService` primary and GTID streaming read-replica pair.
-* ``mysql_platform``: Container platform for MySQL 5.6 and 5.7 (default: ``"linux/x86_64"``).
+* ``mysql_service``: Default MySQL service (8.4 LTS).
+* ``mysql_image``: Container image (default ``"mysql:8.4"``, env ``MYSQL_IMAGE`` or ``MYSQL_VERSION``).
+* ``mysql_user``: Application user (default ``"app"``, env ``MYSQL_USER``).
+* ``mysql_password``: Application user password (default ``"super-secret"``, env ``MYSQL_PASSWORD``).
+* ``mysql_root_password``: Root password (default ``"super-secret"``, env ``MYSQL_ROOT_PASSWORD``).
+* ``mysql_database``: Base database name (default ``"db"``, env ``MYSQL_DATABASE``; ``<mysql_database>_<worker>`` under xdist ``"database"`` isolation).
+* ``mysql_port``: Optional pinned host port (default ``None``, env ``MYSQL_PORT``).
+* ``mysql_startup_timeout``: Startup timeout in seconds (default ``120``, env ``MYSQL_STARTUP_TIMEOUT``).
+* ``mysql_shm_size``: Optional ``/dev/shm`` size such as ``"256m"`` (default ``None``, env ``MYSQL_SHM_SIZE``).
+* ``mysql_mem_limit``: Optional memory limit such as ``"1g"`` (default ``None``, env ``MYSQL_MEM_LIMIT``).
+* ``mysql_tmpfs``: Optional tmpfs mount mapping (default ``None``).
+* ``mysql_env``: Optional extra container environment variables (default ``None``).
+* ``mysql_command``: Optional ``mysqld`` flags or argument sequence for standalone and versioned containers (default ``None``, env ``MYSQL_COMMAND``; not applied to ``mysql_replication_service``).
+* ``mysql_init_sql``: Optional SQL statements or ``.sql`` paths run once per database (default ``None``).
+* ``mysql_replication_primary_port``: Optional pinned host port for the replication primary (default ``None``, env ``MYSQL_REPLICATION_PRIMARY_PORT``).
+* ``mysql_replication_replica_port``: Optional pinned host port for the replication replica (default ``None``, env ``MYSQL_REPLICATION_REPLICA_PORT``).
+* ``mysql_replication_service``: Session fixture yielding a :class:`~pytest_databases.docker.mysql.MySQLReplicationService` primary and GTID replica pair.
+* ``mysql_platform``: Container platform for MySQL 5.6 and 5.7 (default ``"linux/x86_64"``).
 * ``xdist_mysql_isolation_level``: Worker isolation mode: ``"database"`` (default) or ``"server"``.
 
-The following version-specific fixtures are also available:
+Version-specific fixtures are also available:
 
 * ``mysql_56_service``: MySQL 5.6
 * ``mysql_57_service``: MySQL 5.7
