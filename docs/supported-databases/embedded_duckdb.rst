@@ -6,13 +6,13 @@ Gives each test run its own `DuckDB <https://duckdb.org/>`_ database file, witho
 Overview
 --------
 
-DuckDB runs inside the test process, so there is no server or container to start: the service only owns a directory and
-a file path in it. ``pytest_databases.embedded.duckdb`` creates a private temporary directory and yields a
-:class:`~pytest_databases.embedded.duckdb.DuckDBService` pointing at a database file inside it. The file itself is not
-created: the first connection creates it (DuckDB rejects an existing empty file, so do not create it yourself). On exit
-the whole directory is removed, together with the ``<file>.wal`` write-ahead log and the ``<file>.tmp`` spill directory
-DuckDB writes next to the database. The module imports no driver; connect with the client you already use (``duckdb``,
-SQLAlchemy through ``duckdb-engine``, SQLSpec).
+DuckDB runs inside the test process, so no server or container starts. The service only owns a directory and a file
+path. ``pytest_databases.embedded.duckdb`` creates a private temporary directory and yields a
+:class:`~pytest_databases.embedded.duckdb.DuckDBService`.
+
+The fixture does not create the file. The first connection creates it, and DuckDB rejects an existing empty file. On
+exit, the directory is removed along with any ``<file>.wal`` log and ``<file>.tmp`` spill directory. The module imports
+no driver; connect with ``duckdb``, SQLAlchemy through ``duckdb-engine``, or SQLSpec.
 
 Installation
 ------------
@@ -23,7 +23,7 @@ Install the optional ``duckdb`` extra to pull in ``duckdb`` alongside ``pytest-d
 
     pip install "pytest-databases[duckdb]"
 
-The plugin itself imports only the standard library, so if your project already depends on ``duckdb``, the base
+The plugin itself imports only the standard library. If your project already depends on ``duckdb``, the base
 ``pytest-databases`` package is enough.
 
 Usage Example
@@ -46,18 +46,16 @@ Usage Example
             row = conn.execute("SELECT count(*) FROM users WHERE name = 'alice'").fetchone()
             assert row is not None and row[0] >= 1
 
-``dsn`` is the database path as a string, the form ``duckdb.connect`` accepts. ``db_path`` is the same path as a
+``dsn`` is the database path as a string for ``duckdb.connect``. ``db_path`` is the same path as a
 :class:`pathlib.Path`.
 
 Session and Function Fixtures
 -----------------------------
 
-* ``duckdb_service`` is session scoped: each process (each ``pytest-xdist`` worker) gets one file, shared by every
-  test that process runs. Data written by one test is still there in the next, as in the example above, so create
-  tables with ``IF NOT EXISTS`` or clean up after yourself. Use it when building the schema once per worker is worth
-  the shared state.
-* ``duckdb_function_service`` gives every test a new, empty file in its own directory, removed when the test ends.
-  Use it when a test needs a clean database:
+* ``duckdb_service`` is session-scoped. Each process or xdist worker gets one file shared by all its tests. Data
+  persists across tests, so use ``IF NOT EXISTS`` or clean up tables yourself.
+* ``duckdb_function_service`` is function-scoped. Every test gets a new, empty file in its own directory, removed when
+  the test ends:
 
 .. code-block:: python
 
@@ -79,33 +77,37 @@ A test can request both fixtures; they never point at the same file.
 Parallel Testing (xdist)
 ------------------------
 
-DuckDB lets only one process open a database file for writing, so ``pytest-xdist`` workers sharing a file fail with
-``IOException: Could not set lock on file``. Both fixtures avoid this by creating their directories under pytest's
-base temporary directory (``tmp_path_factory.getbasetemp()``), which ``pytest-xdist`` already makes per worker
-(``/tmp/pytest-of-<user>/pytest-<N>/popen-gw0``, ``popen-gw1``, ...). Every worker therefore gets its own directory and
-file. Within one worker, any number of connections can open the same file. The file is named
-``pytest_databases_<worker>.duckdb`` under xdist (``pytest_databases_0.duckdb`` on ``gw0``) and
-``pytest_databases.duckdb`` without it; the directories provide the isolation, and the name only makes failure
-messages easier to read. Nothing needs configuring: run ``pytest -n auto`` as usual.
+DuckDB allows only one writer per database file, so shared files fail under ``pytest-xdist`` with
+``IOException: Could not set lock on file``. Both fixtures create their directories under
+``tmp_path_factory.getbasetemp()``. Because xdist isolates that directory per worker (such as ``popen-gw0`` and
+``popen-gw1``), every worker gets its own file.
+
+Within one worker, multiple connections can open the same file. Under xdist the file is named
+``pytest_databases_<worker>.duckdb``; otherwise it is ``pytest_databases.duckdb``. The separate directories isolate
+workers, and the name makes failures easier to read. Run ``pytest -n auto`` with no extra config.
 
 Cleanup
 -------
 
-On exit, the fixtures (and ``provide_duckdb_service``) remove the directory they created and everything in it: the
-database file, its ``<file>.wal`` file and its ``<file>.tmp`` spill directory. Nothing outside that directory is
-touched. Deletion is best effort: if a file cannot be removed (for example, one still open on Windows), the error is
-ignored and the test result is unchanged. The fixtures' leftovers stay under pytest's base temporary directory, which
-pytest prunes after a few runs; leftovers from a standalone ``provide_duckdb_service`` call are yours to remove. Close
-your connections, and dispose of SQLAlchemy engines, before the fixture tears down.
+On exit, the fixtures and ``provide_duckdb_service`` remove the directory they created, including ``<file>.wal`` and
+``<file>.tmp``. Nothing outside that directory is touched. Deletion ignores errors (such as a file still open on
+Windows), so teardown does not fail your test.
+
+Close connections and dispose of SQLAlchemy engines before teardown. Fixture leftovers stay under pytest's base
+temporary directory, which pytest prunes after a few runs. Standalone callers of ``provide_duckdb_service`` should
+remove any leftovers themselves.
 
 Outside pytest
 --------------
 
-``provide_duckdb_service`` is the context manager the fixtures wrap, and it works without pytest. ``directory`` is the
-parent of the temporary directory it creates (``None``, the default, means the system temporary directory, and the
-parent must already exist), ``name`` is the file name without the ``.duckdb`` suffix (default ``"pytest_databases"``;
-a name with directory parts raises :class:`ValueError`), and ``cleanup_mode="delete"`` (the default) removes the
-temporary directory on exit while ``"keep"`` leaves it for inspection. A ``directory`` you pass is never deleted.
+``provide_duckdb_service`` is the context manager behind the fixtures, and it works without pytest:
+
+* ``directory``: Parent directory for the temporary directory. Defaults to ``None`` (the system temporary directory).
+  The parent must exist and is never deleted.
+* ``name``: File name without the ``.duckdb`` suffix (default: ``"pytest_databases"``). Empty names or values with
+  directory parts raise :class:`ValueError`.
+* ``cleanup_mode``: ``"delete"`` (default) removes the temporary directory on exit. ``"keep"`` leaves it for
+  inspection.
 
 .. code-block:: python
 
@@ -123,10 +125,10 @@ temporary directory on exit while ``"keep"`` leaves it for inspection. A ``direc
 Available Fixtures
 ------------------
 
-* ``duckdb_service``: A :class:`~pytest_databases.embedded.duckdb.DuckDBService` pointed at this process's database
-  file (session scoped; one file per xdist worker, ``pytest_databases_<worker>.duckdb``).
-* ``duckdb_function_service``: A :class:`~pytest_databases.embedded.duckdb.DuckDBService` pointed at a new database
-  file for each test.
+* ``duckdb_service``: Session-scoped :class:`~pytest_databases.embedded.duckdb.DuckDBService` pointed at this
+  process's file (one per xdist worker, ``pytest_databases_<worker>.duckdb``).
+* ``duckdb_function_service``: Function-scoped :class:`~pytest_databases.embedded.duckdb.DuckDBService` pointed at a
+  new file for each test.
 
 Service API
 -----------

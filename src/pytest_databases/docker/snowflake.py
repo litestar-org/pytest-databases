@@ -29,6 +29,9 @@ from pytest_databases import helpers
 from pytest_databases.helpers import (
     TRUE_VALUES,
     container_file_lock,
+    env_port,
+    env_positive_int,
+    env_str,
     get_xdist_worker_num,
     http_get_ok,
     http_request,
@@ -46,6 +49,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "DEFAULT_SNOWFLAKE_IMAGE",
+    "DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT",
     "SNOWFLAKE_HTTP_PORT",
     "SnowflakeService",
     "check_snowflake_health",
@@ -54,11 +58,17 @@ __all__ = (
     "query_snowflake_emulator",
     "snowflake_account",
     "snowflake_database",
+    "snowflake_env",
     "snowflake_image",
+    "snowflake_mem_limit",
     "snowflake_password",
+    "snowflake_platform",
+    "snowflake_port",
     "snowflake_role",
     "snowflake_schema",
     "snowflake_service",
+    "snowflake_startup_timeout",
+    "snowflake_tmpfs",
     "snowflake_user",
     "snowflake_warehouse",
     "snowflake_wire_compat",
@@ -66,6 +76,7 @@ __all__ = (
 )
 
 DEFAULT_SNOWFLAKE_IMAGE = "embucket/embucket:0.2.2"
+DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT = 90
 SNOWFLAKE_HTTP_PORT = 3000
 _SNOWFLAKE_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 _SNOWFLAKE_HEX_PATTERN = re.compile(r"^[0-9A-Fa-f]*$")
@@ -287,6 +298,12 @@ def provide_snowflake_service(
     xdist_snowflake_isolation_level: XdistIsolationLevel,
     *,
     wire_compat: bool = True,
+    host_port: int | None = None,
+    timeout: int = DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT,
+    tmpfs: dict[str, str] | None = None,
+    mem_limit: str | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
 ) -> Generator[SnowflakeService, None, None]:
     """Start and yield a ready Embucket Snowflake-compatible service container.
 
@@ -295,9 +312,35 @@ def provide_snowflake_service(
     yielded. When ``wire_compat`` is ``True``, the container is fronted by an ephemeral stdlib loopback proxy that
     translates gzip request bodies, ``?`` SQL bindings, and stringified ``rowset`` cells.
 
+    Args:
+        container_service: Container lifecycle manager.
+        snowflake_image: Container image tag.
+        snowflake_user: Login user name.
+        snowflake_password: Login password.
+        snowflake_account: Account identifier.
+        snowflake_database: Initial database name.
+        snowflake_schema: Initial schema name.
+        snowflake_warehouse: Warehouse name.
+        snowflake_role: Role name.
+        xdist_snowflake_isolation_level: ``pytest-xdist`` isolation level.
+        wire_compat: Whether to front Embucket with the REST v1 loopback compatibility proxy.
+        host_port: Optional pinned host TCP port for Embucket HTTP port 3000.
+        timeout: Maximum seconds to wait for container readiness.
+        tmpfs: Optional container tmpfs mount mapping.
+        mem_limit: Optional container memory limit string.
+        env: Optional extra environment variables merged over Embucket's configuration variables.
+        platform: Optional container platform override.
+
     Yields:
         A configured SnowflakeService instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
+
     db_ident = _validate_snowflake_identifier(snowflake_database)
     schema_ident = _validate_snowflake_identifier(snowflake_schema)
     worker_num = get_xdist_worker_num()
@@ -309,15 +352,16 @@ def provide_snowflake_service(
 
     shared_xdist_db = worker_num is not None and xdist_snowflake_isolation_level == "database"
     seed_database = _DEFAULT_SEED_DATABASE if shared_xdist_db else snowflake_database
-    container_env = {
+    container_env: dict[str, str] = {
         "BUCKET_PORT": str(SNOWFLAKE_HTTP_PORT),
         "AUTH_DEMO_USER": snowflake_user,
         "AUTH_DEMO_PASSWORD": snowflake_password,
         "VOLUME_TYPE": "memory",
         "VOLUME_DATABASE": seed_database,
     }
+    if env:
+        container_env.update(env)
     volume_ident = _validate_snowflake_identifier(container_env.get("VOLUME_IDENT", _DEFAULT_SEED_DATABASE))
-    effective_seed_database = container_env.get("VOLUME_DATABASE", seed_database)
 
     with container_service.run(
         image=snowflake_image,
@@ -325,9 +369,13 @@ def provide_snowflake_service(
         container_port=SNOWFLAKE_HTTP_PORT,
         env=container_env,
         check=_is_snowflake_ready,
-        timeout=90,
+        timeout=timeout,
         pause=0.5,
         transient=transient,
+        host_port=host_port,
+        tmpfs=tmpfs,
+        mem_limit=mem_limit,
+        platform=platform,
     ) as container:
         endpoint_cm = (
             _start_snowflake_wire_proxy(container.host, container.port)
@@ -362,7 +410,7 @@ def provide_snowflake_service(
                             user=snowflake_user,
                             password=snowflake_password,
                             account=snowflake_account,
-                            database=effective_seed_database,
+                            database=container_env.get("VOLUME_DATABASE", seed_database),
                             schema="public",
                             warehouse=snowflake_warehouse,
                         )
@@ -456,6 +504,42 @@ def snowflake_role() -> str:
 
 
 @pytest.fixture(scope="session")
+def snowflake_port() -> int | None:
+    """Return an optional pinned host TCP port for Snowflake (``SNOWFLAKE_PORT``)."""
+    return env_port("SNOWFLAKE_PORT")
+
+
+@pytest.fixture(scope="session")
+def snowflake_startup_timeout() -> int:
+    """Return the Snowflake emulator startup timeout in seconds (``SNOWFLAKE_STARTUP_TIMEOUT``)."""
+    return env_positive_int("SNOWFLAKE_STARTUP_TIMEOUT", DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def snowflake_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for Snowflake containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def snowflake_mem_limit() -> str | None:
+    """Return an optional memory limit override for Snowflake containers (``SNOWFLAKE_MEM_LIMIT``)."""
+    return env_str("SNOWFLAKE_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def snowflake_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into the Snowflake container."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def snowflake_platform() -> str | None:
+    """Return an optional container platform override for Snowflake (``SNOWFLAKE_PLATFORM``)."""
+    return env_str("SNOWFLAKE_PLATFORM")
+
+
+@pytest.fixture(scope="session")
 def snowflake_service(
     container_service: ContainerService,
     snowflake_image: str,
@@ -468,6 +552,12 @@ def snowflake_service(
     snowflake_role: str,
     xdist_snowflake_isolation_level: XdistIsolationLevel,
     snowflake_wire_compat: bool,
+    snowflake_port: int | None,
+    snowflake_startup_timeout: int,
+    snowflake_tmpfs: dict[str, str] | None,
+    snowflake_mem_limit: str | None,
+    snowflake_env: Mapping[str, str] | None,
+    snowflake_platform: str | None,
 ) -> Generator[SnowflakeService, None, None]:
     """Start and yield a ready Embucket Snowflake-compatible service container.
 
@@ -486,6 +576,12 @@ def snowflake_service(
         snowflake_role=snowflake_role,
         xdist_snowflake_isolation_level=xdist_snowflake_isolation_level,
         wire_compat=snowflake_wire_compat,
+        host_port=snowflake_port,
+        timeout=snowflake_startup_timeout,
+        tmpfs=snowflake_tmpfs,
+        mem_limit=snowflake_mem_limit,
+        env=snowflake_env,
+        platform=snowflake_platform,
     ) as service:
         yield service
 

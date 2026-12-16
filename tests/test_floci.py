@@ -11,6 +11,7 @@ import threading
 import urllib.error
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -25,6 +26,7 @@ from pytest_databases.docker.floci import (
     DEFAULT_FLOCI_OCI_COMPARTMENT_ID,
     DEFAULT_FLOCI_OCI_IMAGE,
     DEFAULT_FLOCI_OCI_NAMESPACE,
+    DEFAULT_FLOCI_STARTUP_TIMEOUT,
     FLOCI_CONTAINER_PORTS,
     FLOCI_HEALTH_PATHS,
     FlociAWSService,
@@ -37,11 +39,16 @@ from pytest_databases.docker.floci import (
     ensure_oci_bucket,
     floci_aws_default_bucket_name,
     floci_az_default_container_name,
+    floci_env,
     floci_gcp_compat_proxy,
     floci_gcp_default_bucket_name,
     floci_gcp_project,
+    floci_mem_limit,
     floci_oci_default_bucket_name,
+    floci_platform,
     floci_resource_prefix,
+    floci_startup_timeout,
+    floci_tmpfs,
     provide_floci_container,
     provide_floci_gcp_service,
 )
@@ -234,6 +241,11 @@ def test_floci_fixtures_pass_cloud_port_and_health_path(
         container_service=container_service,
         floci_resource_prefix="pytest-databases-",
         xdist_floci_isolation_level="database",
+        floci_startup_timeout=60,
+        floci_tmpfs=None,
+        floci_mem_limit=None,
+        floci_env=None,
+        floci_platform=None,
         **fixture_args,
     )
     service = next(generator)
@@ -243,6 +255,12 @@ def test_floci_fixtures_pass_cloud_port_and_health_path(
     assert kwargs["container_port"] == FLOCI_CONTAINER_PORTS[cloud]
     assert kwargs["name"] == f"floci_{fixture_name.split('_')[1]}"
     assert kwargs["transient"] is False
+    assert kwargs["timeout"] == 60
+    assert kwargs["tmpfs"] is None
+    assert kwargs["mem_limit"] is None
+    assert kwargs["env"] is None
+    assert kwargs["platform"] is None
+    assert kwargs["host_port"] is None
     assert kwargs["check"].keywords == {"health_path": FLOCI_HEALTH_PATHS[cloud]}
     assert service.endpoint_url == "http://127.0.0.1:40000"
 
@@ -801,8 +819,14 @@ def test_floci_service_live(pytester: pytest.Pytester, monkeypatch: MonkeyPatch,
     result.assert_outcomes(passed=1)
 
 
-def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
     """Verify all Floci GCP, OCI, AWS, and Azure fixtures execute in-process with mocked container provider."""
+    for env_var in (
+        "FLOCI_STARTUP_TIMEOUT",
+        "FLOCI_MEM_LIMIT",
+        "FLOCI_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
@@ -817,23 +841,210 @@ def test_floci_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     def test_fixtures(request: pytest.FixtureRequest) -> None:
         mock_sc = ServiceContainer(host="127.0.0.1", port=4566, container=MagicMock())
+        captured_calls = []
 
         @contextmanager
         def fake_container(*args, **kwargs):
+            captured_calls.append(kwargs)
             yield mock_sc
 
         with patch("pytest_databases.docker.floci.provide_floci_container", side_effect=fake_container):
             assert request.getfixturevalue("xdist_floci_isolation_level") == "database"
             assert request.getfixturevalue("floci_resource_prefix") == "pytest-databases-"
             assert request.getfixturevalue("floci_gcp_compat_proxy") is True
+            assert request.getfixturevalue("floci_startup_timeout") == 60
+            assert request.getfixturevalue("floci_tmpfs") is None
+            assert request.getfixturevalue("floci_mem_limit") is None
+            assert request.getfixturevalue("floci_env") is None
+            assert request.getfixturevalue("floci_platform") is None
             assert request.getfixturevalue("floci_gcp_service").host == "127.0.0.1"
             assert request.getfixturevalue("floci_oci_service").host == "127.0.0.1"
             assert request.getfixturevalue("floci_aws_service").host == "127.0.0.1"
             assert request.getfixturevalue("floci_az_service").host == "127.0.0.1"
             assert request.getfixturevalue("floci_az_default_container_name") == "pytest-databases-az"
+        assert len(captured_calls) == 4
+        for call_kwargs in captured_calls:
+            assert call_kwargs["timeout"] == 60
+            assert call_kwargs["tmpfs"] is None
+            assert call_kwargs["mem_limit"] is None
+            assert call_kwargs["env"] is None
+            assert call_kwargs["platform"] is None
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_fn", "expected"),
+    [
+        pytest.param(
+            "FLOCI_STARTUP_TIMEOUT",
+            None,
+            floci_startup_timeout,
+            DEFAULT_FLOCI_STARTUP_TIMEOUT,
+            id="timeout-unset",
+        ),
+        pytest.param(
+            "FLOCI_STARTUP_TIMEOUT",
+            "   ",
+            floci_startup_timeout,
+            DEFAULT_FLOCI_STARTUP_TIMEOUT,
+            id="timeout-blank",
+        ),
+        pytest.param("FLOCI_STARTUP_TIMEOUT", "110", floci_startup_timeout, 110, id="timeout-set"),
+        pytest.param("FLOCI_STARTUP_TIMEOUT", "0", floci_startup_timeout, ValueError, id="timeout-zero"),
+        pytest.param("FLOCI_STARTUP_TIMEOUT", "-3", floci_startup_timeout, ValueError, id="timeout-negative"),
+        pytest.param("FLOCI_STARTUP_TIMEOUT", "bad", floci_startup_timeout, ValueError, id="timeout-nonint"),
+        pytest.param("FLOCI_MEM_LIMIT", None, floci_mem_limit, None, id="mem-unset"),
+        pytest.param("FLOCI_MEM_LIMIT", "   ", floci_mem_limit, None, id="mem-blank"),
+        pytest.param("FLOCI_MEM_LIMIT", " 512m ", floci_mem_limit, "512m", id="mem-set"),
+        pytest.param("FLOCI_PLATFORM", None, floci_platform, None, id="platform-unset"),
+        pytest.param("FLOCI_PLATFORM", "   ", floci_platform, None, id="platform-blank"),
+        pytest.param("FLOCI_PLATFORM", " linux/arm64 ", floci_platform, "linux/arm64", id="platform-set"),
+    ],
+)
+def test_floci_tuning_fixtures_and_forwarding(
+    monkeypatch: MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_fn: Any,
+    expected: object,
+) -> None:
+    """Verify Floci tuning fixtures parse env overrides and check defaults."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    unwrapped = unwrap_fixture(fixture_fn)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped()
+        return
+    assert unwrapped() == expected
+    assert unwrap_fixture(floci_tmpfs)() is None
+    assert unwrap_fixture(floci_env)() is None
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "fixture_args"),
+    [
+        pytest.param(
+            "floci_gcp_service",
+            {
+                "floci_gcp_image": DEFAULT_FLOCI_GCP_IMAGE,
+                "floci_gcp_project": "proj",
+                "floci_gcp_compat_proxy": False,
+            },
+            id="gcp",
+        ),
+        pytest.param(
+            "floci_oci_service",
+            {
+                "floci_oci_image": DEFAULT_FLOCI_OCI_IMAGE,
+                "floci_oci_namespace": DEFAULT_FLOCI_OCI_NAMESPACE,
+                "floci_oci_region": "us-ashburn-1",
+                "floci_oci_compartment_id": DEFAULT_FLOCI_OCI_COMPARTMENT_ID,
+            },
+            id="oci",
+        ),
+        pytest.param(
+            "floci_aws_service",
+            {
+                "floci_aws_image": DEFAULT_FLOCI_AWS_IMAGE,
+                "floci_aws_region": "us-east-1",
+                "floci_aws_access_key": "test",
+                "floci_aws_secret_key": "test",
+            },
+            id="aws",
+        ),
+        pytest.param(
+            "floci_az_service",
+            {
+                "floci_az_image": DEFAULT_FLOCI_AZ_IMAGE,
+                "floci_az_account_name": "devstoreaccount1",
+                "floci_az_account_key": "key",
+            },
+            id="az",
+        ),
+    ],
+)
+def test_floci_service_fixtures_forward_tuning_options(
+    monkeypatch: MonkeyPatch,
+    fixture_name: str,
+    fixture_args: dict[str, Any],
+) -> None:
+    """Verify all four Floci service fixtures and provide_floci_gcp_service forward tuning options."""
+    monkeypatch.setattr(floci, "get_xdist_worker_num", lambda: None)
+    container_service = MagicMock()
+    container_service.run.return_value.__enter__.return_value = MagicMock(host="127.0.0.1", port=45000)
+
+    gen: Any = unwrap_fixture(getattr(floci, fixture_name))(
+        container_service=container_service,
+        floci_resource_prefix="pytest-databases-",
+        xdist_floci_isolation_level="database",
+        floci_startup_timeout=110,
+        floci_tmpfs={"/var/lib/floci": "size=64m"},
+        floci_mem_limit="512m",
+        floci_env=MappingProxyType({"FLOCI_LOG_LEVEL": "debug"}),
+        floci_platform="linux/arm64",
+        **fixture_args,
+    )
+    svc = next(gen)
+    assert svc.port == 45000
+    with pytest.raises(StopIteration):
+        next(gen)
+    run_kwargs = container_service.run.call_args.kwargs
+    assert run_kwargs["host_port"] is None
+    assert run_kwargs["timeout"] == 110
+    assert run_kwargs["tmpfs"] == {"/var/lib/floci": "size=64m"}
+    assert run_kwargs["mem_limit"] == "512m"
+    assert run_kwargs["platform"] == "linux/arm64"
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"] == {"FLOCI_LOG_LEVEL": "debug"}
+
+    with provide_floci_gcp_service(
+        container_service,
+        compat_proxy=False,
+        host_port=14588,
+        timeout=75,
+        tmpfs={"/var/lib/floci": "size=16m"},
+        mem_limit="256m",
+        env=MappingProxyType({"CUSTOM_FLOCI": "1"}),
+        platform="linux/amd64",
+    ):
+        pass
+    gcp_kwargs = container_service.run.call_args.kwargs
+    assert gcp_kwargs["host_port"] == 14588
+    assert gcp_kwargs["timeout"] == 75
+    assert gcp_kwargs["tmpfs"] == {"/var/lib/floci": "size=16m"}
+    assert gcp_kwargs["mem_limit"] == "256m"
+    assert gcp_kwargs["platform"] == "linux/amd64"
+    assert isinstance(gcp_kwargs["env"], dict)
+    assert gcp_kwargs["env"] == {"CUSTOM_FLOCI": "1"}
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, True])
+def test_provide_floci_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_floci_container and provide_floci_gcp_service reject invalid startup timeouts."""
+    container_service = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_floci_container(
+            container_service,
+            image=DEFAULT_FLOCI_AWS_IMAGE,
+            name="floci_aws",
+            container_port=FLOCI_CONTAINER_PORTS["aws"],
+            health_path=FLOCI_HEALTH_PATHS["aws"],
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_floci_gcp_service(container_service, compat_proxy=False, timeout=bad_timeout),
+    ):
+        pass
+    container_service.run.assert_not_called()
 
 
 def test_floci_gcp_proxy_preserves_xml_objects_strips_accept_encoding_and_handles_chunked() -> None:

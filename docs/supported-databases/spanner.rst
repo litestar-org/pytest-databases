@@ -1,7 +1,7 @@
 Spanner
 =======
 
-Integration with `Google Cloud Spanner <https://cloud.google.com/spanner>`_ using the `Spanner Emulator <https://cloud.google.com/spanner/docs/emulator>`_
+Container fixtures for `Spanner <https://cloud.google.com/spanner>`_ using the `Spanner Emulator <https://cloud.google.com/spanner/docs/emulator>`_.
 
 Installation
 ------------
@@ -10,7 +10,7 @@ Installation
 
    pip install pytest-databases
 
-Bring your own client (for example ``google-cloud-spanner``). The fixture provisions the test instance and database directly through the emulator's HTTP REST API on port ``9020`` without pulling a ``cloud-sdk`` sidecar image.
+Install your own client, such as ``google-cloud-spanner``. The fixture creates the test instance and database over the emulator REST API on port ``9020``. It does not pull a ``cloud-sdk`` sidecar image.
 
 Usage Example
 -------------
@@ -38,23 +38,36 @@ Usage Example
             row = next(iter(snapshot.execute_sql("SELECT 1")))
         assert row[0] == 1
 
-``SpannerService.emulator_host`` formats ``f"{host}:{port}"`` for ``SPANNER_EMULATOR_HOST``. Session startup calls
-:func:`~pytest_databases.docker.spanner.configure_spanner_emulator_client_guards` (re-entrant via reference counting),
-setting ``SPANNER_DISABLE_BUILTIN_METRICS="true"``, shortening ``google.cloud.spanner_v1`` sync and async
-``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to ``0.1`` seconds (restored when the last active
-guard exits), raising ``database_sessions_manager`` loggers to ``WARNING``, and keeping closed-stream ``ValueError``
-``callHandlers`` guards installed across fixture teardown until ``pytest_unconfigure``.
+``SpannerService.emulator_host`` formats ``host:port`` for ``SPANNER_EMULATOR_HOST``.
+During session startup, :func:`~pytest_databases.docker.spanner.configure_spanner_emulator_client_guards` sets
+``SPANNER_DISABLE_BUILTIN_METRICS`` to ``"true"`` when unset. It uses reference counting so nested callers share one
+guard.
+
+The guard lowers sync and async ``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to ``0.1`` seconds
+and restores it on exit. It raises session-manager loggers to ``WARNING`` and suppresses
+``Created multiplexed session.`` logs by default. Closed-stream ``callHandlers`` guards stay active until
+``pytest_unconfigure`` runs.
 
 Available Fixtures
 ------------------
 
-* ``spanner_image``: Container image for the Spanner emulator (default: ``gcr.io/cloud-spanner-emulator/emulator:latest``).
-* ``spanner_project``: Google Cloud project ID (default: ``emulator-test-project``).
-* ``spanner_instance_name``: Spanner instance ID (default: ``emulator-test-instance``).
-* ``spanner_database_name``: Spanner database ID (default: ``emulator-test-database``).
-* ``spanner_startup_timeout``: Maximum seconds to wait for emulator readiness (default: ``60`` via ``DEFAULT_SPANNER_STARTUP_TIMEOUT``, env ``SPANNER_STARTUP_TIMEOUT``).
-* ``xdist_spanner_isolation_level``: ``"database"`` (default, per-worker database in a shared emulator) or ``"server"`` (per-worker container).
-* ``spanner_service``: Provides a running ``SpannerService`` instance.
+* ``spanner_image``: Container image (default ``gcr.io/cloud-spanner-emulator/emulator:latest``).
+* ``spanner_project``: Google Cloud project ID (default ``emulator-test-project``).
+* ``spanner_instance_name``: Spanner instance ID (default ``emulator-test-instance``).
+* ``spanner_database_name``: Spanner database ID (default ``emulator-test-database``).
+* ``spanner_port``: Optional pinned host TCP port for gRPC port ``9010`` (default ``None``, env ``SPANNER_PORT``).
+* ``spanner_startup_timeout``: Startup timeout in seconds (default ``60`` via ``DEFAULT_SPANNER_STARTUP_TIMEOUT``, env
+  ``SPANNER_STARTUP_TIMEOUT``).
+* ``spanner_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``spanner_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``SPANNER_MEM_LIMIT``).
+* ``spanner_env``: Optional extra container environment variables (default ``None``).
+* ``spanner_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env
+  ``SPANNER_PLATFORM``).
+* ``xdist_spanner_isolation_level``: Worker isolation mode: ``"database"`` (default, per-worker database in one shared
+  emulator) or ``"server"`` (per-worker container).
+* ``spanner_service``: Yields a running :class:`~pytest_databases.docker.spanner.SpannerService` instance.
+* ``spanner_connection``: Deprecated client fixture returning ``google.cloud.spanner.Client``. Use ``spanner_service``
+  instead. Removal in ``v1.0.0``.
 
 Service API
 -----------

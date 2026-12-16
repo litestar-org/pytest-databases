@@ -7,6 +7,7 @@ import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
@@ -29,7 +30,7 @@ from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
     from pathlib import Path
 
     from pytest import MonkeyPatch
@@ -117,6 +118,9 @@ def test_db2_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
         "DB2_PORT",
         "DB2_IPC_MODE",
         "DB2_ACTIVATE_DATABASE",
+        "DB2_SHM_SIZE",
+        "DB2_MEM_LIMIT",
+        "DB2_PLATFORM",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -132,6 +136,13 @@ def test_db2_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
     assert unwrap_fixture(db2.db2_port)() is None
     assert unwrap_fixture(db2.db2_ipc_mode)() == DEFAULT_DB2_IPC_MODE
     assert unwrap_fixture(db2.db2_volumes)() is None
+    assert unwrap_fixture(db2.db2_shm_size)() is None
+    assert unwrap_fixture(db2.db2_mem_limit)() is None
+    assert unwrap_fixture(db2.db2_tmpfs)() is None
+    assert unwrap_fixture(db2.db2_env)() is None
+    assert unwrap_fixture(db2.db2_platform)() is None
+    assert "db2_command" not in db2.__all__
+    assert not hasattr(db2, "db2_command")
 
 
 @pytest.mark.parametrize(
@@ -415,12 +426,30 @@ def test_create_worker_database_matches_exact_name(directory_listing: str, expec
     assert found is not expect_create
 
 
-def test_db2_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_db2_all_fixtures_inprocess(monkeypatch: MonkeyPatch, pytester: pytest.Pytester) -> None:
     """Verify Db2 config and service fixtures execute in-process with mocked provider."""
+    for var in (
+        "PYTEST_XDIST_WORKER",
+        "DB2_IMAGE",
+        "DB2_DBNAME",
+        "DB2_USER",
+        "DB2_PASSWORD",
+        "DB2_STARTUP_TIMEOUT",
+        "DB2_PORT",
+        "DB2_IPC_MODE",
+        "DB2_ACTIVATE_DATABASE",
+        "DB2_4K_DEVICE_SUPPORT",
+        "DB2_SHM_SIZE",
+        "DB2_MEM_LIMIT",
+        "DB2_PLATFORM",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
     import pytest
+    from pytest_databases.docker import db2 as db2_mod
     from pytest_databases.docker.db2 import db2_dbname
 
     pytest_plugins = ["pytest_databases.docker.db2"]
@@ -436,6 +465,7 @@ def test_db2_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
         def fake_svc(*args, **kwargs):
             yield mock_svc
 
+        assert "db2_command" not in db2_mod.__all__
         with patch("pytest_databases.docker.db2.provide_db2_service", side_effect=fake_svc):
             assert request.getfixturevalue("xdist_db2_isolation_level") == "database"
             assert request.getfixturevalue("db2_4k_device_support") is True
@@ -443,6 +473,11 @@ def test_db2_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             assert request.getfixturevalue("db2_port") is None
             assert request.getfixturevalue("db2_ipc_mode") == "host"
             assert request.getfixturevalue("db2_volumes") is None
+            assert request.getfixturevalue("db2_shm_size") is None
+            assert request.getfixturevalue("db2_mem_limit") is None
+            assert request.getfixturevalue("db2_tmpfs") is None
+            assert request.getfixturevalue("db2_env") is None
+            assert request.getfixturevalue("db2_platform") is None
             assert request.getfixturevalue("db2_image")
             assert request.getfixturevalue("db2_username") == "db2inst1"
             assert request.getfixturevalue("db2_password") == "pytest_db2_pwd"
@@ -456,6 +491,112 @@ def test_db2_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "tmpfs_override", "extra_env", "expected_shm", "expected_mem", "expected_platform"),
+    [
+        pytest.param({}, None, None, None, None, None, id="defaults-none"),
+        pytest.param(
+            {"DB2_SHM_SIZE": "   ", "DB2_MEM_LIMIT": "", "DB2_PLATFORM": " "},
+            None,
+            None,
+            None,
+            None,
+            None,
+            id="blank-env",
+        ),
+        pytest.param(
+            {"DB2_SHM_SIZE": " 1g ", "DB2_MEM_LIMIT": " 4g ", "DB2_PLATFORM": " linux/amd64 "},
+            {"/run": "size=64m"},
+            MappingProxyType({"CUSTOM_VAR": "custom", "ARCHIVE_LOGS": "true"}),
+            "1g",
+            "4g",
+            "linux/amd64",
+            id="env-and-overrides",
+        ),
+    ],
+)
+def test_db2_tuning_fixtures_and_forwarding(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    env_overrides: dict[str, str],
+    tmpfs_override: dict[str, str] | None,
+    extra_env: Mapping[str, str] | None,
+    expected_shm: str | None,
+    expected_mem: str | None,
+    expected_platform: str | None,
+) -> None:
+    """Verify Db2 tuning env parsing and forwarding from db2_service into container_service.run."""
+    for var in ("DB2_SHM_SIZE", "DB2_MEM_LIMIT", "DB2_PLATFORM"):
+        monkeypatch.delenv(var, raising=False)
+    for key, value in env_overrides.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(db2, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(db2, "tcp_port_open", lambda *_args, **_kwargs: True)
+
+    resolved_shm = unwrap_fixture(db2.db2_shm_size)()
+    resolved_mem = unwrap_fixture(db2.db2_mem_limit)()
+    resolved_platform = unwrap_fixture(db2.db2_platform)()
+    assert resolved_shm == expected_shm
+    assert resolved_mem == expected_mem
+    assert resolved_platform == expected_platform
+    assert unwrap_fixture(db2.db2_tmpfs)() is None
+    assert unwrap_fixture(db2.db2_env)() is None
+
+    mock_container = MagicMock()
+    mock_container.id = "db2tuningcid01"
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    captured_kwargs: dict[str, object] = {}
+
+    @contextmanager
+    def _fake_run(**kwargs: object) -> Generator[ServiceContainer, None, None]:
+        captured_kwargs.update(kwargs)
+        yield ServiceContainer(container=mock_container, host="127.0.0.1", port=50000)
+
+    container_service = MagicMock()
+    container_service.temp_dir = tmp_path
+    container_service.run.side_effect = _fake_run
+
+    service_gen = unwrap_fixture(db2.db2_service)(
+        container_service,
+        DEFAULT_DB2_IMAGE,
+        "pytestdb",
+        "db2inst1",
+        "pw",
+        600,
+        "database",
+        True,
+        False,
+        None,
+        DEFAULT_DB2_IPC_MODE,
+        None,
+        resolved_shm,
+        resolved_mem,
+        tmpfs_override,
+        extra_env,
+        resolved_platform,
+    )
+    svc = next(service_gen)
+    assert svc.db_name == "pytestdb"
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    assert captured_kwargs["shm_size"] == expected_shm
+    assert captured_kwargs["mem_limit"] == expected_mem
+    assert captured_kwargs["tmpfs"] == tmpfs_override
+    assert captured_kwargs["platform"] == expected_platform
+    assert captured_kwargs["entrypoint"] == ["/bin/bash", "-c"]
+    cmd = captured_kwargs["command"]
+    assert isinstance(cmd, list)
+    assert "DB2_4K_DEVICE_SUPPORT" in cmd[0]
+    captured_env = captured_kwargs["env"]
+    assert type(captured_env) is dict
+    if extra_env is not None:
+        assert captured_env["CUSTOM_VAR"] == "custom"
+        assert captured_env["ARCHIVE_LOGS"] == "true"
+    else:
+        assert captured_env["ARCHIVE_LOGS"] == "false"
 
 
 @pytest.mark.parametrize(

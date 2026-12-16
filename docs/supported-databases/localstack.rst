@@ -1,11 +1,11 @@
 LocalStack (MiniStack)
 ======================
 
-AWS service emulator fixtures. ``localstack_service`` runs
-`MiniStack <https://github.com/ministackorg/ministack>`_ by default and accepts a
-`LocalStack <https://www.localstack.cloud/>`_ image as an opt-in. The fixture
-exposes the AWS gateway on port 4566 and runs AWS commands inside the service container.
-No Python AWS SDK or host-side AWS CLI is required.
+Container fixtures for AWS service emulators. ``localstack_service`` runs
+`MiniStack <https://github.com/ministackorg/ministack>`_ by default and supports
+`LocalStack <https://www.localstack.cloud/>`_ as an opt-in image. It exposes the
+AWS gateway on port ``4566`` and runs AWS CLI commands inside the container. No
+Python AWS SDK or host AWS CLI is required.
 
 Installation
 ------------
@@ -19,45 +19,45 @@ AWS service emulator support is included in the base package:
 Image and Authentication
 ------------------------
 
-The default image is ``ministackorg/ministack:latest``, an actively maintained,
-MIT-licensed drop-in emulator that requires zero auth tokens and runs offline without
-cloud account credentials.
+The default image is ``ministackorg/ministack:latest``, an MIT-licensed emulator.
+It needs no auth token and runs offline without cloud credentials.
 
-If you require LocalStack commercial features or enterprise extensions, you can opt
-into a custom LocalStack image by setting ``LOCALSTACK_IMAGE`` (and optionally
-``LOCALSTACK_AUTH_TOKEN``):
+To use LocalStack commercial features, set ``LOCALSTACK_IMAGE`` and optionally
+``LOCALSTACK_AUTH_TOKEN``:
 
 .. code-block:: bash
 
    export LOCALSTACK_IMAGE=localstack/localstack:latest
    export LOCALSTACK_AUTH_TOKEN=your-token
 
-The container provides ``awslocal`` or ``aws`` and health check endpoints. The
-fixture uses those in-container tools for readiness and AWS operations without mounting
-a container-engine socket.
+The container includes ``awslocal`` or ``aws`` plus health endpoints. The fixture
+uses those tools inside the container without mounting a container-engine socket.
 
 Configuration
 -------------
 
-* ``LOCALSTACK_IMAGE``: Image override (default: ``ministackorg/ministack:latest``).
-* ``LOCALSTACK_AUTH_TOKEN``: Optional token for commercial LocalStack images.
-* ``LOCALSTACK_REGION``: AWS region (default: ``us-east-1``).
-* ``LOCALSTACK_ACCESS_KEY``: Test access key (default: ``test``).
-* ``LOCALSTACK_SECRET_KEY``: Test secret key (default: ``test``).
-* ``LOCALSTACK_SERVICES``: Optional comma-separated service allowlist.
-* ``LOCALSTACK_RESOURCE_PREFIX``: Resource-name prefix override.
-  By default, each xdist worker receives a distinct prefix.
+Override settings with environment variables or matching lowercase session
+fixtures in ``conftest.py``:
 
-Each setting is also a session fixture of the same lowercase name (for example
-``localstack_region``); overriding the fixture in ``conftest.py`` changes the
-container that ``localstack_service`` starts.
+* ``LOCALSTACK_IMAGE``: Image override (default ``ministackorg/ministack:latest``).
+* ``LOCALSTACK_AUTH_TOKEN``: Optional token for commercial LocalStack images.
+* ``LOCALSTACK_REGION``: AWS region (default ``us-east-1``).
+* ``LOCALSTACK_ACCESS_KEY``: Test access key (default ``test``).
+* ``LOCALSTACK_SECRET_KEY``: Test secret key (default ``test``).
+* ``LOCALSTACK_SERVICES``: Optional comma-separated service allowlist.
+* ``LOCALSTACK_RESOURCE_PREFIX``: Resource prefix override. Each xdist worker gets
+  a distinct prefix by default.
+* ``LOCALSTACK_PORT``: Optional pinned host TCP port for port ``4566``.
+* ``LOCALSTACK_STARTUP_TIMEOUT``: Startup timeout in seconds (default ``60``).
+* ``LOCALSTACK_MEM_LIMIT``: Optional container memory limit such as ``"1g"``.
+* ``LOCALSTACK_PLATFORM``: Optional container platform override such as
+  ``"linux/amd64"``.
 
 Usage Example
 -------------
 
-``exec_aws_cli()`` executes in the emulator container. This example creates,
-sends to, receives from, and deletes an SQS queue without importing an AWS
-client library:
+``exec_aws_cli()`` runs commands inside the emulator container. This example
+creates, uses, and deletes an SQS queue without an AWS client library:
 
 .. code-block:: python
 
@@ -106,12 +106,18 @@ Available Fixtures
 * ``localstack_secret_key``
 * ``localstack_services``
 * ``localstack_resource_prefix``
-* ``xdist_localstack_isolation_level``
-* ``localstack_service``
+* ``localstack_port``: Optional pinned host TCP port (default ``None``).
+* ``localstack_startup_timeout``: Startup timeout in seconds (default ``60``).
+* ``localstack_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``localstack_mem_limit``: Optional container memory limit (default ``None``).
+* ``localstack_env``: Optional extra container environment variables (default ``None``).
+* ``localstack_platform``: Optional container platform override (default ``None``).
+* ``xdist_localstack_isolation_level``: ``"database"`` (default) or ``"server"``.
+* ``localstack_service``: Yields a :class:`~pytest_databases.docker.localstack.LocalStackService` instance.
 
-The default xdist isolation level is ``database``: workers share a server and
-use unique resource prefixes. Override to ``server`` to start one transient container
-per worker.
+The default ``"database"`` isolation shares one container across workers and uses
+unique resource prefixes. Override ``xdist_localstack_isolation_level`` to
+``"server"`` for one transient container per worker.
 
 Service API
 -----------

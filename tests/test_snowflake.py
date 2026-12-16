@@ -11,6 +11,7 @@ import socket
 import threading
 import urllib.parse
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 from unittest.mock import MagicMock
 
@@ -19,6 +20,7 @@ import pytest
 from pytest_databases.docker import snowflake
 from pytest_databases.docker.snowflake import (
     DEFAULT_SNOWFLAKE_IMAGE,
+    DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT,
     SNOWFLAKE_HTTP_PORT,
     SnowflakeService,
     check_snowflake_health,
@@ -26,7 +28,14 @@ from pytest_databases.docker.snowflake import (
     provide_snowflake_service,
     query_snowflake_emulator,
     snowflake_database,
+    snowflake_env,
+    snowflake_mem_limit,
+    snowflake_platform,
+    snowflake_port,
     snowflake_schema,
+    snowflake_service,
+    snowflake_startup_timeout,
+    snowflake_tmpfs,
     snowflake_wire_compat,
 )
 from pytest_databases.helpers import container_file_lock as real_container_file_lock
@@ -754,8 +763,24 @@ def test_snowflake_service_live_xdist_database_isolation(pytester: pytest.Pytest
     assert len({record["container_id"] for record in records}) == 1
 
 
-def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
     """Verify Snowflake config and service fixtures execute in-process with mocked provider."""
+    for env_var in (
+        "SNOWFLAKE_IMAGE",
+        "SNOWFLAKE_USER",
+        "SNOWFLAKE_PASSWORD",
+        "SNOWFLAKE_ACCOUNT",
+        "SNOWFLAKE_DATABASE",
+        "SNOWFLAKE_SCHEMA",
+        "SNOWFLAKE_WAREHOUSE",
+        "SNOWFLAKE_ROLE",
+        "SNOWFLAKE_WIRE_COMPAT",
+        "SNOWFLAKE_PORT",
+        "SNOWFLAKE_STARTUP_TIMEOUT",
+        "SNOWFLAKE_MEM_LIMIT",
+        "SNOWFLAKE_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
@@ -770,9 +795,11 @@ def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     def test_fixtures(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
         mock_svc = MagicMock()
+        captured_kwargs = {}
 
         @contextmanager
         def fake_svc(*args, **kwargs):
+            captured_kwargs.update(kwargs)
             yield mock_svc
 
         with patch("pytest_databases.docker.snowflake.provide_snowflake_service", side_effect=fake_svc):
@@ -786,7 +813,19 @@ def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             assert request.getfixturevalue("snowflake_warehouse") == "embucket"
             assert request.getfixturevalue("snowflake_role") == "sysadmin"
             assert request.getfixturevalue("snowflake_wire_compat") is True
+            assert request.getfixturevalue("snowflake_port") is None
+            assert request.getfixturevalue("snowflake_startup_timeout") == 90
+            assert request.getfixturevalue("snowflake_tmpfs") is None
+            assert request.getfixturevalue("snowflake_mem_limit") is None
+            assert request.getfixturevalue("snowflake_env") is None
+            assert request.getfixturevalue("snowflake_platform") is None
             assert request.getfixturevalue("snowflake_service") is mock_svc
+        assert captured_kwargs["host_port"] is None
+        assert captured_kwargs["timeout"] == 90
+        assert captured_kwargs["tmpfs"] is None
+        assert captured_kwargs["mem_limit"] is None
+        assert captured_kwargs["env"] is None
+        assert captured_kwargs["platform"] is None
 
         with patch("pytest_databases.docker.snowflake.get_xdist_worker_num", return_value=2):
             db_fn = getattr(snowflake_database, "__wrapped__", snowflake_database)
@@ -796,6 +835,130 @@ def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_fn", "expected"),
+    [
+        pytest.param("SNOWFLAKE_PORT", None, snowflake_port, None, id="port-unset"),
+        pytest.param("SNOWFLAKE_PORT", "   ", snowflake_port, None, id="port-blank"),
+        pytest.param("SNOWFLAKE_PORT", " 13000 ", snowflake_port, 13000, id="port-set"),
+        pytest.param("SNOWFLAKE_PORT", "0", snowflake_port, ValueError, id="port-zero"),
+        pytest.param("SNOWFLAKE_PORT", "abc", snowflake_port, ValueError, id="port-nonint"),
+        pytest.param(
+            "SNOWFLAKE_STARTUP_TIMEOUT",
+            None,
+            snowflake_startup_timeout,
+            DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT,
+            id="timeout-unset",
+        ),
+        pytest.param(
+            "SNOWFLAKE_STARTUP_TIMEOUT",
+            "  ",
+            snowflake_startup_timeout,
+            DEFAULT_SNOWFLAKE_STARTUP_TIMEOUT,
+            id="timeout-blank",
+        ),
+        pytest.param("SNOWFLAKE_STARTUP_TIMEOUT", "145", snowflake_startup_timeout, 145, id="timeout-set"),
+        pytest.param("SNOWFLAKE_STARTUP_TIMEOUT", "0", snowflake_startup_timeout, ValueError, id="timeout-zero"),
+        pytest.param("SNOWFLAKE_STARTUP_TIMEOUT", "-5", snowflake_startup_timeout, ValueError, id="timeout-negative"),
+        pytest.param("SNOWFLAKE_STARTUP_TIMEOUT", "nope", snowflake_startup_timeout, ValueError, id="timeout-nonint"),
+        pytest.param("SNOWFLAKE_MEM_LIMIT", None, snowflake_mem_limit, None, id="mem-unset"),
+        pytest.param("SNOWFLAKE_MEM_LIMIT", "   ", snowflake_mem_limit, None, id="mem-blank"),
+        pytest.param("SNOWFLAKE_MEM_LIMIT", " 2g ", snowflake_mem_limit, "2g", id="mem-set"),
+        pytest.param("SNOWFLAKE_PLATFORM", None, snowflake_platform, None, id="platform-unset"),
+        pytest.param("SNOWFLAKE_PLATFORM", "   ", snowflake_platform, None, id="platform-blank"),
+        pytest.param("SNOWFLAKE_PLATFORM", " linux/arm64 ", snowflake_platform, "linux/arm64", id="platform-set"),
+    ],
+)
+def test_snowflake_tuning_fixtures_and_forwarding(
+    monkeypatch: MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_fn: Any,
+    expected: object,
+) -> None:
+    """Verify Snowflake tuning fixtures parse env overrides and forward normalized options to ContainerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    unwrapped = unwrap_fixture(fixture_fn)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped()
+        return
+    assert unwrapped() == expected
+    assert unwrap_fixture(snowflake_tmpfs)() is None
+    assert unwrap_fixture(snowflake_env)() is None
+
+    monkeypatch.setattr(snowflake, "get_xdist_worker_num", lambda: None)
+    mock_container = MagicMock()
+    container_service = MagicMock()
+    container_service.run.return_value.__enter__.return_value = MagicMock(
+        host="127.0.0.1",
+        port=13000,
+        container=mock_container,
+    )
+
+    service_gen: Any = unwrap_fixture(snowflake_service)(
+        container_service,
+        DEFAULT_SNOWFLAKE_IMAGE,
+        "embucket",
+        "embucket",
+        "embucket",
+        "embucket",
+        "public",
+        "embucket",
+        "sysadmin",
+        "database",
+        False,
+        13000,
+        145,
+        {"/var/lib/embucket": "size=32m"},
+        "2g",
+        MappingProxyType({"RUST_LOG": "debug", "VOLUME_TYPE": "custom"}),
+        "linux/arm64",
+    )
+    svc = next(service_gen)
+    assert svc.port == 13000
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = container_service.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 13000
+    assert run_kwargs["timeout"] == 145
+    assert run_kwargs["tmpfs"] == {"/var/lib/embucket": "size=32m"}
+    assert run_kwargs["mem_limit"] == "2g"
+    assert run_kwargs["platform"] == "linux/arm64"
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"]["BUCKET_PORT"] == str(SNOWFLAKE_HTTP_PORT)
+    assert run_kwargs["env"]["RUST_LOG"] == "debug"
+    assert run_kwargs["env"]["VOLUME_TYPE"] == "custom"
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, True])
+def test_provide_snowflake_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_snowflake_service rejects non-positive or boolean startup timeouts."""
+    container_service = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_snowflake_service(
+            container_service,
+            DEFAULT_SNOWFLAKE_IMAGE,
+            "embucket",
+            "embucket",
+            "embucket",
+            "embucket",
+            "public",
+            "embucket",
+            "sysadmin",
+            "database",
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    container_service.run.assert_not_called()
 
 
 def test_snowflake_wire_proxy_patch_and_chunked_request() -> None:

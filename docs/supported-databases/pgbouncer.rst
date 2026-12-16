@@ -1,11 +1,12 @@
 PgBouncer
 =========
 
-Clientless `PgBouncer <https://www.pgbouncer.org/>`_ connection pooler container fixtures backed by a running
-:class:`~pytest_databases.docker.postgres.PostgresService` (default image ``edoburu/pgbouncer:v1.26.1-p1``).
+Container fixtures for `PgBouncer <https://www.pgbouncer.org/>`_ fronting a running
+:class:`~pytest_databases.docker.postgres.PostgresService`. The default image is
+``edoburu/pgbouncer:v1.26.1-p1``.
 
-Readiness is verified with a standard-library PostgreSQL ``SSLRequest`` wire probe over TCP, so no PostgreSQL driver is
-required in the base package.
+Readiness uses a stdlib PostgreSQL ``SSLRequest`` probe over TCP. No PostgreSQL driver
+is needed in the base package.
 
 Installation
 ------------

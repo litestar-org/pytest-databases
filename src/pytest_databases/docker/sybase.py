@@ -19,9 +19,12 @@ from docker.errors import DockerException
 from pytest_databases.helpers import (
     TRUE_VALUES,
     container_file_lock,
+    env_command,
     env_port,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     run_container_init_once,
     run_container_init_scripts,
     simple_string_hash,
@@ -52,14 +55,20 @@ __all__ = (
     "create_worker_database",
     "exec_isql",
     "provide_sybase_service",
+    "sybase_command",
     "sybase_database",
     "sybase_enable_monitoring",
+    "sybase_env",
     "sybase_freetds_alias",
     "sybase_image",
+    "sybase_mem_limit",
     "sybase_password",
+    "sybase_platform",
     "sybase_port",
     "sybase_service",
+    "sybase_shm_size",
     "sybase_startup_timeout",
+    "sybase_tmpfs",
     "sybase_user",
     "validate_sybase_database_name",
     "xdist_sybase_isolation_level",
@@ -447,7 +456,12 @@ def provide_sybase_service(
     *,
     enable_monitoring: bool = False,
     host_port: int | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
     env: Mapping[str, str] | None = None,
+    command: str | Sequence[str] | None = None,
+    platform: str | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
 ) -> Generator[SybaseService, None, None]:
     """Start and yield a ready SAP Sybase ASE service container.
@@ -488,6 +502,7 @@ def provide_sybase_service(
     }
     if env:
         container_env.update(env)
+    resolved_command = normalize_command(command)
     with ExitStack() as stack:
         try:
             service = stack.enter_context(
@@ -495,12 +510,17 @@ def provide_sybase_service(
                     image=sybase_image,
                     container_port=SYBASE_PORT,
                     name=name,
+                    command=resolved_command,
                     env=container_env,
                     check=check,
                     timeout=sybase_startup_timeout,
                     pause=1.5,
                     transient=worker_num is not None and xdist_sybase_isolation_level == "server",
                     host_port=host_port,
+                    shm_size=shm_size,
+                    mem_limit=mem_limit,
+                    tmpfs=tmpfs,
+                    platform=platform,
                 )
             )
         except ValueError as exc:
@@ -568,6 +588,42 @@ def sybase_port() -> int | None:
 
 
 @pytest.fixture(scope="session")
+def sybase_shm_size() -> int | str | None:
+    """Optional shared-memory size override for the Sybase ASE container (``SYBASE_SHM_SIZE``)."""
+    return env_str("SYBASE_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def sybase_mem_limit() -> str | None:
+    """Optional memory limit override for the Sybase ASE container (``SYBASE_MEM_LIMIT``)."""
+    return env_str("SYBASE_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def sybase_tmpfs() -> dict[str, str] | None:
+    """Optional tmpfs mount mapping for the Sybase ASE container."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def sybase_env() -> Mapping[str, str] | None:
+    """Optional extra environment variables merged into the Sybase ASE container environment."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def sybase_command() -> str | Sequence[str] | None:
+    """Optional container command override for Sybase ASE (``SYBASE_COMMAND``)."""
+    return env_command("SYBASE_COMMAND")
+
+
+@pytest.fixture(scope="session")
+def sybase_platform() -> str | None:
+    """Optional container platform override for Sybase ASE (``SYBASE_PLATFORM``)."""
+    return env_str("SYBASE_PLATFORM")
+
+
+@pytest.fixture(scope="session")
 def xdist_sybase_isolation_level() -> XdistIsolationLevel:
     """Provide the pytest-xdist isolation level for Sybase ASE."""
     return "database"
@@ -583,6 +639,12 @@ def sybase_service(
     sybase_startup_timeout: int,
     sybase_enable_monitoring: bool,
     sybase_port: int | None,
+    sybase_shm_size: int | str | None,
+    sybase_mem_limit: str | None,
+    sybase_tmpfs: dict[str, str] | None,
+    sybase_env: Mapping[str, str] | None,
+    sybase_command: str | Sequence[str] | None,
+    sybase_platform: str | None,
     xdist_sybase_isolation_level: XdistIsolationLevel,
 ) -> Generator[SybaseService, None, None]:
     """Provide a session-scoped Sybase ASE service container.
@@ -599,6 +661,12 @@ def sybase_service(
         sybase_startup_timeout=sybase_startup_timeout,
         enable_monitoring=sybase_enable_monitoring,
         host_port=sybase_port,
+        shm_size=sybase_shm_size,
+        mem_limit=sybase_mem_limit,
+        tmpfs=sybase_tmpfs,
+        env=sybase_env,
+        command=sybase_command,
+        platform=sybase_platform,
         xdist_sybase_isolation_level=xdist_sybase_isolation_level,
     ) as service:
         yield service

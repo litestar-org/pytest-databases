@@ -1,7 +1,7 @@
 Installation
 ============
 
-``pytest-databases`` requires Python 3.11 or later.
+``pytest-databases`` requires Python 3.11 or later. Base dependencies are ``pytest``, ``filelock``, and ``docker``.
 
 .. tab-set::
    :sync-group: installer
@@ -34,16 +34,16 @@ Installation
 
          poetry add --group dev pytest-databases
 
-All ``*_service`` container fixtures check readiness with Python's standard library or with tools bundled inside the
-container image, so the base package does not install any database driver. Install the client library your application
-already uses alongside ``pytest-databases``.
+Every ``*_service`` fixture checks readiness with Python's standard library or with tools inside the container image.
+The base package installs no database driver, so install the client library your application uses alongside
+``pytest-databases``.
 
 Embedded PostgreSQL
 ~~~~~~~~~~~~~~~~~~~
 
-The embedded PostgreSQL service runs local ``initdb`` / ``postgres`` binaries instead of a container. The
-``embedded-postgres`` extra installs them (``pgembed`` on Python 3.12+, ``pgserver`` on Python 3.11); without it the
-service uses PostgreSQL from ``PG_BIN_DIR``, the ``PATH``, or ``pg_config --bindir``.
+The embedded PostgreSQL service runs local ``initdb`` and ``postgres`` binaries instead of a container. The
+``embedded-postgres`` extra installs them (``pgembed`` on Python 3.12+ and ``pgserver`` on Python 3.11). Without that
+extra, the service looks for PostgreSQL in ``PG_BIN_DIR``, ``PATH``, or ``pg_config --bindir``.
 
 .. tab-set::
    :sync-group: installer
@@ -79,9 +79,9 @@ service uses PostgreSQL from ``PG_BIN_DIR``, the ``PATH``, or ``pg_config --bind
 Optional Extras
 ~~~~~~~~~~~~~~~
 
-The extras below remain for projects that pin ``pytest-databases[<extra>]``. Apart from ``embedded-postgres``, none of
-them is needed by a ``*_service`` fixture; the ones that install a package only pull in a client for your own tests or
-for a deprecated client fixture.
+The extras below remain for projects that pin ``pytest-databases[<extra>]``. Apart from ``embedded-postgres``, no
+``*_service`` fixture requires an extra. Extras that install a package supply a client for your own tests or for a
+deprecated client fixture.
 
 .. list-table:: Available extras
    :widths: 25 35 40
@@ -121,5 +121,5 @@ for a deprecated client fixture.
      - nothing
      - Empty compatibility extras.
 
-Providers without an extra (Db2, Dolt, Floci, LocalStack, MinIO, Pub/Sub, RabbitMQ, Redpanda, RustFS, Snowflake, and
-the rest) only need the base package.
+Providers without an extra (Db2, Dolt, Floci, LocalStack, MailDotNull, Mailpit, MinIO, Pub/Sub, RabbitMQ, Redpanda,
+RustFS, Snowflake, and the rest) only need the base package.

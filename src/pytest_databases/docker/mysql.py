@@ -19,9 +19,13 @@ from pytest_databases.helpers import (
     build_service_url,
     compute_fingerprint,
     container_file_lock,
+    env_command,
     env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     resolve_legacy_platform,
     run_container_init_once,
     run_container_init_scripts,
@@ -38,10 +42,12 @@ if TYPE_CHECKING:
     from pytest_databases._service import DockerService
     from pytest_databases.types import XdistIsolationLevel
 
+DEFAULT_MYSQL_STARTUP_TIMEOUT = 120
 _DB_INIT_LOCK_TIMEOUT: float = 180.0
 _NETWORK_ALIAS_UNSAFE = re.compile(r"[^a-z0-9-]+")
 
 __all__ = (
+    "DEFAULT_MYSQL_STARTUP_TIMEOUT",
     "MySQLReplicationService",
     "MySQLService",
     "exec_mysql",
@@ -52,8 +58,12 @@ __all__ = (
     "mysql_96_service",
     "mysql_97_service",
     "mysql_2610_service",
+    "mysql_command",
     "mysql_database",
+    "mysql_env",
     "mysql_image",
+    "mysql_init_sql",
+    "mysql_mem_limit",
     "mysql_password",
     "mysql_platform",
     "mysql_port",
@@ -62,6 +72,9 @@ __all__ = (
     "mysql_replication_service",
     "mysql_root_password",
     "mysql_service",
+    "mysql_shm_size",
+    "mysql_startup_timeout",
+    "mysql_tmpfs",
     "mysql_user",
     "platform",
     "provide_mysql_replication_service",
@@ -274,9 +287,11 @@ def provide_mysql_service(
     host_port: int | None = None,
     command: str | Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
     tmpfs: dict[str, str] | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
-    timeout: int = 120,
+    timeout: int = DEFAULT_MYSQL_STARTUP_TIMEOUT,
     pause: float = 1.0,
     network: str | None = None,
     network_aliases: Sequence[str] | None = None,
@@ -291,9 +306,12 @@ def provide_mysql_service(
         Active :class:`MySQLService` instance bound to ``database`` (or ``<database>_<worker>`` under xdist).
 
     Raises:
-        ValueError: If ``database`` or ``user`` is invalid.
+        ValueError: If ``database``, ``user``, or ``timeout`` is invalid.
         RuntimeError: If database provisioning, user grants, or ``init_sql`` fails.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
     base_db = _validate_mysql_identifier(database)
     if not user:
         msg = "MySQL user must be non-empty."
@@ -331,6 +349,8 @@ def provide_mysql_service(
         timeout=timeout,
         pause=pause,
         transient=isolation_level == "server",
+        shm_size=shm_size,
+        mem_limit=mem_limit,
         platform=platform,
         host_port=host_port,
         tmpfs=tmpfs,
@@ -396,9 +416,11 @@ def provide_mysql_replication_service(
     replication_user: str = "replicator",
     replication_password: str = "replicator-secret",
     env: Mapping[str, str] | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
     tmpfs: dict[str, str] | None = None,
     init_sql: str | Path | Sequence[str | Path] | None = None,
-    timeout: int = 120,
+    timeout: int = DEFAULT_MYSQL_STARTUP_TIMEOUT,
     pause: float = 1.0,
 ) -> Generator[MySQLReplicationService, None, None]:
     """Start a MySQL primary and GTID streaming read-replica container pair on an isolated network.
@@ -467,6 +489,8 @@ def provide_mysql_replication_service(
         timeout=timeout,
         pause=pause,
         transient=targets.transient,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
         platform=platform,
         host_port=targets.primary_host_port,
         tmpfs=tmpfs,
@@ -497,6 +521,8 @@ def provide_mysql_replication_service(
             timeout=timeout,
             pause=pause,
             transient=targets.transient,
+            shm_size=shm_size,
+            mem_limit=mem_limit,
             platform=platform,
             host_port=targets.replica_host_port,
             tmpfs=tmpfs,
@@ -647,6 +673,48 @@ def mysql_replication_replica_port() -> int | None:
 
 
 @pytest.fixture(scope="session")
+def mysql_startup_timeout() -> int:
+    """Return the startup readiness timeout in seconds for MySQL containers."""
+    return env_positive_int("MYSQL_STARTUP_TIMEOUT", DEFAULT_MYSQL_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
+def mysql_shm_size() -> int | str | None:
+    """Return an optional shared-memory size override for MySQL containers."""
+    return env_str("MYSQL_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def mysql_mem_limit() -> str | None:
+    """Return an optional memory limit override for MySQL containers."""
+    return env_str("MYSQL_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def mysql_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for MySQL containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def mysql_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables for MySQL containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def mysql_command() -> str | Sequence[str] | None:
+    """Return an optional ``mysqld`` command override for MySQL containers."""
+    return env_command("MYSQL_COMMAND")
+
+
+@pytest.fixture(scope="session")
+def mysql_init_sql() -> str | Path | Sequence[str | Path] | None:
+    """Return optional initialization SQL statements or file paths for MySQL databases."""
+    return None
+
+
+@pytest.fixture(scope="session")
 def mysql_replication_service(
     request: pytest.FixtureRequest,
     docker_service: DockerService,
@@ -658,6 +726,12 @@ def mysql_replication_service(
     mysql_database: str,
     mysql_replication_primary_port: int | None,
     mysql_replication_replica_port: int | None,
+    mysql_startup_timeout: int,
+    mysql_shm_size: int | str | None,
+    mysql_mem_limit: str | None,
+    mysql_tmpfs: dict[str, str] | None,
+    mysql_env: Mapping[str, str] | None,
+    mysql_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[MySQLReplicationService, None, None]:
     """Provide a primary and streaming-replica MySQL service pair sharing an isolated network.
 
@@ -676,6 +750,12 @@ def mysql_replication_service(
         database=mysql_database,
         primary_host_port=mysql_replication_primary_port,
         replica_host_port=mysql_replication_replica_port,
+        env=mysql_env,
+        shm_size=mysql_shm_size,
+        mem_limit=mysql_mem_limit,
+        tmpfs=mysql_tmpfs,
+        init_sql=mysql_init_sql,
+        timeout=mysql_startup_timeout,
     ) as service:
         yield service
 
@@ -691,6 +771,13 @@ def mysql_service(
     mysql_root_password: str,
     mysql_database: str,
     mysql_port: int | None,
+    mysql_startup_timeout: int,
+    mysql_shm_size: int | str | None,
+    mysql_mem_limit: str | None,
+    mysql_tmpfs: dict[str, str] | None,
+    mysql_env: Mapping[str, str] | None,
+    mysql_command: str | Sequence[str] | None,
+    mysql_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[MySQLService, None, None]:
     """Provide the default MySQL container service.
 
@@ -708,6 +795,13 @@ def mysql_service(
         root_password=mysql_root_password,
         database=mysql_database,
         host_port=mysql_port,
+        command=mysql_command,
+        env=mysql_env,
+        shm_size=mysql_shm_size,
+        mem_limit=mysql_mem_limit,
+        tmpfs=mysql_tmpfs,
+        init_sql=mysql_init_sql,
+        timeout=mysql_startup_timeout,
     ) as service:
         yield service
 
@@ -724,6 +818,13 @@ def _make_mysql_legacy_service_fixture(fixture_name: str, image: str, name: str,
         mysql_root_password: str,
         mysql_database: str,
         mysql_port: int | None,
+        mysql_startup_timeout: int,
+        mysql_shm_size: int | str | None,
+        mysql_mem_limit: str | None,
+        mysql_tmpfs: dict[str, str] | None,
+        mysql_env: Mapping[str, str] | None,
+        mysql_command: str | Sequence[str] | None,
+        mysql_init_sql: str | Path | Sequence[str | Path] | None,
     ) -> Generator[MySQLService, None, None]:
         with provide_mysql_service(
             image=image,
@@ -736,6 +837,13 @@ def _make_mysql_legacy_service_fixture(fixture_name: str, image: str, name: str,
             root_password=mysql_root_password,
             database=mysql_database,
             host_port=mysql_port,
+            command=mysql_command,
+            env=mysql_env,
+            shm_size=mysql_shm_size,
+            mem_limit=mysql_mem_limit,
+            tmpfs=mysql_tmpfs,
+            init_sql=mysql_init_sql,
+            timeout=mysql_startup_timeout,
         ) as service:
             yield service
 
@@ -758,6 +866,13 @@ def _make_mysql_modern_service_fixture(fixture_name: str, image: str, name: str,
         mysql_root_password: str,
         mysql_database: str,
         mysql_port: int | None,
+        mysql_startup_timeout: int,
+        mysql_shm_size: int | str | None,
+        mysql_mem_limit: str | None,
+        mysql_tmpfs: dict[str, str] | None,
+        mysql_env: Mapping[str, str] | None,
+        mysql_command: str | Sequence[str] | None,
+        mysql_init_sql: str | Path | Sequence[str | Path] | None,
     ) -> Generator[MySQLService, None, None]:
         with provide_mysql_service(
             image=image,
@@ -770,6 +885,13 @@ def _make_mysql_modern_service_fixture(fixture_name: str, image: str, name: str,
             root_password=mysql_root_password,
             database=mysql_database,
             host_port=mysql_port,
+            command=mysql_command,
+            env=mysql_env,
+            shm_size=mysql_shm_size,
+            mem_limit=mysql_mem_limit,
+            tmpfs=mysql_tmpfs,
+            init_sql=mysql_init_sql,
+            timeout=mysql_startup_timeout,
         ) as service:
             yield service
 
@@ -882,9 +1004,10 @@ def _resolve_mysql_targets(name: str, base_db: str, isolation_level: XdistIsolat
 
 def _build_mysql_command(command: str | Sequence[str] | None) -> str | list[str]:
     """Build ``mysqld`` command flags keeping ``--performance-schema=ON`` unless explicitly overridden."""
-    if command is None:
+    normalized = normalize_command(command)
+    if normalized is None:
         return "--performance-schema=ON"
-    args = shlex.split(command) if isinstance(command, str) else list(command)
+    args = shlex.split(normalized) if isinstance(normalized, str) else normalized
     has_perf_flag = any(
         arg.startswith(("--performance-schema", "--performance_schema", "--skip-performance-schema")) for arg in args
     )
@@ -909,8 +1032,8 @@ def _build_mysql_env(
     if user != "root":
         container_env["MYSQL_USER"] = user
         container_env["MYSQL_PASSWORD"] = password
-    if extra_env:
-        container_env.update(extra_env)
+    if extra_env is not None:
+        container_env.update(dict(extra_env))
     return container_env
 
 

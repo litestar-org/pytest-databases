@@ -2,8 +2,8 @@ Redpanda
 ========
 
 Integration with `Redpanda <https://www.redpanda.com/>`_, a Kafka-compatible
-streaming data platform. The fixture starts a single development broker and
-does not install or import a Python Kafka client.
+streaming platform. The fixture starts a single development broker without
+installing or importing a Python Kafka client.
 
 Installation
 ------------
@@ -12,38 +12,36 @@ Installation
 
    pip install pytest-databases
 
-Install the Kafka client used by your application separately if your tests need
-one. The service fixture itself remains clientless and uses the image's ``rpk``
-command and a standard library Kafka metadata socket probe for startup and
-readiness checks.
+Install the Kafka client your application uses separately if your tests need
+one. Startup checks run ``rpk`` inside the container and probe Kafka metadata
+over a standard-library socket. No Kafka client package is required to start the
+broker.
 
 Docker Image
 ------------
 
-The default is the pinned official image
-``docker.redpanda.com/redpandadata/redpanda:v26.3.2``. The fixture works with
-both Docker and Podman through the selected container runtime. See
+The default image is ``docker.redpanda.com/redpandadata/redpanda:v26.3.2``. It
+works with Docker and Podman through the active container runtime. See
 :doc:`../getting-started/configuration`.
 
 Configuration
 -------------
 
-* ``REDPANDA_IMAGE``: image override (default:
+* ``REDPANDA_IMAGE``: Environment override for the container image (default:
   ``docker.redpanda.com/redpandadata/redpanda:v26.3.2``).
-* ``REDPANDA_PORT``: optional fixed host port. By default the container runtime
-  allocates a free port.
-* ``xdist_redpanda_isolation_level``: xdist isolation level (default:
-  ``database``).
+* ``REDPANDA_PORT``: Optional environment override for a fixed host port. By
+  default, the runtime picks a free port.
+* ``xdist_redpanda_isolation_level``: Fixture returning ``"database"`` (default)
+  or ``"server"``.
 
 Usage Example
 -------------
 
-``RedpandaService.bootstrap_servers`` is the host-reachable Kafka endpoint to
-pass to your application's Kafka client. ``topic_prefix`` is unique to the
-xdist worker when logical isolation is active.
+``RedpandaService.bootstrap_servers`` holds the host-reachable Kafka endpoint
+for your Kafka client. ``topic_prefix`` gives each xdist worker a unique prefix
+under ``"database"`` isolation.
 
-The following smoke test stays clientless by running ``rpk`` in the service
-container:
+This smoke test stays clientless by running ``rpk`` inside the container:
 
 .. code-block:: python
 
@@ -72,11 +70,12 @@ container:
 Parallel Testing (xdist)
 ------------------------
 
-The default ``database`` isolation reuses one broker and gives each worker a
-topic prefix such as ``pytest_databases_0_``. Tests must apply
-``redpanda_service.topic_prefix`` to every topic they create.
+With default ``"database"`` isolation, workers share one broker. Each worker
+gets a topic prefix such as ``pytest_databases_0_``. Without xdist, the prefix
+is ``pytest_databases_``. Prefix every topic your tests create with
+``redpanda_service.topic_prefix``.
 
-Override the fixture with ``"server"`` when each worker needs a separate
+Override the fixture to return ``"server"`` when each worker needs a separate
 broker:
 
 .. code-block:: python
@@ -88,22 +87,23 @@ broker:
    def xdist_redpanda_isolation_level():
        return "server"
 
-Server isolation starts one transient container per worker and returns an empty
-topic prefix.
+Server isolation starts one transient container per worker and sets
+``topic_prefix`` to an empty string.
 
 Available Fixtures
 ------------------
 
-* ``redpanda_image``: the Redpanda image reference.
-* ``redpanda_port``: the optional fixed host port.
-* ``redpanda_service``: a running broker with ``bootstrap_servers`` and
-  ``topic_prefix`` metadata.
-* ``xdist_redpanda_isolation_level``: ``database`` or ``server`` isolation.
+* ``redpanda_image``: Container image reference (env ``REDPANDA_IMAGE``).
+* ``redpanda_port``: Optional fixed host port (env ``REDPANDA_PORT``).
+* ``redpanda_service``: Returns a ``RedpandaService`` with ``host``, ``port``,
+  ``container``, ``bootstrap_servers``, and ``topic_prefix``.
+* ``xdist_redpanda_isolation_level``: ``"database"`` (default) or ``"server"``
+  isolation.
 
 .. note::
 
-   This fixture intentionally exposes Redpanda by name. It does not provide a
-   ``kafka_service`` alias or claim complete Apache Kafka compatibility.
+   This fixture exposes Redpanda by name. It does not define a ``kafka_service``
+   alias or claim full Apache Kafka compatibility.
 
 Service API
 -----------

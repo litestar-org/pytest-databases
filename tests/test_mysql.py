@@ -6,7 +6,7 @@ import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
@@ -18,6 +18,7 @@ from pytest_databases import helpers
 from pytest_databases._service import ContainerService
 from pytest_databases.docker import mysql as mysql_mod
 from pytest_databases.docker.mysql import (
+    DEFAULT_MYSQL_STARTUP_TIMEOUT,
     MySQLReplicationService,
     MySQLService,
     exec_mysql,
@@ -95,7 +96,21 @@ def test_mysql_8_services_honor_legacy_platform_override(
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         fixture_gen = unwrap_fixture(mysql_mod.mysql_8_service)(
-            request, MagicMock(), "database", "app", "pw", "pw", "db", None
+            request,
+            MagicMock(),
+            "database",
+            "app",
+            "pw",
+            "pw",
+            "db",
+            None,
+            DEFAULT_MYSQL_STARTUP_TIMEOUT,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         assert next(fixture_gen) == "service"
 
@@ -142,7 +157,21 @@ def test_mysql_modern_service_fixture_contracts(
     request.getfixturevalue.return_value = "linux/x86_64"
 
     fixture_gen = unwrap_fixture(getattr(mysql_mod, fixture_name))(
-        request, MagicMock(), "database", "app", "pw", "pw", "db", None
+        request,
+        MagicMock(),
+        "database",
+        "app",
+        "pw",
+        "pw",
+        "db",
+        None,
+        DEFAULT_MYSQL_STARTUP_TIMEOUT,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
     )
     assert next(fixture_gen) == "service"
     assert captured["image"] == expected_image
@@ -555,6 +584,7 @@ def test_mysql_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
         ):
             for name in mysql_mod.__all__:
                 if name in {
+                    "DEFAULT_MYSQL_STARTUP_TIMEOUT",
                     "MySQLReplicationService",
                     "MySQLService",
                     "exec_mysql",
@@ -564,10 +594,18 @@ def test_mysql_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
                 }:
                     continue
                 val = request.getfixturevalue(name)
-                if name in {
+                if name == "mysql_startup_timeout":
+                    assert val == 120
+                elif name in {
+                    "mysql_command",
+                    "mysql_env",
+                    "mysql_init_sql",
+                    "mysql_mem_limit",
                     "mysql_port",
                     "mysql_replication_primary_port",
                     "mysql_replication_replica_port",
+                    "mysql_shm_size",
+                    "mysql_tmpfs",
                 }:
                     assert val is None
                 elif name != "mysql_platform":
@@ -1274,6 +1312,12 @@ def test_mysql_replication_service_fixture_forwards_options(
             mysql_database="db",
             mysql_replication_primary_port=43306,
             mysql_replication_replica_port=43307,
+            mysql_startup_timeout=DEFAULT_MYSQL_STARTUP_TIMEOUT,
+            mysql_shm_size=None,
+            mysql_mem_limit=None,
+            mysql_tmpfs=None,
+            mysql_env=None,
+            mysql_init_sql=None,
         )
         next(gen)
         with pytest.raises(StopIteration):
@@ -1455,3 +1499,279 @@ def test_mysql_replication_live(pytester: pytest.Pytester) -> None:
     """)
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("MYSQL_STARTUP_TIMEOUT", None, "mysql_startup_timeout", 120, id="timeout-default"),
+        pytest.param("MYSQL_STARTUP_TIMEOUT", "   ", "mysql_startup_timeout", 120, id="timeout-blank"),
+        pytest.param("MYSQL_STARTUP_TIMEOUT", "180", "mysql_startup_timeout", 180, id="timeout-override"),
+        pytest.param("MYSQL_SHM_SIZE", None, "mysql_shm_size", None, id="shm-default"),
+        pytest.param("MYSQL_SHM_SIZE", " 256m ", "mysql_shm_size", "256m", id="shm-override"),
+        pytest.param("MYSQL_MEM_LIMIT", None, "mysql_mem_limit", None, id="mem-default"),
+        pytest.param("MYSQL_MEM_LIMIT", " 1g ", "mysql_mem_limit", "1g", id="mem-override"),
+        pytest.param("MYSQL_COMMAND", None, "mysql_command", None, id="cmd-default"),
+        pytest.param(
+            "MYSQL_COMMAND",
+            "--slow-query-log=1 --max-connections=200",
+            "mysql_command",
+            ["--slow-query-log=1", "--max-connections=200"],
+            id="cmd-override",
+        ),
+    ],
+)
+def test_mysql_tuning_env_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify MySQL tuning fixtures parse environment overrides and fall back to defaults."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    assert unwrap_fixture(getattr(mysql_mod, fixture_name))() == expected
+
+
+@pytest.mark.parametrize(
+    "raw_timeout",
+    [
+        pytest.param("0", id="zero"),
+        pytest.param("-5", id="negative"),
+        pytest.param("abc", id="non-int"),
+    ],
+)
+def test_mysql_startup_timeout_rejects_invalid_env(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_timeout: str,
+) -> None:
+    """Verify invalid ``MYSQL_STARTUP_TIMEOUT`` values raise ``ValueError``."""
+    monkeypatch.setenv("MYSQL_STARTUP_TIMEOUT", raw_timeout)
+    with pytest.raises(ValueError):
+        unwrap_fixture(mysql_mod.mysql_startup_timeout)()
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-5, id="negative"),
+        pytest.param(True, id="bool-true"),
+        pytest.param(False, id="bool-false"),
+    ],
+)
+def test_provide_mysql_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify ``provide_mysql_service`` rejects zero, negative, and boolean ``timeout`` values."""
+    mock_docker = MagicMock()
+    with (
+        pytest.raises(ValueError, match="positive integer"),
+        provide_mysql_service(
+            docker_service=mock_docker,
+            image="mysql:8.4",
+            name="mysql-8.4",
+            isolation_level="database",
+            platform=None,
+            user="app",
+            password="pw",
+            root_password="pw",
+            database="db",
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    mock_docker.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("service_fixture", "is_legacy", "is_replication"),
+    [
+        pytest.param("mysql_service", False, False, id="mysql_service"),
+        pytest.param("mysql_56_service", True, False, id="mysql_56_service"),
+        pytest.param("mysql_2610_service", False, False, id="mysql_2610_service"),
+        pytest.param("mysql_replication_service", False, True, id="mysql_replication_service"),
+    ],
+)
+def test_mysql_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    service_fixture: str,
+    is_legacy: bool,
+    is_replication: bool,
+) -> None:
+    """Verify tuning options and ``init_sql`` normalize and forward through providers and versioned fixtures."""
+    monkeypatch.setattr(mysql_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda *_a, **_kw: True)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(helpers.tempfile, "tempdir", str(tmp_path))
+
+    mock_container = MagicMock()
+    mock_container.id = None
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker = MagicMock()
+    mock_docker.temp_dir = tmp_path
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=33306,
+        container=mock_container,
+    )
+
+    readonly_env = MappingProxyType({"TZ": "UTC"})
+    with provide_mysql_service(
+        docker_service=mock_docker,
+        image="mysql:26.10",
+        name="mysql-26.10",
+        isolation_level="database",
+        platform=None,
+        user="app",
+        password="secret",
+        root_password="secret",
+        database="db",
+        command=("--slow-query-log=1", "--max-connections=100"),
+        env=readonly_env,
+        shm_size="256m",
+        mem_limit="1g",
+        tmpfs={"/var/lib/mysql": "size=128m"},
+        init_sql="CREATE TABLE tuned (id INT);",
+        timeout=240,
+    ):
+        pass
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["command"] == ["--performance-schema=ON", "--slow-query-log=1", "--max-connections=100"]
+    assert type(run_kwargs["env"]) is dict
+    assert run_kwargs["env"]["TZ"] == "UTC"
+    assert run_kwargs["shm_size"] == "256m"
+    assert run_kwargs["mem_limit"] == "1g"
+    assert run_kwargs["tmpfs"] == {"/var/lib/mysql": "size=128m"}
+    assert run_kwargs["timeout"] == 240
+    assert any("CREATE TABLE tuned (id INT);" in call.args[0][-1] for call in mock_container.exec_run.call_args_list)
+
+    harness = _make_fake_mysql_replication_harness(tmp_path)
+    with provide_mysql_replication_service(
+        harness.docker_service,
+        image="mysql:26.10",
+        name="mysql-repl-tuned",
+        env=readonly_env,
+        shm_size="256m",
+        mem_limit="1g",
+        tmpfs={"/var/lib/mysql": "size=128m"},
+        init_sql="CREATE TABLE repl_tuned (id INT);",
+        timeout=240,
+    ):
+        pass
+    for call_kwargs in harness.run_calls:
+        assert call_kwargs["shm_size"] == "256m"
+        assert call_kwargs["mem_limit"] == "1g"
+        assert call_kwargs["tmpfs"] == {"/var/lib/mysql": "size=128m"}
+        assert call_kwargs["timeout"] == 240
+        assert type(call_kwargs["env"]) is dict
+        assert call_kwargs["env"]["TZ"] == "UTC"
+
+    captured: dict[str, Any] = {}
+
+    @contextmanager
+    def _spy_provide(**kwargs: Any) -> Generator[str, None, None]:
+        captured.update(kwargs)
+        yield "service"
+
+    monkeypatch.setattr(
+        mysql_mod,
+        "provide_mysql_replication_service" if is_replication else "provide_mysql_service",
+        _spy_provide,
+    )
+    request = MagicMock()
+    request._fixturemanager.getfixturedefs.return_value = [SimpleNamespace(func=mysql_mod.platform)]
+    fixture_fn = unwrap_fixture(getattr(mysql_mod, service_fixture))
+
+    if is_replication:
+        gen = fixture_fn(
+            request,
+            MagicMock(),
+            "database",
+            "mysql:26.10",
+            "app",
+            "pw",
+            "rootpw",
+            "db",
+            43306,
+            43307,
+            240,
+            "256m",
+            "1g",
+            {"/var/lib/mysql": "size=128m"},
+            readonly_env,
+            "SELECT 1;",
+        )
+        assert next(gen) == "service"
+        assert "command" not in captured
+    elif is_legacy:
+        gen = fixture_fn(
+            MagicMock(),
+            "database",
+            "linux/x86_64",
+            "app",
+            "pw",
+            "rootpw",
+            "db",
+            None,
+            240,
+            "256m",
+            "1g",
+            {"/var/lib/mysql": "size=128m"},
+            readonly_env,
+            ("--slow-query-log=1",),
+            "SELECT 1;",
+        )
+        assert next(gen) == "service"
+        assert captured["command"] == ("--slow-query-log=1",)
+    elif service_fixture == "mysql_service":
+        gen = fixture_fn(
+            request,
+            MagicMock(),
+            "database",
+            "mysql:8.4",
+            "app",
+            "pw",
+            "rootpw",
+            "db",
+            None,
+            240,
+            "256m",
+            "1g",
+            {"/var/lib/mysql": "size=128m"},
+            readonly_env,
+            ("--slow-query-log=1",),
+            "SELECT 1;",
+        )
+        assert next(gen) == "service"
+        assert captured["command"] == ("--slow-query-log=1",)
+    else:
+        gen = fixture_fn(
+            request,
+            MagicMock(),
+            "database",
+            "app",
+            "pw",
+            "rootpw",
+            "db",
+            None,
+            240,
+            "256m",
+            "1g",
+            {"/var/lib/mysql": "size=128m"},
+            readonly_env,
+            ("--slow-query-log=1",),
+            "SELECT 1;",
+        )
+        assert next(gen) == "service"
+        assert captured["command"] == ("--slow-query-log=1",)
+
+    assert captured["timeout"] == 240
+    assert captured["shm_size"] == "256m"
+    assert captured["mem_limit"] == "1g"
+    assert captured["tmpfs"] == {"/var/lib/mysql": "size=128m"}
+    assert captured["env"] is readonly_env
+    assert captured["init_sql"] == "SELECT 1;"

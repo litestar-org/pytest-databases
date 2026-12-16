@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -316,8 +317,22 @@ def test_provide_mongodb_service_and_exec_mongosh(
     assert b"boom" in out_err
 
 
-def test_mongodb_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
+def test_mongodb_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise all MongoDB session fixtures in-process with a mocked provide_mongodb_service."""
+    for env_var in (
+        "MONGODB_IMAGE",
+        "MONGODB_USER",
+        "MONGODB_PASSWORD",
+        "MONGODB_DATABASE",
+        "MONGODB_PORT",
+        "MONGODB_REPLICA_SET",
+        "MONGODB_STARTUP_TIMEOUT",
+        "MONGODB_SHM_SIZE",
+        "MONGODB_MEM_LIMIT",
+        "MONGODB_COMMAND",
+        "MONGODB_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
@@ -331,30 +346,56 @@ def test_mongodb_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     def docker_service():
         return MagicMock()
 
-    @contextmanager
-    def _fake_provide(*args, **kwargs):
-        yield MongoDBService(
-            host="127.0.0.1",
-            port=27017,
-            container=MagicMock(),
-            username="u",
-            password="p",
-            database="default_db",
-        )
-
     def test_all(request):
+        captured_kwargs = {}
+
+        @contextmanager
+        def _fake_provide(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            yield MongoDBService(
+                host="127.0.0.1",
+                port=27017,
+                container=MagicMock(),
+                username="u",
+                password="p",
+                database="default_db",
+            )
+
+        nullable_defaults = {
+            "mongodb_port",
+            "mongodb_replica_set",
+            "mongodb_shm_size",
+            "mongodb_mem_limit",
+            "mongodb_tmpfs",
+            "mongodb_env",
+            "mongodb_command",
+            "mongodb_platform",
+        }
+        skip_exports = {
+            "MongoDBService",
+            "exec_mongosh",
+            "mongodb_connection",
+            "mongodb_database",
+            "provide_mongodb_service",
+        }
         with patch.object(mongo_mod, "provide_mongodb_service", _fake_provide):
-            for name in (
-                "xdist_mongodb_isolation_level",
-                "mongodb_image",
-                "mongodb_username",
-                "mongodb_password",
-                "mongodb_database_name",
-                "mongodb_service",
-            ):
-                assert request.getfixturevalue(name) is not None
-            assert request.getfixturevalue("mongodb_port") is None
-            assert request.getfixturevalue("mongodb_replica_set") is None
+            for name in mongo_mod.__all__:
+                if name.isupper() or name in skip_exports:
+                    continue
+                value = request.getfixturevalue(name)
+                if name in nullable_defaults:
+                    assert value is None
+                elif name == "mongodb_startup_timeout":
+                    assert value == 120
+                else:
+                    assert value is not None
+            assert captured_kwargs["timeout"] == 120
+            assert captured_kwargs["shm_size"] is None
+            assert captured_kwargs["mem_limit"] is None
+            assert captured_kwargs["tmpfs"] is None
+            assert captured_kwargs["env"] is None
+            assert captured_kwargs["command"] is None
+            assert captured_kwargs["platform"] is None
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
@@ -568,3 +609,126 @@ def test_mongodb_propagates_session_lock_dir(
     assert rs_lock.exists()
     assert len(done_markers) == 1
     assert sum(init_js in cmd[-1] for cmd in evals) == 1
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("MONGODB_STARTUP_TIMEOUT", None, "mongodb_startup_timeout", 120, id="timeout-unset"),
+        pytest.param("MONGODB_STARTUP_TIMEOUT", "   ", "mongodb_startup_timeout", 120, id="timeout-blank"),
+        pytest.param("MONGODB_STARTUP_TIMEOUT", "90", "mongodb_startup_timeout", 90, id="timeout-valid"),
+        pytest.param("MONGODB_STARTUP_TIMEOUT", "0", "mongodb_startup_timeout", ValueError, id="timeout-zero"),
+        pytest.param("MONGODB_STARTUP_TIMEOUT", "-5", "mongodb_startup_timeout", ValueError, id="timeout-negative"),
+        pytest.param("MONGODB_STARTUP_TIMEOUT", "abc", "mongodb_startup_timeout", ValueError, id="timeout-non-int"),
+        pytest.param("MONGODB_SHM_SIZE", None, "mongodb_shm_size", None, id="shm-unset"),
+        pytest.param("MONGODB_SHM_SIZE", "   ", "mongodb_shm_size", None, id="shm-blank"),
+        pytest.param("MONGODB_SHM_SIZE", " 256m ", "mongodb_shm_size", "256m", id="shm-set"),
+        pytest.param("MONGODB_MEM_LIMIT", None, "mongodb_mem_limit", None, id="mem-unset"),
+        pytest.param("MONGODB_MEM_LIMIT", "   ", "mongodb_mem_limit", None, id="mem-blank"),
+        pytest.param("MONGODB_MEM_LIMIT", " 1g ", "mongodb_mem_limit", "1g", id="mem-set"),
+        pytest.param("MONGODB_COMMAND", None, "mongodb_command", None, id="command-unset"),
+        pytest.param("MONGODB_COMMAND", "   ", "mongodb_command", None, id="command-blank"),
+        pytest.param(
+            "MONGODB_COMMAND",
+            "--wiredTigerCacheSizeGB 0.5",
+            "mongodb_command",
+            ["--wiredTigerCacheSizeGB", "0.5"],
+            id="command-parsed",
+        ),
+        pytest.param("MONGODB_PLATFORM", None, "mongodb_platform", None, id="platform-unset"),
+        pytest.param("MONGODB_PLATFORM", "   ", "mongodb_platform", None, id="platform-blank"),
+        pytest.param("MONGODB_PLATFORM", " linux/arm64 ", "mongodb_platform", "linux/arm64", id="platform-set"),
+    ],
+)
+def test_mongodb_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify MongoDB tuning fixtures parse env overrides and forward normalized options to DockerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    fixture_fn = unwrap_fixture(getattr(mongodb_mod, fixture_name))
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            fixture_fn()
+        return
+    assert fixture_fn() == expected
+    assert unwrap_fixture(mongodb_mod.mongodb_tmpfs)() is None
+    assert unwrap_fixture(mongodb_mod.mongodb_env)() is None
+
+    monkeypatch.setattr(mongodb_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mongodb_mod, "tcp_port_open", lambda *_args, **_kwargs: True)
+    mock_container = MagicMock()
+    mock_container.id = "mongotuning01"
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"true\n")
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=27018,
+        container=mock_container,
+    )
+
+    service_gen: Any = unwrap_fixture(mongodb_mod.mongodb_service)(
+        mock_docker,
+        "database",
+        "mongo:7",
+        None,
+        None,
+        "app_db",
+        27018,
+        "rs0",
+        95,
+        "512m",
+        "1g",
+        {"/data/db": "size=256m"},
+        MappingProxyType({"MONGO_LOG_LEVEL": "debug"}),
+        ("mongod", "--oplogSize", "32"),
+        "linux/arm64",
+    )
+    svc = next(service_gen)
+    assert svc.port == 27018
+    assert svc.replica_set == "rs0"
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 27018
+    assert run_kwargs["timeout"] == 95
+    assert run_kwargs["shm_size"] == "512m"
+    assert run_kwargs["mem_limit"] == "1g"
+    assert run_kwargs["tmpfs"] == {"/data/db": "size=256m"}
+    assert run_kwargs["platform"] == "linux/arm64"
+    assert run_kwargs["command"] == ["mongod", "--replSet", "rs0", "--bind_ip_all", "--oplogSize", "32"]
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"] == {"MONGO_LOG_LEVEL": "debug"}
+
+    with provide_mongodb_service(
+        docker_service=mock_docker,
+        image="mongo:7",
+        name="mongodb",
+        isolation_level="database",
+        command=("--quiet", "--oplogSize", "16"),
+        env=MappingProxyType({"EXTRA_VAR": "1"}),
+    ):
+        pass
+    plain_kwargs = mock_docker.run.call_args.kwargs
+    assert plain_kwargs["command"] == ["mongod", "--quiet", "--oplogSize", "16"]
+    assert isinstance(plain_kwargs["env"], dict)
+    assert plain_kwargs["env"]["EXTRA_VAR"] == "1"
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, True])
+def test_provide_mongodb_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_mongodb_service rejects non-positive or boolean startup timeouts."""
+    mock_docker = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_mongodb_service(mock_docker, "mongo:latest", "mongodb", "database", timeout=bad_timeout),
+    ):
+        pass
+    mock_docker.run.assert_not_called()

@@ -15,15 +15,19 @@ from docker.errors import APIError
 
 from pytest_databases.helpers import (
     build_service_url,
+    env_command,
+    env_port,
     env_positive_int,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     tcp_port_open,
 )
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
@@ -35,11 +39,18 @@ __all__ = (
     "COCKROACHDB_USER",
     "DEFAULT_COCKROACHDB_STARTUP_TIMEOUT",
     "CockroachDBService",
+    "cockroachdb_command",
     "cockroachdb_connection",
     "cockroachdb_driver_opts",
+    "cockroachdb_env",
     "cockroachdb_image",
+    "cockroachdb_mem_limit",
+    "cockroachdb_platform",
+    "cockroachdb_port",
     "cockroachdb_service",
+    "cockroachdb_shm_size",
     "cockroachdb_startup_timeout",
+    "cockroachdb_tmpfs",
     "exec_cockroach_sql",
     "provide_cockroachdb_service",
     "xdist_cockroachdb_isolation_level",
@@ -154,8 +165,29 @@ def provide_cockroachdb_service(
     image: str,
     *,
     timeout: int = DEFAULT_COCKROACHDB_STARTUP_TIMEOUT,
+    host_port: int | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    command: str | Sequence[str] | None = None,
+    platform: str | None = None,
 ) -> Generator[CockroachDBService, None, None]:
     """Start and manage a CockroachDB container service.
+
+    Args:
+        docker_service: Container service manager.
+        isolation_level: pytest-xdist isolation strategy (``"database"`` or ``"server"``).
+        driver_opts: Default PostgreSQL wire-protocol driver options attached to the returned service.
+        image: CockroachDB container image.
+        timeout: Readiness timeout in seconds.
+        host_port: Optional pinned host TCP port for CockroachDB port 26257.
+        shm_size: Optional ``/dev/shm`` size forwarded to container creation.
+        mem_limit: Optional memory limit forwarded to container creation.
+        tmpfs: Optional container tmpfs mount mapping.
+        env: Optional extra environment variables passed to the container.
+        command: Optional container command override (defaults to ``"start-single-node --insecure"``).
+        platform: Optional OCI platform override.
 
     Yields:
         Active CockroachDBService instance.
@@ -183,14 +215,23 @@ def provide_cockroachdb_service(
         else:
             db_name += suffix
 
+    effective_command = normalize_command(command) or "start-single-node --insecure"
+    container_env: dict[str, str] | None = dict(env) if env is not None else None
+
     with docker_service.run(
         image=image,
         container_port=26257,
         check=check,
         name=container_name,
-        command="start-single-node --insecure",
+        command=effective_command,
+        env=container_env,
         timeout=timeout,
         transient=isolation_level == "server",
+        host_port=host_port,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        tmpfs=tmpfs,
+        platform=platform,
     ) as service:
         _prepare_database(service.container, db_name)
 
@@ -228,12 +269,61 @@ def cockroachdb_startup_timeout() -> int:
 
 
 @pytest.fixture(scope="session")
+def cockroachdb_port() -> int | None:
+    """Return an optional pinned host TCP port for CockroachDB (``COCKROACHDB_PORT``)."""
+    return env_port("COCKROACHDB_PORT")
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_shm_size() -> int | str | None:
+    """Return an optional shared-memory size override for CockroachDB containers (``COCKROACHDB_SHM_SIZE``)."""
+    return env_str("COCKROACHDB_SHM_SIZE")
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_mem_limit() -> str | None:
+    """Return an optional memory limit override for CockroachDB containers (``COCKROACHDB_MEM_LIMIT``)."""
+    return env_str("COCKROACHDB_MEM_LIMIT")
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for CockroachDB containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables for CockroachDB containers."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_command() -> str | Sequence[str] | None:
+    """Return an optional command override for CockroachDB containers (``COCKROACHDB_COMMAND``)."""
+    return env_command("COCKROACHDB_COMMAND")
+
+
+@pytest.fixture(scope="session")
+def cockroachdb_platform() -> str | None:
+    """Return an optional OCI platform override for CockroachDB containers (``COCKROACHDB_PLATFORM``)."""
+    return env_str("COCKROACHDB_PLATFORM")
+
+
+@pytest.fixture(scope="session")
 def cockroachdb_service(
     docker_service: DockerService,
     xdist_cockroachdb_isolation_level: XdistIsolationLevel,
     cockroachdb_driver_opts: dict[str, str],
     cockroachdb_image: str,
     cockroachdb_startup_timeout: int,
+    cockroachdb_port: int | None,
+    cockroachdb_command: str | Sequence[str] | None,
+    cockroachdb_tmpfs: dict[str, str] | None,
+    cockroachdb_shm_size: int | str | None,
+    cockroachdb_mem_limit: str | None,
+    cockroachdb_env: Mapping[str, str] | None,
+    cockroachdb_platform: str | None,
 ) -> Generator[CockroachDBService, None, None]:
     """Provide a running CockroachDB container service.
 
@@ -246,6 +336,13 @@ def cockroachdb_service(
         driver_opts=cockroachdb_driver_opts,
         image=cockroachdb_image,
         timeout=cockroachdb_startup_timeout,
+        host_port=cockroachdb_port,
+        shm_size=cockroachdb_shm_size,
+        mem_limit=cockroachdb_mem_limit,
+        tmpfs=cockroachdb_tmpfs,
+        env=cockroachdb_env,
+        command=cockroachdb_command,
+        platform=cockroachdb_platform,
     ) as service:
         yield service
 

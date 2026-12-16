@@ -9,7 +9,7 @@ import threading
 import urllib.error
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -19,17 +19,19 @@ from pytest_databases.docker import bigquery as bigquery_mod
 from pytest_databases.docker.bigquery import (
     DEFAULT_BIGQUERY_DATASET,
     DEFAULT_BIGQUERY_IMAGE,
+    DEFAULT_BIGQUERY_STARTUP_TIMEOUT,
     BigQueryService,
     _ensure_bigquery_dataset,
+    bigquery_service,
     provide_bigquery_client,
     provide_bigquery_service,
     query_bigquery_emulator,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import assert_legacy_platform_handling, assert_plugin_imports_without
+from tests.conftest import assert_legacy_platform_handling, assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
 
 
 @contextmanager
@@ -472,25 +474,172 @@ def test_bigquery_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     @pytest.fixture(scope="session")
     def docker_service():
+        captured_kwargs = {}
         mock_ds = MagicMock()
         @contextmanager
         def _run(image, **kwargs):
+            captured_kwargs.update(kwargs)
             yield ServiceContainer(host="127.0.0.1", port=9050, container=MagicMock())
         mock_ds.run.side_effect = _run
+        mock_ds.captured_kwargs = captured_kwargs
         return mock_ds
 
-    def test_fixtures(
-        xdist_bigquery_isolation_level,
-        bigquery_image,
-        bigquery_platform,
-        bigquery_service,
-        bigquery_client,
-    ):
-        assert xdist_bigquery_isolation_level == "server"
-        assert ":0.8.1" in bigquery_image
-        assert bigquery_platform == "linux/x86_64"
-        assert bigquery_service.port == 9050
-        assert bigquery_client is not None
+    def test_fixtures(request, docker_service):
+        import pytest_databases.docker.bigquery as bq_mod
+        nullable_defaults = {
+            "bigquery_port",
+            "bigquery_tmpfs",
+            "bigquery_mem_limit",
+            "bigquery_env",
+        }
+        skip_exports = {
+            "BigQueryService",
+            "provide_bigquery_client",
+            "provide_bigquery_service",
+            "query_bigquery_emulator",
+        }
+        for name in bq_mod.__all__:
+            if name.isupper() or name in skip_exports:
+                continue
+            value = request.getfixturevalue(name)
+            if name in nullable_defaults:
+                assert value is None
+            elif name == "bigquery_startup_timeout":
+                assert value == 60
+            elif name == "xdist_bigquery_isolation_level":
+                assert value == "server"
+            elif name == "bigquery_image":
+                assert ":0.8.1" in value
+            elif name == "bigquery_platform":
+                assert value == "linux/x86_64"
+            elif name == "bigquery_service":
+                assert value.port == 9050
+            else:
+                assert value is not None
+        assert docker_service.captured_kwargs["host_port"] is None
+        assert docker_service.captured_kwargs["timeout"] == 60
+        assert docker_service.captured_kwargs["tmpfs"] is None
+        assert docker_service.captured_kwargs["mem_limit"] is None
+        assert docker_service.captured_kwargs["platform"] == "linux/x86_64"
+        assert docker_service.captured_kwargs["env"] == {
+            "PROJECT_ID": "emulator-test-project",
+            "DATASET_NAME": "test_dataset",
+        }
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "-W", "ignore::DeprecationWarning")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("BIGQUERY_PORT", None, "bigquery_port", None, id="port-unset"),
+        pytest.param("BIGQUERY_PORT", "   ", "bigquery_port", None, id="port-blank"),
+        pytest.param("BIGQUERY_PORT", " 19050 ", "bigquery_port", 19050, id="port-set"),
+        pytest.param("BIGQUERY_PORT", "0", "bigquery_port", ValueError, id="port-zero"),
+        pytest.param("BIGQUERY_PORT", "70000", "bigquery_port", ValueError, id="port-high"),
+        pytest.param("BIGQUERY_PORT", "bad", "bigquery_port", ValueError, id="port-non-int"),
+        pytest.param("BIGQUERY_STARTUP_TIMEOUT", None, "bigquery_startup_timeout", 60, id="timeout-unset"),
+        pytest.param("BIGQUERY_STARTUP_TIMEOUT", "   ", "bigquery_startup_timeout", 60, id="timeout-blank"),
+        pytest.param("BIGQUERY_STARTUP_TIMEOUT", " 120 ", "bigquery_startup_timeout", 120, id="timeout-valid"),
+        pytest.param("BIGQUERY_STARTUP_TIMEOUT", "0", "bigquery_startup_timeout", ValueError, id="timeout-zero"),
+        pytest.param("BIGQUERY_STARTUP_TIMEOUT", "-5", "bigquery_startup_timeout", ValueError, id="timeout-negative"),
+        pytest.param("BIGQUERY_STARTUP_TIMEOUT", "abc", "bigquery_startup_timeout", ValueError, id="timeout-non-int"),
+        pytest.param("BIGQUERY_MEM_LIMIT", None, "bigquery_mem_limit", None, id="mem-unset"),
+        pytest.param("BIGQUERY_MEM_LIMIT", "   ", "bigquery_mem_limit", None, id="mem-blank"),
+        pytest.param("BIGQUERY_MEM_LIMIT", " 2g ", "bigquery_mem_limit", "2g", id="mem-set"),
+    ],
+)
+def test_bigquery_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: object,
+) -> None:
+    """Verify BigQuery tuning fixtures parse env overrides, merge env, and forward to DockerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+
+    fixture_fn = unwrap_fixture(getattr(bigquery_mod, fixture_name))
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            fixture_fn()
+        return
+
+    assert fixture_fn() == expected
+    assert unwrap_fixture(bigquery_mod.bigquery_tmpfs)() is None
+    assert unwrap_fixture(bigquery_mod.bigquery_env)() is None
+
+    monkeypatch.setattr(bigquery_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(bigquery_mod, "_ensure_bigquery_dataset", lambda *_a, **_kw: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=19050,
+        container=MagicMock(),
+    )
+    mock_docker.run.return_value.__exit__.return_value = False
+
+    env_override: Mapping[str, str] = MappingProxyType({"DATASET_NAME": "custom_dataset", "BQ_DEBUG": "1"})
+    gen = unwrap_fixture(bigquery_service)(
+        mock_docker,
+        "server",
+        DEFAULT_BIGQUERY_IMAGE,
+        "linux/x86_64",
+        19050,
+        120,
+        {"/var/lib/bigquery": "size=64m"},
+        "2g",
+        env_override,
+    )
+    svc = next(gen)
+    assert svc.port == 19050
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 19050
+    assert run_kwargs["timeout"] == 120
+    assert run_kwargs["tmpfs"] == {"/var/lib/bigquery": "size=64m"}
+    assert run_kwargs["mem_limit"] == "2g"
+    assert run_kwargs["platform"] == "linux/x86_64"
+    assert type(run_kwargs["env"]) is dict
+    assert run_kwargs["env"] == {
+        "PROJECT_ID": "emulator-test-project",
+        "DATASET_NAME": "custom_dataset",
+        "BQ_DEBUG": "1",
+    }
+
+    mock_docker.reset_mock()
+    with provide_bigquery_service(mock_docker, "server", DEFAULT_BIGQUERY_IMAGE, "linux/x86_64"):
+        pass
+    default_kwargs = mock_docker.run.call_args.kwargs
+    assert default_kwargs["host_port"] is None
+    assert default_kwargs["timeout"] == DEFAULT_BIGQUERY_STARTUP_TIMEOUT
+    assert default_kwargs["tmpfs"] is None
+    assert default_kwargs["mem_limit"] is None
+    assert default_kwargs["env"] == {
+        "PROJECT_ID": "emulator-test-project",
+        "DATASET_NAME": DEFAULT_BIGQUERY_DATASET,
+    }
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -5, True])
+def test_provide_bigquery_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_bigquery_service rejects non-positive or boolean startup timeouts."""
+    docker_service = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_bigquery_service(
+            docker_service,
+            "server",
+            DEFAULT_BIGQUERY_IMAGE,
+            "linux/x86_64",
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    docker_service.run.assert_not_called()

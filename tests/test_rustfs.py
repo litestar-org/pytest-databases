@@ -10,20 +10,30 @@ import subprocess
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 from urllib.error import URLError
 
 import pytest
 
+from pytest_databases.docker import rustfs as rustfs_mod
 from pytest_databases.docker.rustfs import (
+    DEFAULT_RUSTFS_STARTUP_TIMEOUT,
     RUSTFS_IMAGE,
     RustfsService,
     provide_rustfs_service,
     rustfs_access_key,
     rustfs_default_bucket_name,
+    rustfs_env,
     rustfs_image,
+    rustfs_mem_limit,
+    rustfs_platform,
+    rustfs_port,
     rustfs_secret_key,
+    rustfs_service,
+    rustfs_startup_timeout,
+    rustfs_tmpfs,
 )
 from pytest_databases.helpers import build_bucket_request, create_s3_bucket, derive_signing_key
 from pytest_databases.types import ServiceContainer
@@ -604,6 +614,16 @@ def test_provide_rustfs_service_readiness_and_xdist(
 def test_rustfs_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify all RustFS fixtures execute in-process with mocked docker_service."""
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    for env_var in (
+        "RUSTFS_ACCESS_KEY",
+        "RUSTFS_SECRET_KEY",
+        "RUSTFS_SECURE",
+        "RUSTFS_PORT",
+        "RUSTFS_STARTUP_TIMEOUT",
+        "RUSTFS_MEM_LIMIT",
+        "RUSTFS_PLATFORM",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setenv("RUSTFS_DEFAULT_BUCKET_NAME", "custom-rustfs-bucket")
     assert unwrap_fixture(rustfs_default_bucket_name)("database") == "custom-rustfs-bucket"
     monkeypatch.delenv("RUSTFS_DEFAULT_BUCKET_NAME", raising=False)
@@ -627,19 +647,28 @@ def test_rustfs_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: p
     @pytest.fixture(scope="session")
     def docker_service():
         mock_ds = MagicMock()
+        mock_ds.captured_kwargs = {}
         @contextmanager
         def _run(image, **kwargs):
+            mock_ds.captured_kwargs.update(kwargs)
             yield ServiceContainer(host="127.0.0.1", port=9000, container=MagicMock())
         mock_ds.run.side_effect = _run
         return mock_ds
 
     def test_fixtures(
+        docker_service,
         rustfs_image,
         rustfs_access_key,
         rustfs_secret_key,
         rustfs_secure,
         xdist_rustfs_isolation_level,
         rustfs_default_bucket_name,
+        rustfs_port,
+        rustfs_startup_timeout,
+        rustfs_tmpfs,
+        rustfs_mem_limit,
+        rustfs_env,
+        rustfs_platform,
         rustfs_service,
     ):
         assert "rustfs" in rustfs_image
@@ -648,7 +677,134 @@ def test_rustfs_all_fixtures_inprocess(pytester: pytest.Pytester, monkeypatch: p
         assert rustfs_secure is False
         assert xdist_rustfs_isolation_level == "database"
         assert rustfs_default_bucket_name == "pytest-databases"
+        assert rustfs_port is None
+        assert rustfs_startup_timeout == 30
+        assert rustfs_tmpfs is None
+        assert rustfs_mem_limit is None
+        assert rustfs_env is None
+        assert rustfs_platform is None
         assert rustfs_service.port == 9000
+        assert docker_service.captured_kwargs["host_port"] is None
+        assert docker_service.captured_kwargs["timeout"] == 30
+        assert docker_service.captured_kwargs["tmpfs"] is None
+        assert docker_service.captured_kwargs["mem_limit"] is None
+        assert docker_service.captured_kwargs["platform"] is None
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_fn", "expected"),
+    [
+        pytest.param("RUSTFS_PORT", None, rustfs_port, None, id="port-unset"),
+        pytest.param("RUSTFS_PORT", "   ", rustfs_port, None, id="port-blank"),
+        pytest.param("RUSTFS_PORT", " 19000 ", rustfs_port, 19000, id="port-set"),
+        pytest.param("RUSTFS_PORT", "0", rustfs_port, ValueError, id="port-zero"),
+        pytest.param("RUSTFS_PORT", "bad", rustfs_port, ValueError, id="port-nonint"),
+        pytest.param(
+            "RUSTFS_STARTUP_TIMEOUT",
+            None,
+            rustfs_startup_timeout,
+            DEFAULT_RUSTFS_STARTUP_TIMEOUT,
+            id="timeout-unset",
+        ),
+        pytest.param(
+            "RUSTFS_STARTUP_TIMEOUT",
+            "   ",
+            rustfs_startup_timeout,
+            DEFAULT_RUSTFS_STARTUP_TIMEOUT,
+            id="timeout-blank",
+        ),
+        pytest.param("RUSTFS_STARTUP_TIMEOUT", "75", rustfs_startup_timeout, 75, id="timeout-set"),
+        pytest.param("RUSTFS_STARTUP_TIMEOUT", "0", rustfs_startup_timeout, ValueError, id="timeout-zero"),
+        pytest.param("RUSTFS_STARTUP_TIMEOUT", "-1", rustfs_startup_timeout, ValueError, id="timeout-negative"),
+        pytest.param("RUSTFS_STARTUP_TIMEOUT", "bad", rustfs_startup_timeout, ValueError, id="timeout-nonint"),
+        pytest.param("RUSTFS_MEM_LIMIT", None, rustfs_mem_limit, None, id="mem-unset"),
+        pytest.param("RUSTFS_MEM_LIMIT", "   ", rustfs_mem_limit, None, id="mem-blank"),
+        pytest.param("RUSTFS_MEM_LIMIT", " 512m ", rustfs_mem_limit, "512m", id="mem-set"),
+        pytest.param("RUSTFS_PLATFORM", None, rustfs_platform, None, id="platform-unset"),
+        pytest.param("RUSTFS_PLATFORM", "   ", rustfs_platform, None, id="platform-blank"),
+        pytest.param("RUSTFS_PLATFORM", " linux/arm64 ", rustfs_platform, "linux/arm64", id="platform-set"),
+    ],
+)
+def test_rustfs_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_fn: Any,
+    expected: object,
+) -> None:
+    """Verify RustFS tuning fixtures parse env overrides and forward normalized options to DockerService.run."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    unwrapped = unwrap_fixture(fixture_fn)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            unwrapped()
+        return
+    assert unwrapped() == expected
+    assert unwrap_fixture(rustfs_tmpfs)() is None
+    assert unwrap_fixture(rustfs_env)() is None
+
+    monkeypatch.setattr(rustfs_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(rustfs_mod.RustfsService, "ensure_bucket", lambda _self, _name: None)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=19000,
+        container=MagicMock(),
+    )
+
+    service_gen: Any = unwrap_fixture(rustfs_service)(
+        mock_docker,
+        "rustfs",
+        "rustfs123",
+        False,
+        "pytest-databases",
+        "database",
+        RUSTFS_IMAGE,
+        19000,
+        75,
+        {"/data": "size=64m"},
+        "512m",
+        MappingProxyType({"RUSTFS_CONSOLE_ENABLE": "true", "RUSTFS_ROOT_USER": "override"}),
+        "linux/arm64",
+    )
+    svc = next(service_gen)
+    assert svc.port == 19000
+    with pytest.raises(StopIteration):
+        next(service_gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["host_port"] == 19000
+    assert run_kwargs["timeout"] == 75
+    assert run_kwargs["tmpfs"] == {"/data": "size=64m"}
+    assert run_kwargs["mem_limit"] == "512m"
+    assert run_kwargs["platform"] == "linux/arm64"
+    assert isinstance(run_kwargs["env"], dict)
+    assert run_kwargs["env"]["RUSTFS_CONSOLE_ENABLE"] == "true"
+    assert run_kwargs["env"]["RUSTFS_ROOT_USER"] == "override"
+    assert run_kwargs["env"]["RUSTFS_ROOT_PASSWORD"] == "rustfs123"
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -10, True])
+def test_provide_rustfs_service_rejects_invalid_timeout(bad_timeout: Any) -> None:
+    """Verify provide_rustfs_service rejects non-positive or boolean startup timeouts."""
+    mock_docker = MagicMock()
+    with (
+        pytest.raises(ValueError, match="timeout must be a positive integer"),
+        provide_rustfs_service(
+            mock_docker,
+            access_key="rustfs",
+            secret_key="rustfs123",
+            secure=False,
+            default_bucket_name="pytest-databases",
+            isolation_level="database",
+            timeout=bad_timeout,
+        ),
+    ):
+        pass
+    mock_docker.run.assert_not_called()

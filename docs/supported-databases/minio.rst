@@ -1,7 +1,7 @@
 MinIO
 =====
 
-Integration with `MinIO <https://min.io>`_, an S3-compatible object storage service.
+Container fixtures for `MinIO <https://min.io>`_, an S3-compatible object storage service.
 
 Installation
 ------------
@@ -10,7 +10,7 @@ Installation
 
    pip install pytest-databases
 
-Install your preferred S3 or MinIO client library (for example ``minio`` or ``boto3``) alongside ``pytest-databases``.
+Install your own S3 or MinIO client, such as ``minio`` or ``boto3``, alongside ``pytest-databases``.
 
 Docker Image
 ------------
@@ -18,9 +18,8 @@ Docker Image
 * `Chainguard MinIO Docker Image <https://images.chainguard.dev/directory/image/minio/overview>`_:
   ``cgr.dev/chainguard/minio:latest`` (override via ``minio_image``)
 
-The fixture creates the default bucket with a signed S3 ``PUT`` request before yielding, so no ``mc`` client
-container is needed. Use ``MinioService.endpoint_url`` as the S3 endpoint and ``MinioService.ensure_bucket(name)`` to
-create more buckets.
+The fixture creates the default bucket with a signed S3 ``PUT`` request before yielding. No ``mc`` client container is
+needed. Use ``endpoint_url`` for your S3 client and ``ensure_bucket(name)`` to create more buckets.
 
 Usage Example
 -------------
@@ -44,13 +43,15 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``minio_image``: Container image for the MinIO server (default: ``cgr.dev/chainguard/minio:latest``).
-* ``minio_access_key``: Access key for MinIO (default: ``minio``; override via ``MINIO_ACCESS_KEY``).
-* ``minio_secret_key``: Secret key for MinIO (default: ``minio123``; override via ``MINIO_SECRET_KEY``).
-* ``minio_secure``: Whether to use HTTPS for MinIO (default: ``False``; override via ``MINIO_SECURE``).
-* ``minio_default_bucket_name``: Default bucket automatically provisioned on startup (default: ``pytest-databases``,
-  suffixed with the worker number under ``pytest-xdist``; override via ``MINIO_DEFAULT_BUCKET_NAME``).
-* ``minio_service``: Provides a running ``MinioService`` instance.
+* ``minio_image``: Container image (default ``cgr.dev/chainguard/minio:latest``).
+* ``minio_access_key``: Access key (default ``minio``, env ``MINIO_ACCESS_KEY``).
+* ``minio_secret_key``: Secret key (default ``minio123``, env ``MINIO_SECRET_KEY``).
+* ``minio_secure``: Enable HTTPS (default ``False``, env ``MINIO_SECURE``).
+* ``minio_default_bucket_name``: Default bucket created on startup (default ``pytest-databases``, env
+  ``MINIO_DEFAULT_BUCKET_NAME``). Appends ``-<worker>`` under ``pytest-xdist`` when the env var is unset.
+* ``xdist_minio_isolation_level``: Worker isolation mode: ``"database"`` (default, shared container) or ``"server"``
+  (one transient container per worker).
+* ``minio_service``: Yields a running :class:`~pytest_databases.docker.minio.MinioService` instance.
 
 Service API
 -----------

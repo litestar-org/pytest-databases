@@ -20,9 +20,13 @@ from docker.errors import APIError
 
 from pytest_databases.helpers import (
     container_file_lock,
+    env_command,
     env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
     get_xdist_worker_num,
+    normalize_command,
     run_container_init_scripts,
     tcp_port_open,
 )
@@ -37,24 +41,33 @@ if TYPE_CHECKING:
     from pytest_databases._service import DockerService
 
 __all__ = (
+    "DEFAULT_MONGODB_STARTUP_TIMEOUT",
     "MONGODB_DATABASE",
     "MONGODB_PASSWORD",
     "MONGODB_USER",
     "MongoDBService",
     "exec_mongosh",
+    "mongodb_command",
     "mongodb_connection",
     "mongodb_database",
     "mongodb_database_name",
+    "mongodb_env",
     "mongodb_image",
+    "mongodb_mem_limit",
     "mongodb_password",
+    "mongodb_platform",
     "mongodb_port",
     "mongodb_replica_set",
     "mongodb_service",
+    "mongodb_shm_size",
+    "mongodb_startup_timeout",
+    "mongodb_tmpfs",
     "mongodb_username",
     "provide_mongodb_service",
     "xdist_mongodb_isolation_level",
 )
 
+DEFAULT_MONGODB_STARTUP_TIMEOUT = 120
 MONGODB_USER = "mongo_user"
 MONGODB_PASSWORD = "mongo_password"
 MONGODB_DATABASE = "pytest_db"
@@ -202,10 +215,14 @@ def provide_mongodb_service(
     replica_set: str | None = None,
     command: str | Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
+    shm_size: int | str | None = None,
+    mem_limit: str | None = None,
+    tmpfs: dict[str, str] | None = None,
+    platform: str | None = None,
     init_js: str | Path | Sequence[str | Path] | None = None,
     profiling_level: Literal[0, 1, 2] | None = None,
     slow_ms: int | None = None,
-    timeout: int = 120,
+    timeout: int = DEFAULT_MONGODB_STARTUP_TIMEOUT,
     pause: float = 0.5,
 ) -> Generator[MongoDBService, None, None]:
     """Start and manage a MongoDB container service.
@@ -217,14 +234,20 @@ def provide_mongodb_service(
 
     Yields:
         Active MongoDBService instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer or container options are invalid.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
     auth_password = _validate_mongodb_options(username=username, password=password, replica_set=replica_set)
     container_name, database_name = _resolve_mongodb_targets(name, database, isolation_level)
     entrypoint, cmd_list, container_env = _build_mongodb_startup(
         username=username,
         password=auth_password,
         replica_set=replica_set,
-        command=command,
+        command=normalize_command(command),
         extra_env=env,
     )
 
@@ -247,6 +270,10 @@ def provide_mongodb_service(
         entrypoint=entrypoint,
         command=cmd_list,
         host_port=host_port,
+        shm_size=shm_size,
+        mem_limit=mem_limit,
+        tmpfs=tmpfs,
+        platform=platform,
         check=check,
         pause=pause,
         timeout=timeout,
@@ -320,6 +347,48 @@ def mongodb_replica_set() -> str | None:
 
 
 @pytest.fixture(autouse=False, scope="session")
+def mongodb_startup_timeout() -> int:
+    """Return the startup readiness timeout in seconds for MongoDB (``MONGODB_STARTUP_TIMEOUT``)."""
+    return env_positive_int("MONGODB_STARTUP_TIMEOUT", DEFAULT_MONGODB_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mongodb_shm_size() -> int | str | None:
+    """Return an optional shared-memory size override for MongoDB containers (``MONGODB_SHM_SIZE``)."""
+    return env_str("MONGODB_SHM_SIZE")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mongodb_mem_limit() -> str | None:
+    """Return an optional memory limit override for MongoDB containers (``MONGODB_MEM_LIMIT``)."""
+    return env_str("MONGODB_MEM_LIMIT")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mongodb_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for MongoDB containers."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mongodb_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables merged into the MongoDB container environment."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mongodb_command() -> str | Sequence[str] | None:
+    """Return optional custom ``mongod`` command flags (``MONGODB_COMMAND``)."""
+    return env_command("MONGODB_COMMAND")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def mongodb_platform() -> str | None:
+    """Return an optional container platform override for MongoDB (``MONGODB_PLATFORM``)."""
+    return env_str("MONGODB_PLATFORM")
+
+
+@pytest.fixture(autouse=False, scope="session")
 def mongodb_service(
     docker_service: DockerService,
     xdist_mongodb_isolation_level: XdistIsolationLevel,
@@ -329,6 +398,13 @@ def mongodb_service(
     mongodb_database_name: str,
     mongodb_port: int | None,
     mongodb_replica_set: str | None,
+    mongodb_startup_timeout: int,
+    mongodb_shm_size: int | str | None,
+    mongodb_mem_limit: str | None,
+    mongodb_tmpfs: dict[str, str] | None,
+    mongodb_env: Mapping[str, str] | None,
+    mongodb_command: str | Sequence[str] | None,
+    mongodb_platform: str | None,
 ) -> Generator[MongoDBService, None, None]:
     """Provide a running MongoDB container service.
 
@@ -345,6 +421,13 @@ def mongodb_service(
         database=mongodb_database_name,
         host_port=mongodb_port,
         replica_set=mongodb_replica_set,
+        command=mongodb_command,
+        env=mongodb_env,
+        shm_size=mongodb_shm_size,
+        mem_limit=mongodb_mem_limit,
+        tmpfs=mongodb_tmpfs,
+        platform=mongodb_platform,
+        timeout=mongodb_startup_timeout,
     ) as service:
         yield service
 
@@ -444,9 +527,10 @@ def _resolve_mongodb_targets(
 
 def _normalize_mongod_flags(command: str | Sequence[str] | None) -> list[str]:
     """Normalize optional custom ``mongod`` flags into an argument list without a leading ``mongod``."""
-    if command is None:
+    normalized = normalize_command(command)
+    if normalized is None:
         return []
-    parts = shlex.split(command) if isinstance(command, str) else [str(item) for item in command]
+    parts = shlex.split(normalized) if isinstance(normalized, str) else [str(item) for item in normalized]
     if parts and parts[0] == "mongod":
         return parts[1:]
     return parts

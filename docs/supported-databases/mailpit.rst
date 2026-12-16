@@ -1,14 +1,13 @@
 Mailpit
 =======
 
-Clientless `Mailpit <https://mailpit.axllent.org/>`_ SMTP and email testing container fixtures using the official
-``axllent/mailpit:latest`` image. Both the SMTP catcher port (``1025``) and the HTTP web UI / REST API port (``8025``)
-are exposed on dynamic host ports.
+Fixtures for `Mailpit <https://mailpit.axllent.org/>`_, a local SMTP catcher and email testing server. They run the
+official ``axllent/mailpit:latest`` image and map the SMTP port (``1025``) and HTTP port (``8025``) to dynamic host
+ports.
 
-Readiness is verified with a standard-library TCP probe on the SMTP port paired with a proxy-free HTTP check against
-``/readyz`` (falling back to ``/api/v1/info``). Built-in helpers for listing, searching, inspecting, waiting on, and
-clearing captured messages use Python's standard library, so no third-party SMTP or HTTP client is required in the base
-package.
+Startup checks open a TCP connection to the SMTP port and send a direct HTTP request to ``/readyz``, falling back to
+``/api/v1/info`` on older images. Built-in helpers list, search, inspect, wait for, and clear messages using Python's
+standard library. You do not need an extra SMTP or HTTP client package.
 
 Installation
 ------------
@@ -20,8 +19,8 @@ Installation
 Usage Example
 -------------
 
-Enable the plugin in ``conftest.py`` and inject ``mailpit_inbox`` (function-scoped, cleared before and after each test)
-or ``mailpit_service`` (session-scoped):
+Enable the plugin in ``conftest.py``. Inject ``mailpit_inbox`` for a function-scoped inbox that clears before and after
+each test, or inject ``mailpit_service`` for session scope:
 
 .. code-block:: python
 
@@ -79,26 +78,32 @@ With ``litestar-email``:
 Available Fixtures
 ------------------
 
-* ``mailpit_image``: Container image (default ``axllent/mailpit:latest``, env ``MAILPIT_IMAGE``).
-* ``mailpit_smtp_port``: Optional pinned host TCP port for SMTP (env ``MAILPIT_SMTP_PORT``).
-* ``mailpit_http_port``: Optional pinned host TCP port for HTTP UI/API (env ``MAILPIT_HTTP_PORT``).
-* ``mailpit_service``: Session-scoped :class:`~pytest_databases.docker.mailpit.MailpitService` exposing ``host``,
-  ``port`` / ``smtp_port``, ``http_port``, ``smtp_url``, ``web_url``, ``api_url``, ``connection_config``, and REST API
-  helpers (``info``, ``list_messages``, ``search_messages``, ``get_message``, ``get_message_headers``,
-  ``get_message_raw``, ``delete_messages``, ``clear``, ``wait_for_messages``).
-* ``mailpit_inbox``: Function-scoped handle to ``mailpit_service`` that clears all captured messages before and after
-  each test.
-* ``xdist_mailpit_isolation_level``: ``"server"`` (default) gives each ``pytest-xdist`` worker its own transient
-  container (``mailpit_<worker>``) so inbox clearing never removes another worker's emails; ``"database"`` shares a
-  single container across workers.
+* ``mailpit_image``: Container image (default: ``"axllent/mailpit:latest"``, env ``MAILPIT_IMAGE``).
+* ``mailpit_smtp_port``: Optional pinned host TCP port for SMTP (env ``MAILPIT_SMTP_PORT``). Ignored under xdist
+  ``"server"`` isolation.
+* ``mailpit_http_port``: Optional pinned host TCP port for HTTP UI and API (env ``MAILPIT_HTTP_PORT``). Ignored under
+  xdist ``"server"`` isolation.
+* ``mailpit_service``: Session-scoped :class:`~pytest_databases.docker.mailpit.MailpitService` with connection fields,
+  URLs, and REST helpers:
+
+  * Connection fields: ``host``, ``port`` (aliased as ``smtp_port``), ``http_port``, ``container``, and
+    ``connection_config``.
+  * URLs: ``smtp_url``, ``web_url``, and ``api_url``.
+  * REST helpers: ``info``, ``list_messages``, ``search_messages``, ``get_message``, ``get_message_headers``,
+    ``get_message_raw``, ``delete_messages``, ``clear``, and ``wait_for_messages``.
+
+* ``mailpit_inbox``: Function-scoped handle to ``mailpit_service`` that clears captured messages before and after each
+  test.
+* ``xdist_mailpit_isolation_level``: Defaults to ``"server"`` so each ``pytest-xdist`` worker gets its own transient
+  ``mailpit_<worker>`` container. Use ``"database"`` to share one container across workers.
 
 Parallel Testing (xdist)
 ------------------------
 
-Mailpit stores captured emails in a single global inbox, so ``xdist_mailpit_isolation_level`` defaults to ``"server"``.
-Under ``pytest -n auto``, every worker receives an isolated ``mailpit_<worker>`` container with dynamic host ports so
-``mailpit_inbox`` and ``mailpit_service.clear()`` are safe across parallel workers. Override the fixture to
-``"database"`` to share one container across workers:
+Mailpit keeps captured emails in one global inbox, so ``xdist_mailpit_isolation_level`` defaults to ``"server"``. Under
+``pytest -n auto``, each worker gets its own ``mailpit_<worker>`` container with dynamic host ports. Clearing messages
+with ``mailpit_inbox`` or ``mailpit_service.clear()`` never removes another worker's mail. Override the fixture to
+``"database"`` to share one container:
 
 .. code-block:: python
 

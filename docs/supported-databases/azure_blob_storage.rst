@@ -1,12 +1,12 @@
 Azure Blob Storage
 ==================
 
-Integration with `Azure Blob Storage <https://azure.microsoft.com/en-us/products/storage/blobs>`_ using the `Azurite <https://github.com/Azure/Azurite>`_ emulator image.
+Container fixtures for `Azure Blob Storage <https://azure.microsoft.com/en-us/products/storage/blobs>`_ using the `Azurite <https://github.com/Azure/Azurite>`_ emulator image.
 
 Installation
 ------------
 
-The Azure Blob Storage service fixture initializes the default container using Python stdlib HTTP requests signed with ``SharedKey`` HMAC-SHA256 authentication, so no Azure SDK dependency or CLI sidecar container is required to start the service:
+The fixture creates the default container with a ``SharedKey`` HMAC-SHA256 HTTP request from the standard library. You do not need the Azure SDK or a CLI sidecar container:
 
 .. code-block:: bash
 
@@ -33,22 +33,26 @@ Usage Example
         ) as container_client:
             assert container_client.exists()
 
-``azure_blob_service`` creates the ``azure_blob_default_container_name`` container before the fixture yields.
-Calling ``create_container()`` for that name raises ``ResourceExistsError``; check ``exists()`` instead, or create
-containers under a different name.
+``azure_blob_service`` creates ``azure_blob_default_container_name`` before yielding. Calling ``create_container()`` with
+that name raises ``ResourceExistsError``. Call ``exists()`` instead, or pick a different container name.
 
 Available Fixtures
 ------------------
 
-* ``azurite_in_memory``: Whether to use in-memory storage for Azurite (default: ``True``).
-* ``azure_blob_image``: Container image for Azurite (default: ``mcr.microsoft.com/azure-storage/azurite``, env: ``AZURE_BLOB_IMAGE``).
-* ``azure_blob_startup_timeout``: Startup timeout in seconds for the Azurite container (default: ``60``, env: ``AZURE_BLOB_STARTUP_TIMEOUT``).
-* ``xdist_azure_blob_isolation_level``: Isolation mode under ``pytest-xdist`` (``"database"`` per-worker account and default container, or ``"server"`` per-worker container; default: ``"database"``).
-* ``azure_blob_xdist_isolation_level``: Deprecated alias for ``xdist_azure_blob_isolation_level`` scheduled for removal in ``v1.0.0``.
-* ``azure_blob_service``: A fixture that provides an :class:`~pytest_databases.docker.azure_blob.AzureBlobService` instance.
-* ``azure_blob_default_container_name``: The default container name created on startup (default: ``"pytest-databases"``, env: ``AZURE_BLOB_DEFAULT_CONTAINER_NAME``; suffixed as ``<base>-<worker>`` under ``pytest-xdist`` ``"database"`` isolation).
-* ``azure_blob_container_client``: Deprecated fixture that provides a synchronous ``ContainerClient``.
-* ``azure_blob_async_container_client``: Deprecated fixture that provides an asynchronous ``ContainerClient``.
+* ``azurite_in_memory``: Run Azurite with in-memory storage (default ``True``).
+* ``azure_blob_image``: Container image for Azurite (default ``mcr.microsoft.com/azure-storage/azurite``, env ``AZURE_BLOB_IMAGE``).
+* ``azure_blob_port``: Optional pinned host TCP port for port ``10000`` (default ``None``, env ``AZURE_BLOB_PORT``).
+* ``azure_blob_startup_timeout``: Startup timeout in seconds (default ``60``, env ``AZURE_BLOB_STARTUP_TIMEOUT``).
+* ``azure_blob_tmpfs``: Optional container tmpfs mount mapping (default ``None``).
+* ``azure_blob_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``AZURE_BLOB_MEM_LIMIT``).
+* ``azure_blob_env``: Optional extra container environment variables (default ``None``).
+* ``azure_blob_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env ``AZURE_BLOB_PLATFORM``).
+* ``xdist_azure_blob_isolation_level``: Worker isolation mode: ``"database"`` (default, per-worker account and default container) or ``"server"`` (per-worker container).
+* ``azure_blob_xdist_isolation_level``: Deprecated alias for ``xdist_azure_blob_isolation_level``. Removal in ``v1.0.0``.
+* ``azure_blob_service``: Yields an :class:`~pytest_databases.docker.azure_blob.AzureBlobService` instance.
+* ``azure_blob_default_container_name``: Default container created on startup (default ``"pytest-databases"``, env ``AZURE_BLOB_DEFAULT_CONTAINER_NAME``). Under xdist ``"database"`` isolation, ``-<worker>`` is appended.
+* ``azure_blob_container_client``: Deprecated synchronous ``ContainerClient`` fixture. Use ``azure_blob_service`` instead. Removal in ``v1.0.0``.
+* ``azure_blob_async_container_client``: Deprecated asynchronous ``ContainerClient`` fixture. Use ``azure_blob_service`` instead. Removal in ``v1.0.0``.
 
 Service API
 -----------

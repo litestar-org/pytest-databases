@@ -1,23 +1,21 @@
 Dolt
 ====
 
-Integration with `Dolt <https://www.dolthub.com/>`_
+Container fixtures for `Dolt <https://www.dolthub.com/>`_.
 
-Dolt is a MySQL-compatible database that provides Git-like versioning for your data.
+Dolt is a MySQL-compatible database with Git-style versioning for tables and data.
 
 Installation
 ------------
 
-The fixture provides a running Dolt SQL service and validates availability with the container's bundled tools. Since
-Dolt is MySQL-compatible, use the service attributes with the MySQL client, ORM, or application configuration you
-normally use.
+The fixture starts Dolt and checks readiness with the container's bundled tools. Connect
+using whichever MySQL client or ORM your app uses.
 
 Usage Example
 -------------
 
 .. code-block:: python
 
-    import pytest
     import mysql.connector
     from pytest_databases.docker.dolt import DoltService
 
@@ -38,18 +36,25 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``dolt_service``: A fixture that provides a Dolt service (latest).
-* ``dolt_user``: The application user configured in the container.
-* ``dolt_password``: The application user password configured in the container.
-* ``dolt_root_password``: The root password configured in the container.
-* ``dolt_database``: The initial database configured in the container.
+* ``dolt_service``: Yields a :class:`~pytest_databases.docker.dolt.DoltService` container.
+* ``dolt_image``: Container image (default ``"dolthub/dolt-sql-server:latest"``).
+* ``dolt_platform``: Optional target platform override (default ``None`` for native multi-arch).
+* ``dolt_user``: Application user (default ``"app"``, env ``DOLT_USER``).
+* ``dolt_password``: Application user password (default ``"super-secret"``, env ``DOLT_PASSWORD``).
+* ``dolt_root_password``: Root password (default ``"super-secret"``, env ``DOLT_ROOT_PASSWORD``).
+* ``dolt_database``: Value passed as ``DOLT_DATABASE`` at container startup (default ``"db"``, env ``DOLT_DATABASE``). ``DoltService.db`` uses ``pytest_databases`` (or ``pytest_databases_<worker>`` under xdist ``"database"`` isolation).
 
 Isolation Level
 ---------------
 
-By default, the ``dolt_service`` fixture uses ``database`` isolation, where each worker gets its own database on a shared server. You can change this to ``server`` isolation by overriding the ``xdist_dolt_isolation_level`` fixture.
+By default, ``dolt_service`` uses ``"database"`` isolation so workers share one server
+with separate databases. Override ``xdist_dolt_isolation_level`` to return ``"server"``
+for one container per worker:
 
 .. code-block:: python
+
+    import pytest
+
 
     @pytest.fixture(scope="session")
     def xdist_dolt_isolation_level():

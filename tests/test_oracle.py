@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import importlib
+import inspect
 import io
 import tarfile
 import tempfile
@@ -47,10 +48,17 @@ from pytest_databases.docker.oracle import (
     oracle_adb_image,
     oracle_adb_service,
     oracle_adb_startup_timeout,
+    oracle_command,
+    oracle_env,
+    oracle_init_sql,
+    oracle_mem_limit,
+    oracle_platform,
     oracle_port,
     oracle_service,
+    oracle_shm_size,
     oracle_startup_connection,
     oracle_startup_timeout,
+    oracle_tmpfs,
     parse_tnsnames,
     provide_oracle_adb_service,
     provide_oracle_service,
@@ -61,7 +69,7 @@ from pytest_databases.types import ServiceContainer
 from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from pathlib import Path
 
     from pytest import MonkeyPatch, Pytester
@@ -1220,6 +1228,13 @@ def test_oracle_service_fixtures_forward_startup_timeout(
             oracle_startup_timeout=timeout_override,
             oracle_26ai_port=None,
             oracle_processes=None,
+            oracle_shm_size=None,
+            oracle_mem_limit=None,
+            oracle_tmpfs=None,
+            oracle_env=None,
+            oracle_command=None,
+            oracle_platform=None,
+            oracle_init_sql=None,
         )
         next(gen)
         with pytest.raises(StopIteration):
@@ -1236,6 +1251,13 @@ def test_oracle_service_fixtures_forward_startup_timeout(
             oracle_startup_timeout=timeout_override,
             oracle_18c_port=None,
             oracle_processes=None,
+            oracle_shm_size=None,
+            oracle_mem_limit=None,
+            oracle_tmpfs=None,
+            oracle_env=None,
+            oracle_command=None,
+            oracle_platform=None,
+            oracle_init_sql=None,
         )
         next(gen)
         with pytest.raises(StopIteration):
@@ -1259,6 +1281,12 @@ def test_oracle_service_fixtures_forward_startup_timeout(
                 oracle_adb_filesystemio_options="NONE",
                 oracle_adb_startup_timeout=timeout_override,
                 oracle_adb_port=None,
+                oracle_shm_size=None,
+                oracle_mem_limit=None,
+                oracle_tmpfs=None,
+                oracle_env=None,
+                oracle_platform=None,
+                oracle_init_sql=None,
             )
             next(adb_gen)
             with pytest.raises(StopIteration):
@@ -1333,6 +1361,10 @@ def test_oracle_all_fixtures_inprocess(pytester: Pytester, monkeypatch: MonkeyPa
         "ORACLE_USER",
         "ORACLE_PASSWORD",
         "ORACLE_SYSTEM_PASSWORD",
+        "ORACLE_SHM_SIZE",
+        "ORACLE_MEM_LIMIT",
+        "ORACLE_COMMAND",
+        "ORACLE_PLATFORM",
     ):
         monkeypatch.delenv(var, raising=False)
     pytester.makepyfile("""
@@ -1385,6 +1417,13 @@ def test_oracle_all_fixtures_inprocess(pytester: Pytester, monkeypatch: MonkeyPa
             assert request.getfixturevalue("oracle_26ai_port") is None
             assert request.getfixturevalue("oracle_18c_port") is None
             assert request.getfixturevalue("oracle_adb_port") is None
+            assert request.getfixturevalue("oracle_shm_size") is None
+            assert request.getfixturevalue("oracle_mem_limit") is None
+            assert request.getfixturevalue("oracle_tmpfs") is None
+            assert request.getfixturevalue("oracle_env") is None
+            assert request.getfixturevalue("oracle_command") is None
+            assert request.getfixturevalue("oracle_platform") is None
+            assert request.getfixturevalue("oracle_init_sql") is None
             assert request.getfixturevalue("oracle_26ai_service") is mock_ora
             assert request.getfixturevalue("oracle_23ai_service") is mock_ora
             assert request.getfixturevalue("oracle_18c_service") is mock_ora
@@ -1574,6 +1613,13 @@ def test_oracle_26ai_fixtures_and_23ai_deprecation_shims(monkeypatch: pytest.Mon
         oracle_startup_timeout=180,
         oracle_26ai_port=12521,
         oracle_processes=None,
+        oracle_shm_size=None,
+        oracle_mem_limit=None,
+        oracle_tmpfs=None,
+        oracle_env=None,
+        oracle_command=None,
+        oracle_platform=None,
+        oracle_init_sql=None,
     )
     assert next(gen) is sentinel
     with pytest.raises(StopIteration):
@@ -2354,3 +2400,192 @@ def test_oracle_propagates_session_lock_dir(tmp_path: Path) -> None:
     assert (
         len([name for name in adb_files if name.startswith("pytest-databases-init-") and name.endswith(".lock")]) == 1
     )
+
+
+@pytest.mark.parametrize(
+    ("fixture_fn", "env_var", "env_value", "expected"),
+    [
+        (oracle_shm_size, "ORACLE_SHM_SIZE", None, None),
+        (oracle_shm_size, "ORACLE_SHM_SIZE", " 1g ", "1g"),
+        (oracle_mem_limit, "ORACLE_MEM_LIMIT", None, None),
+        (oracle_mem_limit, "ORACLE_MEM_LIMIT", " 4g ", "4g"),
+        (oracle_platform, "ORACLE_PLATFORM", None, None),
+        (oracle_platform, "ORACLE_PLATFORM", " linux/amd64 ", "linux/amd64"),
+        (oracle_command, "ORACLE_COMMAND", None, None),
+        (oracle_command, "ORACLE_COMMAND", "   ", None),
+        (
+            oracle_command,
+            "ORACLE_COMMAND",
+            'container-entrypoint --flag "val"',
+            ["container-entrypoint", "--flag", "val"],
+        ),
+    ],
+)
+def test_oracle_tuning_env_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_fn: object,
+    env_var: str,
+    env_value: str | None,
+    expected: object,
+) -> None:
+    """Verify Oracle tuning fixtures parse environment variables and return None when unset or blank."""
+    if env_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, env_value)
+    assert unwrap_fixture(fixture_fn)() == expected
+
+
+@pytest.mark.parametrize(
+    ("service_fixture", "expected_name"),
+    [
+        ("oracle_26ai_service", "oracle26ai"),
+        ("oracle_18c_service", "oracle18c"),
+        ("oracle_adb_service", "oracle_adb"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("command_value", "expected_command"),
+    [
+        (("custom-entrypoint", "--fast"), ["custom-entrypoint", "--fast"]),
+        ("custom-entrypoint", "custom-entrypoint"),
+        (None, None),
+    ],
+)
+def test_oracle_tuning_fixtures_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    service_fixture: str,
+    expected_name: str,
+    command_value: str | Sequence[str] | None,
+    expected_command: str | list[str] | None,
+) -> None:
+    """Verify Oracle service fixtures forward tuning, platform, env, and init_sql while ADB excludes oracle_command."""
+    monkeypatch.setattr(oracle, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(oracle, "tcp_port_open", lambda _h, _p: True)
+
+    assert unwrap_fixture(oracle_tmpfs)() is None
+    assert unwrap_fixture(oracle_env)() is None
+    assert unwrap_fixture(oracle_init_sql)() is None
+
+    mock_container = MagicMock()
+    mock_container.id = "oracid_tuning_1"
+    mock_container.ports = {
+        "1521/tcp": [{"HostPort": "41521"}],
+        "1522/tcp": [{"HostPort": "41522"}],
+        "8443/tcp": [{"HostPort": "48443"}],
+        "27017/tcp": [{"HostPort": "47017"}],
+    }
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker = MagicMock()
+    mock_docker.temp_dir = tmp_path
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=41521,
+        container=mock_container,
+    )
+
+    tmpfs_override = {"/u01/app/oracle/tmp": "size=64m"}
+    env_override: Mapping[str, str] = {"ORACLE_CHARACTERSET": "AL32UTF8"}
+    init_sql_override = ("SELECT 1 FROM dual;",)
+
+    if service_fixture == "oracle_26ai_service":
+        gen = unwrap_fixture(oracle_26ai_service)(
+            docker_service=mock_docker,
+            xdist_oracle_isolation_level="database",
+            oracle_26ai_image="gvenzl/oracle-free:23-slim-faststart",
+            oracle_26ai_service_name="FREEPDB1",
+            oracle_user="app",
+            oracle_password="secret",
+            oracle_system_password="sys-secret",
+            oracle_startup_timeout=240,
+            oracle_26ai_port=12521,
+            oracle_processes=None,
+            oracle_shm_size="1g",
+            oracle_mem_limit="4g",
+            oracle_tmpfs=tmpfs_override,
+            oracle_env=env_override,
+            oracle_command=command_value,
+            oracle_platform="linux/amd64",
+            oracle_init_sql=init_sql_override,
+        )
+    elif service_fixture == "oracle_18c_service":
+        gen = unwrap_fixture(oracle_18c_service)(
+            docker_service=mock_docker,
+            xdist_oracle_isolation_level="database",
+            oracle_18c_image="gvenzl/oracle-xe:18-slim-faststart",
+            oracle_18c_service_name="xepdb1",
+            oracle_user="app",
+            oracle_password="secret",
+            oracle_system_password="sys-secret",
+            oracle_startup_timeout=240,
+            oracle_18c_port=11521,
+            oracle_processes=None,
+            oracle_shm_size="1g",
+            oracle_mem_limit="4g",
+            oracle_tmpfs=tmpfs_override,
+            oracle_env=env_override,
+            oracle_command=command_value,
+            oracle_platform="linux/amd64",
+            oracle_init_sql=init_sql_override,
+        )
+    else:
+        assert "oracle_command" not in inspect.signature(unwrap_fixture(oracle_adb_service)).parameters
+        with patch("pytest_databases.docker.oracle.extract_adb_wallet", return_value=tmp_path):
+            gen = unwrap_fixture(oracle_adb_service)(
+                docker_service=mock_docker,
+                xdist_oracle_isolation_level="database",
+                oracle_adb_image=DEFAULT_ORACLE_ADB_IMAGE,
+                oracle_adb_workload_type="ATP",
+                oracle_adb_hostname="adb-free.local",
+                oracle_adb_tz="UTC",
+                oracle_user="app",
+                oracle_adb_password=DEFAULT_ORACLE_ADB_PASSWORD,
+                oracle_adb_admin_password=DEFAULT_ORACLE_ADB_PASSWORD,
+                oracle_adb_wallet_password=DEFAULT_ORACLE_ADB_PASSWORD,
+                oracle_adb_wallet_dir=tmp_path,
+                oracle_adb_volumes=None,
+                oracle_adb_devices=None,
+                oracle_adb_filesystemio_options="NONE",
+                oracle_adb_startup_timeout=500,
+                oracle_adb_port=13521,
+                oracle_shm_size="1g",
+                oracle_mem_limit="4g",
+                oracle_tmpfs=tmpfs_override,
+                oracle_env=env_override,
+                oracle_platform="linux/amd64",
+                oracle_init_sql=init_sql_override,
+            )
+            service = next(gen)
+            assert isinstance(service, OracleADBService)
+            with pytest.raises(StopIteration):
+                next(gen)
+            adb_kwargs = mock_docker.run.call_args.kwargs
+            assert adb_kwargs["name"] == expected_name
+            assert adb_kwargs["host_port"] == 13521
+            assert adb_kwargs["shm_size"] == "1g"
+            assert adb_kwargs["mem_limit"] == "4g"
+            assert adb_kwargs["tmpfs"] == tmpfs_override
+            assert adb_kwargs["platform"] == "linux/amd64"
+            assert type(adb_kwargs["env"]) is dict
+            assert adb_kwargs["env"]["ORACLE_CHARACTERSET"] == "AL32UTF8"
+            assert adb_kwargs["entrypoint"] == ["/bin/bash", "-c"]
+            assert "filesystemio_options" in adb_kwargs["command"][0]
+            assert any("SELECT 1 FROM dual;" in call.args[0][2] for call in mock_container.exec_run.call_args_list)
+            return
+
+    service = next(gen)
+    assert isinstance(service, OracleService)
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    run_kwargs = mock_docker.run.call_args.kwargs
+    assert run_kwargs["name"] == expected_name
+    assert run_kwargs["shm_size"] == "1g"
+    assert run_kwargs["mem_limit"] == "4g"
+    assert run_kwargs["tmpfs"] == tmpfs_override
+    assert run_kwargs["command"] == expected_command
+    assert run_kwargs["platform"] == "linux/amd64"
+    assert type(run_kwargs["env"]) is dict
+    assert run_kwargs["env"]["ORACLE_CHARACTERSET"] == "AL32UTF8"
+    assert any("SELECT 1 FROM dual;" in call.args[0][2] for call in mock_container.exec_run.call_args_list)

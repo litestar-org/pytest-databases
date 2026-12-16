@@ -17,7 +17,7 @@ Ready-made database, cache, broker, storage, and cloud emulator fixtures for pyt
 
 </div>
 
-`pytest-databases` manages ephemeral database and emulator containers on **Docker** or **Podman** (plus local **Embedded PostgreSQL**, **SQLite**, and **DuckDB** with no container runtime). Service fixtures are clientless — no database driver is required in the base package — and return typed connection handles you pass straight to your own driver or ORM.
+`pytest-databases` manages ephemeral database and emulator containers on **Docker** or **Podman** (plus local **Embedded PostgreSQL**, **SQLite**, and **DuckDB** with no container runtime). Service fixtures are clientless, so the base package requires no database driver. Each fixture returns a typed handle that you pass to your own driver or ORM.
 
 ## Installation
 
@@ -73,7 +73,7 @@ def test_select_one(postgres_service: PostgresService) -> None:
 
 ## Parallel Tests & Runtimes
 
-- **`pytest-xdist` isolation**: By default, workers share one container and receive isolated databases, schemas, buckets, or prefixes. Override `xdist_<backend>_isolation_level` to `"server"` for per-worker containers, or `"template"` on PostgreSQL to clone a schema template per worker.
+- **`pytest-xdist` isolation**: By default, workers share one container and receive isolated databases, schemas, buckets, or prefixes. Override `xdist_<backend>_isolation_level` to `"server"` for per-worker containers, or `"template"` on PostgreSQL to clone a template database per worker.
 - **Docker & Podman**: Auto-detected with Docker preferred when both are available. Switch explicitly with `pytest --container-runtime=podman` or `PYTEST_DATABASES_CONTAINER_RUNTIME=podman`.
 - **Keep containers warm locally**: Run `pytest --keep-containers` (or set `PYTEST_DATABASES_KEEP_CONTAINERS=1`) to reuse containers across local test runs.
 - **PostgreSQL Docker vs. Embedded**: Target `postgres_any_service` and switch between Docker and Embedded PostgreSQL with `pytest --postgres-backend=embedded`.
@@ -84,13 +84,13 @@ See the [Configuration Guide](https://litestar-org.github.io/pytest-databases/la
 
 | Category | Providers |
 | --- | --- |
-| **Relational SQL** | PostgreSQL (11–19, pgvector, ParadeDB, AlloyDB Omni, Embedded, Logical Replication, PgBouncer), SQLite (Embedded), MySQL, MariaDB, Dolt, Doltgres, Oracle (18c XE, 26ai Free, ADB-Free), SQL Server, IBM Db2, SAP ASE (Sybase), SAP SQL Anywhere |
-| **Distributed & Analytical** | CockroachDB, YugabyteDB, Google Cloud Spanner, Google BigQuery, Snowflake (Embucket), Teradata Vantage, GizmoSQL (Arrow Flight SQL), Hardcharger (DuckDB), DuckDB (Embedded) |
+| **Relational SQL** | PostgreSQL (11-19, pgvector, ParadeDB, AlloyDB Omni, Embedded, Logical and Streaming Replication, PgBouncer), SQLite (Embedded), MySQL (8.4 LTS, 26.10, Streaming Replication), MariaDB (11.4 LTS, 13.1), Dolt, Doltgres, Oracle (18c XE, 26ai Free, ADB-Free), SQL Server, IBM Db2 (12.1.6.0), SAP ASE (Sybase), SAP SQL Anywhere |
+| **Distributed & Analytical** | CockroachDB, YugabyteDB, Spanner, Google BigQuery, Snowflake (Embucket), Teradata Vantage, GizmoSQL (Arrow Flight SQL), Hardcharger (DuckDB), DuckDB (Embedded) |
 | **Document, KV & Search** | MongoDB, Redis, Valkey, Dragonfly, KeyDB, Elasticsearch (7, 8, 9) |
-| **Storage, Messaging & Cloud** | MinIO, RustFS, Azure Blob Storage (Azurite), Redpanda, RabbitMQ, Google Cloud Pub/Sub, LocalStack / MiniStack, Floci (AWS, Azure, GCP, OCI), Cloudflare (KV, R2, D1), Mailpit (SMTP) |
+| **Storage, Messaging & Cloud** | MinIO, RustFS, Azure Blob Storage (Azurite), Redpanda, RabbitMQ, Google Cloud Pub/Sub, LocalStack / MiniStack, Floci (AWS, Azure, Google Cloud, OCI), Cloudflare (KV, R2, D1), MailDotNull (HTTP, SMTP), Mailpit (SMTP) |
 
 Browse fixture names, images, and usage examples in the [Supported Providers Documentation](https://litestar-org.github.io/pytest-databases/latest/supported-databases/index.html).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
