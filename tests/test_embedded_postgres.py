@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
 import socket
 import struct
 import subprocess
@@ -40,11 +41,14 @@ from pytest_databases.embedded.postgres import (
 from pytest_databases.embedded.postgres import (
     PostgresServiceProtocol as EmbeddedPostgresProtocolExport,
 )
+from pytest_databases.helpers import simple_string_hash
 from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    import filelock
 
     from pytest_databases.types import PostgresXdistIsolationLevel
 
@@ -1256,6 +1260,345 @@ def test_postgres_any_service_forwards_cross_backend_template_fixtures(pytester:
     result.assert_outcomes(passed=1)
 
 
+@pytest.mark.parametrize(
+    ("options_expr", "override_name_fixture", "expected_name", "expected_setup", "expected_sources"),
+    [
+        pytest.param(
+            'PostgresTemplateOptions(name="direct_tpl", setup=["CREATE TABLE t (id int)"], fingerprint_sources=("v2",))',
+            False,
+            "direct_tpl",
+            ["CREATE TABLE t (id int)"],
+            ("v2",),
+            id="direct-options-override",
+        ),
+        pytest.param(
+            "None",
+            True,
+            "fallback_tpl",
+            None,
+            (),
+            id="non-protocol-none",
+        ),
+        pytest.param(
+            'SimpleNamespace(name="ignored")',
+            True,
+            "fallback_tpl",
+            None,
+            (),
+            id="non-protocol-partial",
+        ),
+    ],
+)
+def test_postgres_any_service_honors_direct_postgres_template_options_override(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    options_expr: str,
+    override_name_fixture: bool,
+    expected_name: str,
+    expected_setup: list[str] | None,
+    expected_sources: tuple[str, ...],
+) -> None:
+    """Verify direct postgres_template_options overrides and non-protocol fallbacks under --postgres-backend=embedded."""
+    monkeypatch.delenv("PYTEST_DATABASES_POSTGRES_BACKEND", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    extra_name_fixture = (
+        '@pytest.fixture(scope="session")\n    def postgres_template_name() -> str:\n        return "fallback_tpl"\n'
+        if override_name_fixture
+        else ""
+    )
+    pytester.makepyfile(f"""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import pytest
+    import pytest_databases.embedded.postgres as ep_mod
+    from pytest_databases.docker.postgres import PostgresTemplateOptions
+    from pytest_databases.embedded.postgres import EmbeddedPostgresService, PostgresBinaries
+
+    pytest_plugins = ["pytest_databases.docker.postgres"]
+
+    captured_prep = []
+
+    @pytest.fixture(scope="session")
+    def postgres_template_options():
+        return {options_expr}
+
+    {extra_name_fixture}
+
+    @pytest.fixture(autouse=True, scope="session")
+    def mock_emb(tmp_path_factory):
+        d = tmp_path_factory.mktemp("emb_direct")
+        bins = PostgresBinaries(initdb=d / "initdb", postgres=d / "postgres")
+        orig_res = ep_mod.resolve_postgres_binaries
+        orig_prov = ep_mod.provide_embedded_postgres_service
+        orig_prep = ep_mod._prepare_database
+
+        @contextmanager
+        def fake_prov(**kwargs):
+            yield EmbeddedPostgresService(
+                host="127.0.0.1",
+                port=55434,
+                user=kwargs["user"],
+                database=kwargs["database"],
+                data_dir=d,
+                binaries=bins,
+            )
+
+        def fake_prep(admin, **kwargs):
+            captured_prep.append(kwargs)
+            return admin
+
+        ep_mod.resolve_postgres_binaries = lambda *a, **kw: bins
+        ep_mod.provide_embedded_postgres_service = fake_prov
+        ep_mod._prepare_database = fake_prep
+        yield
+        ep_mod.resolve_postgres_binaries = orig_res
+        ep_mod.provide_embedded_postgres_service = orig_prov
+        ep_mod._prepare_database = orig_prep
+
+    def test_direct_override(postgres_any_service):
+        assert isinstance(postgres_any_service, EmbeddedPostgresService)
+        assert len(captured_prep) == 1
+        assert captured_prep[0]["template_name"] == {expected_name!r}
+        assert captured_prep[0]["template_setup"] == {expected_setup!r}
+        assert captured_prep[0]["fingerprint_sources"] == {expected_sources!r}
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("plugins", "use_fixture"),
+    [
+        pytest.param(
+            ["pytest_databases.embedded.postgres", "pytest_databases.docker.postgres"],
+            True,
+            id="postgres-any-service",
+        ),
+        pytest.param(
+            ["pytest_databases.docker.postgres"],
+            False,
+            id="session-helper",
+        ),
+    ],
+)
+def test_postgres_any_service_embedded_fallback_is_lazy(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    plugins: list[str],
+    use_fixture: bool,
+) -> None:
+    """Verify secondary postgres_* fixtures are never evaluated when primary embedded_* fixtures are registered."""
+    monkeypatch.delenv("PYTEST_DATABASES_POSTGRES_BACKEND", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    pytester.makepyfile(f"""
+    from contextlib import contextmanager
+    import pytest
+    import pytest_databases.embedded.postgres as ep_mod
+    from pytest_databases.embedded.postgres import (
+        EmbeddedPostgresService,
+        PostgresBinaries,
+        provide_default_embedded_postgres_session,
+    )
+
+    pytest_plugins = {plugins!r}
+
+    captured_prep = []
+    captured_users = []
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_user() -> str:
+        return "emb_user"
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_database() -> str:
+        return "emb_db"
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_template_name() -> str:
+        return "emb_tpl"
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_template_setup() -> list[str]:
+        return ["SELECT 1"]
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_template_fingerprint_sources() -> tuple[str, ...]:
+        return ("emb_v1",)
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_template_lock_dir() -> None:
+        return None
+
+    @pytest.fixture(scope="session")
+    def postgres_user() -> str:
+        pytest.fail("postgres_user must not be evaluated when embedded_postgres_user is registered")
+
+    @pytest.fixture(scope="session")
+    def postgres_database() -> str:
+        pytest.fail("postgres_database must not be evaluated when embedded_postgres_database is registered")
+
+    @pytest.fixture(scope="session")
+    def postgres_template_options():
+        pytest.fail("postgres_template_options must not be evaluated when all embedded template fixtures exist")
+
+    @pytest.fixture(scope="session")
+    def postgres_template_setup():
+        pytest.fail("postgres_template_setup must not be evaluated when embedded_postgres_template_setup exists")
+
+    @pytest.fixture(scope="session")
+    def docker_service():
+        pytest.fail("docker_service must not be evaluated when --postgres-backend=embedded")
+
+    @pytest.fixture(autouse=True, scope="session")
+    def mock_emb(tmp_path_factory):
+        d = tmp_path_factory.mktemp("emb_lazy")
+        bins = PostgresBinaries(initdb=d / "initdb", postgres=d / "postgres")
+        orig_res = ep_mod.resolve_postgres_binaries
+        orig_prov = ep_mod.provide_embedded_postgres_service
+        orig_prep = ep_mod._prepare_database
+
+        @contextmanager
+        def fake_prov(**kwargs):
+            captured_users.append(kwargs["user"])
+            yield EmbeddedPostgresService(
+                host="127.0.0.1",
+                port=55435,
+                user=kwargs["user"],
+                database=kwargs["database"],
+                data_dir=d,
+                binaries=bins,
+            )
+
+        def fake_prep(admin, **kwargs):
+            captured_prep.append(kwargs)
+            return admin
+
+        ep_mod.resolve_postgres_binaries = lambda *a, **kw: bins
+        ep_mod.provide_embedded_postgres_service = fake_prov
+        ep_mod._prepare_database = fake_prep
+        yield
+        ep_mod.resolve_postgres_binaries = orig_res
+        ep_mod.provide_embedded_postgres_service = orig_prov
+        ep_mod._prepare_database = orig_prep
+
+    def test_lazy(request, tmp_path_factory):
+        if {use_fixture!r}:
+            svc = request.getfixturevalue("postgres_any_service")
+            assert isinstance(svc, EmbeddedPostgresService)
+        else:
+            with provide_default_embedded_postgres_session(request, tmp_path_factory) as svc:
+                assert isinstance(svc, EmbeddedPostgresService)
+        assert captured_users == ["emb_user"]
+        assert len(captured_prep) == 1
+        assert captured_prep[0]["db_name"] == "emb_db"
+        assert captured_prep[0]["template_name"] == "emb_tpl"
+        assert captured_prep[0]["template_setup"] == ["SELECT 1"]
+        assert captured_prep[0]["fingerprint_sources"] == ("emb_v1",)
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("plugins", "use_embedded_overrides", "expected_name", "expected_setup", "expected_lock_timeout"),
+    [
+        pytest.param(
+            ["pytest_databases.embedded.postgres"],
+            True,
+            "emb_to_doc_tpl",
+            ["CREATE TABLE forwarded (id int)"],
+            180.0,
+            id="embedded-template-fixtures-forwarded",
+        ),
+        pytest.param(
+            ["pytest_databases.docker.postgres"],
+            False,
+            "lock_tpl",
+            ["SELECT 1"],
+            45.0,
+            id="docker-template-options-preserves-lock-timeout",
+        ),
+    ],
+)
+def test_postgres_any_service_docker_fallback_forwards_embedded_template_fixtures(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    plugins: list[str],
+    use_embedded_overrides: bool,
+    expected_name: str,
+    expected_setup: list[str],
+    expected_lock_timeout: float,
+) -> None:
+    """Verify Docker fallback forwards embedded_postgres_template_* fixtures and preserves lock_timeout."""
+    monkeypatch.delenv("PYTEST_DATABASES_POSTGRES_BACKEND", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    override_block = (
+        """
+    @pytest.fixture(scope="session")
+    def embedded_postgres_template_name() -> str:
+        return "emb_to_doc_tpl"
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_template_setup() -> list[str]:
+        return ["CREATE TABLE forwarded (id int)"]
+        """
+        if use_embedded_overrides
+        else """
+    @pytest.fixture(scope="session")
+    def postgres_template_options() -> PostgresTemplateOptions:
+        return PostgresTemplateOptions(name="lock_tpl", setup=["SELECT 1"], lock_timeout=45.0)
+        """
+    )
+    pytester.makepyfile(f"""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    import pytest
+    import pytest_databases.docker.postgres as dp_mod
+    from pytest_databases.docker.postgres import PostgresService, PostgresTemplateOptions
+
+    pytest_plugins = {plugins!r}
+
+    captured_kwargs = []
+
+    {override_block}
+
+    @pytest.fixture(scope="session")
+    def docker_service():
+        return MagicMock()
+
+    @pytest.fixture(autouse=True, scope="session")
+    def mock_doc():
+        orig_doc = dp_mod.provide_postgres_service
+
+        @contextmanager
+        def fake_doc(*args, **kwargs):
+            captured_kwargs.append(kwargs)
+            yield PostgresService(
+                host="127.0.0.1",
+                port=5432,
+                container=MagicMock(),
+                database=kwargs.get("database", "pytest_databases"),
+                user=kwargs.get("user", "postgres"),
+                password=kwargs.get("password", "super-secret"),
+            )
+
+        dp_mod.provide_postgres_service = fake_doc
+        yield
+        dp_mod.provide_postgres_service = orig_doc
+
+    def test_docker_template(postgres_any_service):
+        assert isinstance(postgres_any_service, PostgresService)
+        assert len(captured_kwargs) == 1
+        tpl = captured_kwargs[0]["template"]
+        assert isinstance(tpl, PostgresTemplateOptions)
+        assert tpl.name == {expected_name!r}
+        assert tpl.setup == {expected_setup!r}
+        assert tpl.lock_timeout == {expected_lock_timeout!r}
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=docker")
+    result.assert_outcomes(passed=1)
+
+
 @requires_binaries
 def test_postgres_any_service_live_embedded_without_docker(pytester: pytest.Pytester) -> None:
     """Verify --postgres-backend=embedded starts real embedded Postgres even with only docker.postgres loaded."""
@@ -1346,3 +1689,338 @@ def test_provide_external_postgres_service_live_scram_and_template(
                 assert (t_code, t_out.strip()) == (0, b"42")
     finally:
         embedded_mod.stop_cluster(binaries, data_dir, proc)
+
+
+@pytest.mark.parametrize(
+    ("locale", "outcomes", "expected_flags", "expected_error", "expect_clean"),
+    [
+        pytest.param(
+            None,
+            [(0, b"")],
+            ["--locale=C.UTF-8"],
+            None,
+            False,
+            id="default-c-utf8-succeeds",
+        ),
+        pytest.param(
+            None,
+            [(1, b'initdb: error: invalid locale name "C.UTF-8"'), (0, b"")],
+            ["--locale=C.UTF-8", "--locale=en_US.UTF-8"],
+            None,
+            True,
+            id="fallback-to-en-us-utf8",
+        ),
+        pytest.param(
+            None,
+            [
+                (1, b'initdb: error: invalid locale name "C.UTF-8"'),
+                (1, b"initdb: error: lc_collate mismatch"),
+                (0, b""),
+            ],
+            ["--locale=C.UTF-8", "--locale=en_US.UTF-8", "--no-locale"],
+            None,
+            True,
+            id="fallback-to-no-locale",
+        ),
+        pytest.param(
+            None,
+            [(1, b"initdb boom")],
+            ["--locale=C.UTF-8"],
+            (RuntimeError, "initdb boom"),
+            False,
+            id="non-locale-error-fails-fast",
+        ),
+        pytest.param(
+            "fr_FR.UTF-8",
+            [(0, b"")],
+            ["--locale=fr_FR.UTF-8"],
+            None,
+            False,
+            id="explicit-locale-succeeds",
+        ),
+        pytest.param(
+            "fr_FR.UTF-8",
+            [(1, b'initdb: error: invalid locale name "fr_FR.UTF-8"')],
+            ["--locale=fr_FR.UTF-8"],
+            (RuntimeError, 'invalid locale name "fr_FR.UTF-8"'),
+            False,
+            id="explicit-locale-no-fallback",
+        ),
+        pytest.param(
+            "   ",
+            [],
+            [],
+            (ValueError, "locale must be a non-empty string"),
+            False,
+            id="blank-locale-raises-value-error",
+        ),
+    ],
+)
+def test_init_cluster_locale_fallback_and_explicit_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    locale: str | None,
+    outcomes: list[tuple[int, bytes]],
+    expected_flags: list[str],
+    expected_error: tuple[type[Exception], str] | None,
+    expect_clean: bool,
+) -> None:
+    """Verify init_cluster UTF-8 locale fallback, partial cleanup, fast non-locale failures, and explicit overrides."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres")
+    data_dir = tmp_path / "cluster"
+    recorded_flags: list[str] = []
+    outcome_iter = iter(outcomes)
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        recorded_flags.append(cmd[-1])
+        code, stderr = next(outcome_iter)
+        if code != 0:
+            (data_dir / "partial_dir").mkdir(parents=True, exist_ok=True)
+            (data_dir / "partial_dir" / "leftover.txt").write_text("stale", encoding="utf-8")
+        return SimpleNamespace(returncode=code, stderr=stderr, stdout=b"")
+
+    monkeypatch.setattr(embedded_mod.subprocess, "run", _fake_run)
+
+    if expected_error is not None:
+        exc_type, match = expected_error
+        with pytest.raises(exc_type, match=match):
+            embedded_mod.init_cluster(bins, data_dir, locale=locale)
+        assert recorded_flags == expected_flags
+        if exc_type is RuntimeError:
+            assert (data_dir / "partial_dir").exists() is (not expect_clean)
+        return
+
+    embedded_mod.init_cluster(bins, data_dir, locale=locale)
+    assert recorded_flags == expected_flags
+    assert "fsync = off" in (data_dir / "postgresql.conf").read_text(encoding="utf-8")
+    assert not (data_dir / "partial_dir").exists()
+
+
+@pytest.mark.parametrize("stale_mode", ["unlocked_stale_file", "sigkill_subprocess"])
+def test_shared_cluster_lease_reaps_crashed_worker_and_preserves_live_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_mode: str,
+) -> None:
+    """Verify _SharedCluster OS-level leases keep live clusters running and reap crashed worker leases."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres", pg_ctl=None)
+    stop_calls: list[Path] = []
+    fake_proc = MagicMock(pid=os.getpid())
+    fake_proc.poll.return_value = 0
+
+    monkeypatch.setattr(embedded_mod, "init_cluster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(embedded_mod, "start_cluster", lambda *_a, **_kw: (fake_proc, 55432))
+    monkeypatch.setattr(embedded_mod, "stop_cluster", lambda _b, data_dir, _p: stop_calls.append(data_dir))
+    monkeypatch.setattr(embedded_mod, "run_simple_query", lambda *_a, **_kw: (0, b"1"))
+
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+
+    if stale_mode == "unlocked_stale_file":
+        stale_lease = shared_dir / "embedded_postgres_worker_gw_dead.active"
+        stale_lease.write_text("", encoding="utf-8")
+
+        c0 = embedded_mod._SharedCluster(shared_dir, worker_id="gw0", binaries=bins, user="postgres", port=0)
+        c0_dup = embedded_mod._SharedCluster(shared_dir, worker_id="gw0", binaries=bins, user="postgres", port=0)
+        c1 = embedded_mod._SharedCluster(shared_dir, worker_id="gw1", binaries=bins, user="postgres", port=0)
+
+        with c0:
+            with c0_dup:
+                assert c0._lease_file is not None
+                assert c0_dup._lease_file is not None
+                assert c0._lease_file != c0_dup._lease_file
+                with c1:
+                    assert len(list(shared_dir.glob("embedded_postgres_worker_gw0_*.active"))) == 2
+                assert stop_calls == []
+                assert not stale_lease.exists()
+            assert stop_calls == []
+            assert (shared_dir / "embedded_postgres_cluster.json").exists()
+
+        assert len(stop_calls) == 1
+        assert not (shared_dir / "embedded_postgres_cluster.json").exists()
+        assert list(shared_dir.glob("embedded_postgres_worker_*.active")) == []
+        return
+
+    proc_lease = shared_dir / "embedded_postgres_worker_gw_proc.active"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time, filelock; "
+                "lock = filelock.FileLock(sys.argv[1]); "
+                "lock.acquire(); "
+                "print('LOCKED', flush=True); "
+                "time.sleep(60)"
+            ),
+            str(proc_lease),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "LOCKED"
+
+        c0 = embedded_mod._SharedCluster(shared_dir, worker_id="gw0", binaries=bins, user="postgres", port=0)
+        with c0:
+            pass
+        assert stop_calls == []
+        assert proc_lease.exists()
+        assert (shared_dir / "embedded_postgres_cluster.json").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+    c1 = embedded_mod._SharedCluster(shared_dir, worker_id="gw1", binaries=bins, user="postgres", port=0)
+    with c1:
+        pass
+    assert len(stop_calls) == 1
+    assert not proc_lease.exists()
+    assert not (shared_dir / "embedded_postgres_cluster.json").exists()
+    assert list(shared_dir.glob("embedded_postgres_worker_*.active")) == []
+
+
+@pytest.mark.parametrize(
+    ("failures", "expected_sleeps", "should_raise"),
+    [
+        pytest.param(
+            [RuntimeError("source database is being accessed by other users")],
+            [0.2],
+            False,
+            id="transient-accessed-by-other-users-retries",
+        ),
+        pytest.param(
+            [
+                RuntimeError("tuple concurrently updated"),
+                RuntimeError("source database is being accessed by other users"),
+            ],
+            [0.2, 0.4],
+            False,
+            id="transient-multiple-retries",
+        ),
+        pytest.param(
+            [RuntimeError("permission denied to create database")],
+            [],
+            True,
+            id="non-contention-error-fails-immediately",
+        ),
+        pytest.param(
+            [RuntimeError("source database is being accessed by other users")] * 5,
+            [0.2, 0.4, 0.6, 0.8],
+            True,
+            id="exhausted-contention-retries-raises",
+        ),
+    ],
+)
+def test_prepare_database_retries_transient_template_contention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failures: list[RuntimeError],
+    expected_sleeps: list[float],
+    should_raise: bool,
+) -> None:
+    """Verify _prepare_database retries transient template contention and shares the teardown ops lock path."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres", pg_ctl=None)
+    admin = EmbeddedPostgresService(
+        host="127.0.0.1",
+        port=55432,
+        user="postgres",
+        database="postgres",
+        data_dir=tmp_path / "data",
+        binaries=bins,
+    )
+    sleeps: list[float] = []
+    clone_attempts = 0
+    failure_iter = iter(failures)
+
+    monkeypatch.setattr(embedded_mod.time, "sleep", sleeps.append)
+    monkeypatch.setattr(admin, "ensure_template", lambda *_a, **_kw: "tmpl_1")
+
+    def _fake_clone(_template: str, db_name: str) -> str:
+        nonlocal clone_attempts
+        clone_attempts += 1
+        err = next(failure_iter, None)
+        if err is not None:
+            raise err
+        return db_name
+
+    monkeypatch.setattr(admin, "create_worker_database_from_template", _fake_clone)
+
+    lock_dir = tmp_path / "locks"
+    if should_raise:
+        with pytest.raises(RuntimeError):
+            embedded_mod._prepare_database(
+                admin,
+                db_name="w_db",
+                isolation="template",
+                template_name="tmpl",
+                template_setup=None,
+                fingerprint_sources=(),
+                lock_dir=lock_dir,
+            )
+        assert [round(val, 2) for val in sleeps] == expected_sleeps
+        assert clone_attempts == len(failures)
+        return
+
+    prepared = embedded_mod._prepare_database(
+        admin,
+        db_name="w_db",
+        isolation="template",
+        template_name="tmpl",
+        template_setup=None,
+        fingerprint_sources=(),
+        lock_dir=lock_dir,
+    )
+    assert prepared.database == "w_db"
+    assert [round(val, 2) for val in sleeps] == expected_sleeps
+
+    expected_ops_lock_name = f"pytest-databases-emb-tpl-ops-{simple_string_hash('embpg:127.0.0.1_55432')}.lock"
+    assert (lock_dir / expected_ops_lock_name).exists()
+
+    shared_root = tmp_path / "xdist_root"
+    basetemp = shared_root / "gw2"
+    basetemp.mkdir(parents=True)
+    fake_tpf = MagicMock()
+    fake_tpf.getbasetemp.return_value = basetemp
+
+    acquired_locks: list[str] = []
+    orig_ops_lock = embedded_mod._template_ops_lock
+
+    def _spy_ops_lock(target_dir: Path | str | None, *, scope: str, timeout: float = 180.0) -> filelock.BaseFileLock:
+        lock = orig_ops_lock(target_dir, scope=scope, timeout=timeout)
+        acquired_locks.append(lock.lock_file)
+        return lock
+
+    drop_calls: list[str] = []
+    monkeypatch.setattr(embedded_mod, "_template_ops_lock", _spy_ops_lock)
+    monkeypatch.setattr(embedded_mod, "get_xdist_worker_id", lambda: "gw2")
+    monkeypatch.setattr(embedded_mod, "get_xdist_worker_num", lambda: 2)
+    monkeypatch.setattr(admin, "drop_database_force", drop_calls.append)
+
+    @contextmanager
+    def _fake_shared(*_a: Any, **_kw: Any) -> Any:
+        yield admin
+
+    monkeypatch.setattr(embedded_mod, "_SharedCluster", _fake_shared)
+
+    failure_iter = iter(failures[:1])
+    with embedded_mod._yield_session_embedded_service(
+        fake_tpf,
+        binaries=bins,
+        user="postgres",
+        database="pytest_databases",
+        port=0,
+        isolation="template",
+        template_name="tmpl",
+        template_setup=None,
+        fingerprint_sources=(),
+        lock_dir=None,
+    ) as svc:
+        assert svc.database == "pytest_databases_2"
+
+    expected_shared_lock_path = str(shared_root / expected_ops_lock_name)
+    assert acquired_locks == [expected_shared_lock_path, expected_shared_lock_path]
+    assert drop_calls == ["pytest_databases_2"]

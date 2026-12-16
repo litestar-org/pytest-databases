@@ -23,9 +23,10 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, overload, runtime_checkable
 
 import filelock
 import pytest
@@ -35,10 +36,12 @@ from pytest_databases.embedded._pgwire import run_simple_query
 from pytest_databases.helpers import (
     DEFAULT_TEMPLATE_NAME,
     PostgresTemplateSupport,
+    first_registered_fixture,
     get_xdist_worker_id,
     get_xdist_worker_num,
     is_fixture_registered,
     read_init_scripts,
+    simple_string_hash,
     split_template_setup,
     tcp_port_open,
     validate_identifier,
@@ -67,7 +70,9 @@ __all__ = (
     "postgres_any_service",
     "provide_default_embedded_postgres_session",
     "provide_embedded_postgres_service",
+    "provide_postgres_any_service",
     "resolve_postgres_binaries",
+    "resolve_postgres_template_fields",
     "start_cluster",
     "stop_cluster",
     "xdist_embedded_postgres_isolation_level",
@@ -82,7 +87,27 @@ _SYSTEM_BIN_GLOBS = (
 )
 _LOG_TAIL_LINES = 20
 _SHARED_STATE_PREFIX = "embedded_postgres"
-_T = TypeVar("_T")
+_DEFAULT_LOCALE_CANDIDATES: tuple[str | None, ...] = ("C.UTF-8", "en_US.UTF-8", None)
+_LOCALE_ERROR_MARKERS: tuple[str, ...] = ("locale", "lc_collate", "lc_ctype", "encoding mismatch")
+_TEMPLATE_CONTENTION_MARKERS: tuple[str, ...] = ("being accessed by other users", "tuple concurrently updated")
+_SHARED_LEASE_GLOB: str = f"{_SHARED_STATE_PREFIX}_worker_*.active"
+
+
+@runtime_checkable
+class _TemplateOptionsProtocol(Protocol):
+    """Structural protocol matching ``PostgresTemplateOptions`` without importing Docker modules."""
+
+    @property
+    def name(self) -> str | None: ...
+
+    @property
+    def setup(self) -> Any: ...
+
+    @property
+    def fingerprint_sources(self) -> Sequence[str | bytes | Path]: ...
+
+    @property
+    def lock_dir(self) -> Path | str | None: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -176,30 +201,30 @@ class EmbeddedPostgresService(PostgresTemplateSupport):
 class _SharedCluster:
     """One cluster shared by xdist workers and stopped by the last worker to leave.
 
-    Each worker holds a marker file while it uses the cluster; the cluster state (port, PID, data directory) is a
-    JSON file next to the markers, guarded by a file lock. Every worker registers an ``atexit`` handler that removes
-    its marker and stops the cluster when no markers remain, so an aborted worker does not orphan the server.
+    Each worker holds an OS-level ``filelock.FileLock`` lease file while it uses the cluster; the cluster state
+    (port, PID, data directory) is a JSON file next to the lease files, guarded by a coordination lock. Every worker
+    registers an ``atexit`` handler that releases its lease, reaps any unlocked stale leases left by crashed workers,
+    and stops the cluster when no live leases remain.
     """
 
     def __init__(self, shared_dir: Path, *, worker_id: str, binaries: PostgresBinaries, user: str, port: int) -> None:
         self._shared_dir = shared_dir
+        self._worker_id = worker_id
         self._binaries = binaries
         self._user = user
         self._port = port
         self._lock_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.lock"
         self._state_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.json"
-        self._marker = shared_dir / f"{_SHARED_STATE_PREFIX}_worker_{worker_id}.active"
+        self._lease_file: Path | None = None
+        self._lease_lock: filelock.BaseFileLock | None = None
+        self._released: bool = False
         self._process: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> EmbeddedPostgresService:
-        self._marker.touch()
+        self._released = False
         atexit.register(self._release)
         try:
-            with filelock.FileLock(str(self._lock_file), timeout=180.0):
-                state = self._read_live_state()
-                if state is None:
-                    state = self._provision()
-                    self._state_file.write_text(json.dumps(state), encoding="utf-8")
+            state = self._acquire_and_provision()
         except BaseException:
             atexit.unregister(self._release)
             self._release()
@@ -212,6 +237,28 @@ class _SharedCluster:
             data_dir=Path(state["data_dir"]),
             binaries=self._binaries,
         )
+
+    def _acquire_and_provision(self) -> dict[str, Any]:
+        """Acquire this worker's lease under the cluster lock and provision the server if needed.
+
+        Returns:
+            The live cluster state dictionary.
+        """
+        self._shared_dir.mkdir(parents=True, exist_ok=True)
+        with filelock.FileLock(str(self._lock_file), timeout=180.0):
+            lease_file = (
+                self._shared_dir
+                / f"{_SHARED_STATE_PREFIX}_worker_{self._worker_id}_{os.getpid()}_{uuid.uuid4().hex[:8]}.active"
+            )
+            lease_lock = filelock.FileLock(str(lease_file))
+            lease_lock.acquire(blocking=False)
+            self._lease_file = lease_file
+            self._lease_lock = lease_lock
+            state = self._read_live_state()
+            if state is None:
+                state = self._provision()
+                self._state_file.write_text(json.dumps(state), encoding="utf-8")
+            return state
 
     def __exit__(self, *_exc_info: object) -> None:
         atexit.unregister(self._release)
@@ -255,14 +302,44 @@ class _SharedCluster:
         return state if probe == (0, b"1") else None
 
     def _release(self) -> None:
-        """Remove this worker's marker and stop the cluster if no other worker holds one."""
-        with contextlib.suppress(FileNotFoundError):
-            self._marker.unlink()
+        """Release this worker's lease, reap stale leases, and stop the cluster when no live workers remain."""
+        if self._released:
+            return
+        self._released = True
         with filelock.FileLock(str(self._lock_file), timeout=60.0):
-            if not any(self._shared_dir.glob(f"{_SHARED_STATE_PREFIX}_worker_*.active")):
+            if self._lease_lock is not None and self._lease_file is not None:
+                if self._lease_lock.is_locked:
+                    self._lease_lock.release()
+                with contextlib.suppress(OSError):
+                    self._lease_file.unlink()
+                self._lease_lock = None
+                self._lease_file = None
+            has_live_workers = self._reap_stale_leases()
+            if not has_live_workers:
                 self._stop_recorded_cluster()
         if self._process is not None and self._process.poll() is not None:
             self._process = None
+
+    def _reap_stale_leases(self) -> bool:
+        """Probe worker lease files, unlink stale unlocked files, and report whether live leases remain.
+
+        Must be called while holding ``self._lock_file``.
+
+        Returns:
+            True when at least one active worker lease is locked by a live process.
+        """
+        has_active = False
+        for candidate in sorted(self._shared_dir.glob(_SHARED_LEASE_GLOB)):
+            probe = filelock.FileLock(str(candidate))
+            try:
+                probe.acquire(blocking=False)
+            except filelock.Timeout:
+                has_active = True
+                continue
+            probe.release()
+            with contextlib.suppress(OSError):
+                candidate.unlink()
+        return has_active
 
     def _stop_recorded_cluster(self) -> None:
         """Stop the cluster named in the state file, delete its data directory, and remove the state file."""
@@ -308,25 +385,79 @@ def resolve_postgres_binaries(bin_dir: Path | str | None = None) -> PostgresBina
     raise RuntimeError(msg)
 
 
-def init_cluster(binaries: PostgresBinaries, data_dir: Path, *, user: str = "postgres") -> None:
-    """Run ``initdb`` with trust authentication and append fast, non-durable settings.
+def _clear_uninitialized_dir(data_dir: Path) -> None:
+    """Remove partial files and directories inside an uninitialized cluster directory."""
+    if (data_dir / "PG_VERSION").exists() or not data_dir.is_dir():
+        return
+    for child in data_dir.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                child.unlink()
 
-    An existing cluster (``PG_VERSION`` present) is left alone.
+
+def init_cluster(
+    binaries: PostgresBinaries,
+    data_dir: Path,
+    *,
+    user: str = "postgres",
+    locale: str | None = None,
+) -> None:
+    """Run ``initdb`` with trust authentication, explicit UTF-8 locale fallback, and fast defaults.
+
+    An existing cluster (``PG_VERSION`` present) is left alone. When ``locale`` is omitted, ``initdb`` tries
+    ``C.UTF-8``, then ``en_US.UTF-8``, then ``--no-locale`` on locale-related failures. Explicit ``locale`` values
+    are passed verbatim without fallback.
 
     Raises:
+        ValueError: If ``locale`` is provided as an empty or whitespace-only string.
         RuntimeError: If ``initdb`` fails.
     """
+    candidates: tuple[str | None, ...]
+    if locale is not None:
+        normalized_locale = locale.strip()
+        if not normalized_locale:
+            msg = "locale must be a non-empty string."
+            raise ValueError(msg)
+        candidates = (normalized_locale,)
+    else:
+        candidates = _DEFAULT_LOCALE_CANDIDATES
+
     data_dir.mkdir(parents=True, exist_ok=True)
     if (data_dir / "PG_VERSION").exists():
         return
-    result = subprocess.run(
-        [str(binaries.initdb), "-D", str(data_dir), "-U", user, "--auth=trust", "--no-sync", "--encoding=UTF8"],
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        msg = f"initdb failed on {data_dir}: {result.stderr.decode(errors='replace').strip()}"
+
+    for index, candidate in enumerate(candidates):
+        locale_flag = f"--locale={candidate}" if candidate is not None else "--no-locale"
+        result = subprocess.run(
+            [
+                str(binaries.initdb),
+                "-D",
+                str(data_dir),
+                "-U",
+                user,
+                "--auth=trust",
+                "--no-sync",
+                "--encoding=UTF8",
+                locale_flag,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            break
+        stderr = result.stderr.decode(errors="replace").strip()
+        if (
+            locale is None
+            and index < len(candidates) - 1
+            and any(marker in stderr.lower() for marker in _LOCALE_ERROR_MARKERS)
+        ):
+            _clear_uninitialized_dir(data_dir)
+            continue
+        msg = f"initdb failed on {data_dir}: {stderr}"
         raise RuntimeError(msg)
+
     with (data_dir / "postgresql.conf").open("a", encoding="utf-8") as conf_file:
         conf_file.write(
             "\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\nshared_buffers = 32MB\n"
@@ -513,30 +644,24 @@ def provide_default_embedded_postgres_session(
         yield request.getfixturevalue("embedded_postgres_service")
         return
 
-    bin_dir: Path | str | None = _fixture_or_default(request, "embedded_postgres_bin_dir", None)
-    binaries = resolve_postgres_binaries(bin_dir)
-    user: str = _fixture_or_default(
+    matched = first_registered_fixture(request, ("embedded_postgres_bin_dir",))
+    binaries = resolve_postgres_binaries(request.getfixturevalue(matched) if matched is not None else None)
+    matched = first_registered_fixture(request, ("embedded_postgres_user", "postgres_user"))
+    user: str = request.getfixturevalue(matched) if matched is not None else "postgres"
+    matched = first_registered_fixture(request, ("embedded_postgres_database", "postgres_database"))
+    database: str = request.getfixturevalue(matched) if matched is not None else "pytest_databases"
+    matched = first_registered_fixture(request, ("embedded_postgres_port",))
+    port: int = request.getfixturevalue(matched) if matched is not None else 0
+    matched = first_registered_fixture(
         request,
-        "embedded_postgres_user",
-        _fixture_or_default(request, "postgres_user", "postgres"),
+        ("xdist_embedded_postgres_isolation_level", "xdist_postgres_isolation_level"),
     )
-    database: str = _fixture_or_default(
+    isolation: PostgresXdistIsolationLevel = request.getfixturevalue(matched) if matched is not None else "template"
+    raw_name, template_setup, fingerprint_sources, lock_dir = resolve_postgres_template_fields(
         request,
-        "embedded_postgres_database",
-        _fixture_or_default(request, "postgres_database", "pytest_databases"),
+        prefer_embedded=True,
     )
-    port: int = _fixture_or_default(request, "embedded_postgres_port", 0)
-    default_isolation: PostgresXdistIsolationLevel = "template"
-    isolation: PostgresXdistIsolationLevel = _fixture_or_default(
-        request,
-        "xdist_embedded_postgres_isolation_level",
-        _fixture_or_default(request, "xdist_postgres_isolation_level", default_isolation),
-    )
-    template_name, template_setup, fingerprint_sources, lock_dir = _resolve_embedded_fallback_template(request)
     worker_id = get_xdist_worker_id()
-    private_data_dir = (
-        tmp_path_factory.mktemp("embedded_postgres") if (worker_id is None or isolation == "server") else None
-    )
     with _yield_session_embedded_service(
         tmp_path_factory,
         binaries=binaries,
@@ -544,13 +669,14 @@ def provide_default_embedded_postgres_session(
         database=database,
         port=port,
         isolation=isolation,
-        template_name=template_name,
+        template_name=raw_name or DEFAULT_TEMPLATE_NAME,
         template_setup=template_setup,
         fingerprint_sources=fingerprint_sources,
         lock_dir=lock_dir,
-        private_data_dir=private_data_dir,
+        private_data_dir=(
+            tmp_path_factory.mktemp("embedded_postgres") if (worker_id is None or isolation == "server") else None
+        ),
         private_timeout=30.0,
-        fallback_shared_lock_dir=True,
     ) as service:
         yield service
 
@@ -653,12 +779,12 @@ def embedded_postgres_service(
         yield service
 
 
-@pytest.fixture(autouse=False, scope="session")
-def postgres_any_service(
+@contextmanager
+def provide_postgres_any_service(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Generator[PostgresServiceProtocol, None, None]:
-    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
+    """Yield a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
 
     Yields:
         Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
@@ -671,6 +797,33 @@ def postgres_any_service(
     docker_pg_module = importlib.import_module("pytest_databases.docker.postgres")
     with docker_pg_module.provide_default_postgres_session(request) as service:
         yield service
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_any_service(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[PostgresServiceProtocol, None, None]:
+    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
+
+    Yields:
+        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
+    """
+    with provide_postgres_any_service(request, tmp_path_factory) as service:
+        yield service
+
+
+def _template_ops_lock(
+    lock_dir: Path | str | None,
+    *,
+    scope: str,
+    timeout: float = 180.0,
+) -> filelock.BaseFileLock:
+    """Return a cluster-scoped file lock serializing template clones and teardown database drops."""
+    base_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    base_dir.mkdir(parents=True, exist_ok=True)
+    digest = simple_string_hash(f"embpg:{scope}")
+    return filelock.FileLock(str(base_dir / f"pytest-databases-emb-tpl-ops-{digest}.lock"), timeout=timeout)
 
 
 @contextmanager
@@ -688,7 +841,6 @@ def _yield_session_embedded_service(
     lock_dir: Path | str | None,
     private_data_dir: Path | None = None,
     private_timeout: float = 15.0,
-    fallback_shared_lock_dir: bool = False,
 ) -> Generator[EmbeddedPostgresService, None, None]:
     """Yield a private or xdist-shared embedded cluster pointed at the prepared worker database."""
     worker_id = get_xdist_worker_id()
@@ -714,6 +866,7 @@ def _yield_session_embedded_service(
             )
         return
     shared_dir = tmp_path_factory.getbasetemp().parent
+    effective_lock_dir = lock_dir or shared_dir
     with _SharedCluster(shared_dir, worker_id=worker_id, binaries=binaries, user=user, port=port) as admin:
         try:
             yield _prepare_database(
@@ -723,53 +876,116 @@ def _yield_session_embedded_service(
                 template_name=template_name,
                 template_setup=template_setup,
                 fingerprint_sources=fingerprint_sources,
-                lock_dir=(lock_dir or shared_dir) if fallback_shared_lock_dir else lock_dir,
+                lock_dir=effective_lock_dir,
             )
         finally:
-            with contextlib.suppress(RuntimeError):
-                admin.drop_database_force(db_name)
+            if isolation in {"template", "database"}:
+                with (
+                    contextlib.suppress(RuntimeError, filelock.Timeout),
+                    _template_ops_lock(effective_lock_dir, scope=f"{admin.host}_{admin.port}", timeout=30.0),
+                ):
+                    admin.drop_database_force(db_name)
 
 
-def _fixture_or_default(request: pytest.FixtureRequest, name: str, default: _T) -> _T:
-    """Return registered fixture value for ``name`` or ``default`` when absent."""
-    if is_fixture_registered(request, name):
-        return cast("_T", request.getfixturevalue(name))
-    return default
-
-
-def _resolve_embedded_fallback_template(
+@overload
+def resolve_postgres_template_fields(
     request: pytest.FixtureRequest,
-) -> tuple[str, Any, Any, Path | str | None]:
-    """Resolve ``(template_name, template_setup, fingerprint_sources, lock_dir)`` across embedded/Docker fixtures."""
-    docker_opts: Any = _fixture_or_default(request, "postgres_template_options", None)
-    name = (
-        _fixture_or_default(
-            request,
-            "embedded_postgres_template_name",
-            _fixture_or_default(request, "postgres_template_name", getattr(docker_opts, "name", None)),
+    *,
+    prefer_embedded: Literal[True],
+) -> tuple[str | None, Any, Sequence[str | bytes | Path], Path | str | None]: ...
+
+
+@overload
+def resolve_postgres_template_fields(
+    request: pytest.FixtureRequest,
+    *,
+    prefer_embedded: Literal[False],
+) -> tuple[str | None, Any, Sequence[str | bytes | Path], Path | str | None] | None: ...
+
+
+@overload
+def resolve_postgres_template_fields(
+    request: pytest.FixtureRequest,
+    *,
+    prefer_embedded: bool,
+) -> tuple[str | None, Any, Sequence[str | bytes | Path], Path | str | None] | None: ...
+
+
+def resolve_postgres_template_fields(
+    request: pytest.FixtureRequest,
+    *,
+    prefer_embedded: bool,
+) -> tuple[str | None, Any, Sequence[str | bytes | Path], Path | str | None] | None:
+    """Resolve ``(name, setup, fingerprint_sources, lock_dir)`` across embedded and Docker template fixtures.
+
+    When ``prefer_embedded`` is ``True``, ``embedded_postgres_template_*`` fixtures take precedence, followed by
+    a valid ``postgres_template_options`` override (loaded lazily only when at least one embedded template fixture
+    is missing), and finally individual ``postgres_template_*`` fixtures.
+
+    When ``prefer_embedded`` is ``False``, ``postgres_template_*`` fixtures take precedence over
+    ``embedded_postgres_template_*`` fixtures, returning ``None`` when none of those eight fixtures are registered.
+
+    Returns:
+        Resolved ``(name, setup, fingerprint_sources, lock_dir)`` tuple, or ``None`` when ``prefer_embedded`` is
+        ``False`` and no template fixtures are registered.
+    """
+    if prefer_embedded:
+        embedded_missing = any(
+            not is_fixture_registered(request, f"embedded_postgres_template_{field}")
+            for field in ("name", "setup", "fingerprint_sources", "lock_dir")
         )
-        or DEFAULT_TEMPLATE_NAME
+        docker_opts: _TemplateOptionsProtocol | None = None
+        if embedded_missing and is_fixture_registered(request, "postgres_template_options"):
+            candidate_opts = request.getfixturevalue("postgres_template_options")
+            if isinstance(candidate_opts, _TemplateOptionsProtocol):
+                docker_opts = candidate_opts
+
+        def _resolve_preferred_embedded_field(field: str, docker_value: Any, default: Any) -> Any:
+            embedded_fixture = f"embedded_postgres_template_{field}"
+            if is_fixture_registered(request, embedded_fixture):
+                return request.getfixturevalue(embedded_fixture)
+            if docker_opts is not None:
+                return docker_value
+            matched = first_registered_fixture(request, (f"postgres_template_{field}",))
+            return request.getfixturevalue(matched) if matched is not None else default
+
+        return (
+            _resolve_preferred_embedded_field(
+                "name",
+                docker_opts.name if docker_opts is not None else None,
+                None,
+            ),
+            _resolve_preferred_embedded_field(
+                "setup",
+                docker_opts.setup if docker_opts is not None else None,
+                None,
+            ),
+            _resolve_preferred_embedded_field(
+                "fingerprint_sources",
+                docker_opts.fingerprint_sources if docker_opts is not None else (),
+                (),
+            ),
+            _resolve_preferred_embedded_field(
+                "lock_dir",
+                docker_opts.lock_dir if docker_opts is not None else None,
+                None,
+            ),
+        )
+
+    field_candidates = (
+        ("postgres_template_name", "embedded_postgres_template_name"),
+        ("postgres_template_setup", "embedded_postgres_template_setup"),
+        ("postgres_template_fingerprint_sources", "embedded_postgres_template_fingerprint_sources"),
+        ("postgres_template_lock_dir", "embedded_postgres_template_lock_dir"),
     )
-    setup = _fixture_or_default(
-        request,
-        "embedded_postgres_template_setup",
-        _fixture_or_default(request, "postgres_template_setup", getattr(docker_opts, "setup", None)),
-    )
-    sources = _fixture_or_default(
-        request,
-        "embedded_postgres_template_fingerprint_sources",
-        _fixture_or_default(
-            request,
-            "postgres_template_fingerprint_sources",
-            getattr(docker_opts, "fingerprint_sources", ()),
-        ),
-    )
-    lock_dir: Path | str | None = _fixture_or_default(
-        request,
-        "embedded_postgres_template_lock_dir",
-        _fixture_or_default(request, "postgres_template_lock_dir", getattr(docker_opts, "lock_dir", None)),
-    )
-    return name, setup, sources, lock_dir
+    matched_fixtures = [first_registered_fixture(request, candidates) for candidates in field_candidates]
+    if not any(matched_fixtures):
+        return None
+    name = request.getfixturevalue(matched_fixtures[0]) if matched_fixtures[0] is not None else None
+    setup = request.getfixturevalue(matched_fixtures[1]) if matched_fixtures[1] is not None else None
+    fingerprint_sources = request.getfixturevalue(matched_fixtures[2]) if matched_fixtures[2] is not None else ()
+    lock_dir = request.getfixturevalue(matched_fixtures[3]) if matched_fixtures[3] is not None else None
+    return name, setup, fingerprint_sources, lock_dir
 
 
 def _prepare_database(
@@ -798,7 +1014,15 @@ def _prepare_database(
             fingerprint_sources=fingerprint_sources,
             lock_dir=lock_dir,
         )
-        admin.create_worker_database_from_template(template, db_name)
+        with _template_ops_lock(lock_dir, scope=f"{admin.host}_{admin.port}"):
+            for attempt in range(5):
+                try:
+                    admin.create_worker_database_from_template(template, db_name)
+                    break
+                except RuntimeError as exc:
+                    if attempt == 4 or not any(marker in str(exc).lower() for marker in _TEMPLATE_CONTENTION_MARKERS):
+                        raise
+                    time.sleep(0.2 * (attempt + 1))
         return dataclasses.replace(admin, database=db_name)
 
     admin.drop_database_force(db_name)

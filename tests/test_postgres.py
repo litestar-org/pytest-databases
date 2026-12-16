@@ -219,7 +219,7 @@ def test_provide_postgres_service_readiness_probes_host_port(
     host_port_open: bool,
     expected: bool,
 ) -> None:
-    """Verify readiness needs the in-container ``psql`` check and a reachable published host port."""
+    """Verify readiness prechecks TCP reachability before ``psql`` and passes bounded timeout env vars."""
     fake_container = MagicMock()
     fake_container.exec_run.return_value = SimpleNamespace(exit_code=exit_code, output=output)
     fake_service = SimpleNamespace(host="127.0.0.1", port=55432, container=fake_container, container_port=5432)
@@ -228,10 +228,10 @@ def test_provide_postgres_service_readiness_probes_host_port(
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
     docker_service.run.return_value = run_ctx
-    probed: list[tuple[str, int]] = []
+    probed: list[tuple[str, int, float]] = []
 
     def fake_tcp_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
-        probed.append((host, port))
+        probed.append((host, port, timeout))
         return host_port_open
 
     monkeypatch.setattr(postgres_mod, "create_worker_database", lambda *_args, **_kwargs: None)
@@ -250,10 +250,16 @@ def test_provide_postgres_service_readiness_probes_host_port(
         check = docker_service.run.call_args.kwargs["check"]
         assert check(fake_service) is expected
 
-    if exit_code == 0 and output.strip() == b"1":
-        assert probed == [("127.0.0.1", 55432)]
+    assert probed == [("127.0.0.1", 55432, 2.0)]
+    if host_port_open:
+        fake_container.exec_run.assert_called_once()
+        assert fake_container.exec_run.call_args.kwargs["environment"] == {
+            "PGPASSWORD": "super-secret",
+            "PGCONNECT_TIMEOUT": "5",
+            "PGOPTIONS": "-c statement_timeout=5000",
+        }
     else:
-        assert probed == []
+        fake_container.exec_run.assert_not_called()
 
 
 def test_tcp_port_open() -> None:
@@ -588,6 +594,7 @@ def test_provide_postgres_service_template_isolation(
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
     docker_service.run.return_value = run_ctx
     monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: worker_num)
     setup_sql = "CREATE TABLE users (id int);"
@@ -904,6 +911,7 @@ def test_provide_postgres_service_env_resources_and_init_sql(
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
     docker_service.run.return_value = run_ctx
 
     cmd = ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
@@ -979,6 +987,7 @@ def test_provide_postgres_service_env_resources_and_init_sql(
 )
 def test_provide_postgres_service_error_branches(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     user: str,
     database: str,
     init_fail: bool,
@@ -1000,6 +1009,7 @@ def test_provide_postgres_service_error_branches(
     )
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
     docker_service.run.return_value = run_ctx
 
     with (
@@ -1197,6 +1207,7 @@ def test_provide_postgres_and_external_template_init_sql_skip_duplicate_post_clo
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
     docker_service.run.return_value = run_ctx
 
     cmd = build_alloydb_omni_command()
@@ -1478,11 +1489,20 @@ def test_alloydb_omni_versioned_command_does_not_leak_image_override(
     params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
     assert "alloydb_omni_image" not in params
     assert "_alloydb_omni_modern_command" in params
-    modern = unwrap_fixture(postgres_mod._alloydb_omni_modern_command)()
+    internal_def = SimpleNamespace(func=SimpleNamespace(__module__="pytest_databases.docker.postgres"))
+    fake_request = SimpleNamespace(
+        _pyfuncitem=object(),
+        _fixturemanager=SimpleNamespace(getfixturedefs=lambda _name, _node: [internal_def]),
+    )
+    modern = unwrap_fixture(postgres_mod._alloydb_omni_modern_command)(fake_request)
     assert isinstance(modern, list)
     assert any("pg_textsearch" in arg for arg in modern)
     monkeypatch.setenv("ALLOYDB_OMNI_COMMAND", "postgres -c max_connections=123")
-    assert unwrap_fixture(postgres_mod._alloydb_omni_modern_command)() == ["postgres", "-c", "max_connections=123"]
+    assert unwrap_fixture(postgres_mod._alloydb_omni_modern_command)(fake_request) == [
+        "postgres",
+        "-c",
+        "max_connections=123",
+    ]
 
 
 def test_provide_postgres_service_env_credential_override_and_tmpfs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2057,4 +2077,425 @@ def test_streaming_replication(postgres_replication_service: PostgresReplication
     assert w_code != 0
 """)
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("timeout", "expected_env"),
+    [
+        pytest.param(
+            30.0,
+            {"PGPASSWORD": "pw", "PGCONNECT_TIMEOUT": "30", "PGOPTIONS": "-c statement_timeout=30000"},
+            id="default-30",
+        ),
+        pytest.param(
+            12.0,
+            {"PGPASSWORD": "pw", "PGCONNECT_TIMEOUT": "12", "PGOPTIONS": "-c statement_timeout=12000"},
+            id="twelve-seconds",
+        ),
+        pytest.param(
+            0.5,
+            {"PGPASSWORD": "pw", "PGCONNECT_TIMEOUT": "1", "PGOPTIONS": "-c statement_timeout=500"},
+            id="subsecond",
+        ),
+        pytest.param(
+            0.0001,
+            {"PGPASSWORD": "pw", "PGCONNECT_TIMEOUT": "1", "PGOPTIONS": "-c statement_timeout=1"},
+            id="clamped-minimum",
+        ),
+        pytest.param(
+            None,
+            {"PGPASSWORD": "pw"},
+            id="none-omits-timeout-env",
+        ),
+    ],
+)
+def test_exec_psql_and_service_exec_sql_timeout_env_and_validation(
+    timeout: float | None,
+    expected_env: dict[str, str],
+) -> None:
+    """Verify ``exec_psql`` and ``PostgresService.exec_sql`` propagate timeout env vars and clamp minimums."""
+    container = MagicMock()
+    container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"1\n")
+
+    code, out = postgres_mod.exec_psql(
+        container,
+        user="postgres",
+        password="pw",
+        database="postgres",
+        sql="SELECT 1",
+        tuples_only=True,
+        timeout=timeout,
+    )
+    assert (code, out) == (0, b"1\n")
+    assert container.exec_run.call_args.kwargs["environment"] == expected_env
+
+    container.exec_run.reset_mock()
+    service = PostgresService(
+        host="127.0.0.1",
+        port=5432,
+        container=container,
+        database="appdb",
+        user="postgres",
+        password="pw",
+    )
+    svc_code, svc_out = service.exec_sql("SELECT 1", timeout=timeout)
+    assert (svc_code, svc_out) == (0, b"1\n")
+    assert container.exec_run.call_args.kwargs["environment"] == expected_env
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-5.0, id="negative"),
+        pytest.param(True, id="bool-true"),
+        pytest.param(False, id="bool-false"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+    ],
+)
+def test_exec_psql_and_service_exec_sql_invalid_timeout_raises(bad_timeout: Any) -> None:
+    """Verify invalid timeouts raise ``ValueError`` before invoking ``container.exec_run``."""
+    container = MagicMock()
+    with pytest.raises(ValueError, match="positive finite number"):
+        postgres_mod.exec_psql(
+            container,
+            user="postgres",
+            password="pw",
+            database="postgres",
+            sql="SELECT 1",
+            timeout=bad_timeout,
+        )
+    container.exec_run.assert_not_called()
+
+    service = PostgresService(
+        host="127.0.0.1",
+        port=5432,
+        container=container,
+        database="appdb",
+        user="postgres",
+        password="pw",
+    )
+    with pytest.raises(ValueError, match="positive finite number"):
+        service.exec_sql("SELECT 1", timeout=bad_timeout)
+    container.exec_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("worker_num", "expected_db", "contention_error", "teardown_exc", "expect_drop"),
+    [
+        pytest.param(
+            1,
+            "pytest_databases_1",
+            'ERROR: source database "tpl" is being accessed by other users',
+            None,
+            True,
+            id="xdist-retry-accessed-by-other-users-and-drop",
+        ),
+        pytest.param(
+            1,
+            "pytest_databases_1",
+            "ERROR: tuple concurrently updated",
+            NotFound("container stopped"),
+            True,
+            id="xdist-retry-tuple-concurrent-and-suppress-notfound",
+        ),
+        pytest.param(
+            1,
+            "pytest_databases_1",
+            'ERROR: source database "tpl" is being accessed by other users',
+            RuntimeError("drop failed"),
+            True,
+            id="xdist-suppress-runtimeerror-on-drop",
+        ),
+        pytest.param(
+            None,
+            "pytest_databases",
+            'ERROR: source database "tpl" is being accessed by other users',
+            None,
+            False,
+            id="single-process-skips-teardown-drop",
+        ),
+    ],
+)
+def test_provide_postgres_service_template_clone_retry_and_xdist_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    worker_num: int | None,
+    expected_db: str,
+    contention_error: str,
+    teardown_exc: Exception | None,
+    expect_drop: bool,
+) -> None:
+    """Verify template clone retries transient contention under ops lock and tears down xdist worker DBs safely."""
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(postgres_mod.time, "sleep", sleep_calls.append)
+    monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: worker_num)
+
+    clone_attempts = 0
+    drop_calls: list[str] = []
+
+    def fake_ensure_template(self: PostgresService, *_args: Any, **_kwargs: Any) -> str:
+        return "pytest_databases_template_deadbeef"
+
+    def fake_create_worker_db(self: PostgresService, template_name: str, worker_db: str) -> str:
+        nonlocal clone_attempts
+        assert template_name == "pytest_databases_template_deadbeef"
+        clone_attempts += 1
+        if clone_attempts < 3:
+            raise RuntimeError(contention_error)
+        return worker_db
+
+    def fake_drop_db(self: PostgresService, db_name: str) -> None:
+        drop_calls.append(db_name)
+        if teardown_exc is not None:
+            raise teardown_exc
+
+    monkeypatch.setattr(PostgresService, "ensure_template", fake_ensure_template)
+    monkeypatch.setattr(PostgresService, "create_worker_database_from_template", fake_create_worker_db)
+    monkeypatch.setattr(PostgresService, "drop_database_force", fake_drop_db)
+
+    fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=MagicMock(), container_port=5432)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    docker_service = MagicMock()
+    docker_service.temp_dir = tmp_path
+    docker_service.run.return_value = run_ctx
+
+    with provide_postgres_service(
+        docker_service,
+        image="postgres:18",
+        name="postgres",
+        host="127.0.0.1",
+        user="postgres",
+        password="pw",
+        xdist_postgres_isolate="template",
+        template=PostgresTemplateOptions(setup="CREATE TABLE items (id int);"),
+    ) as service:
+        assert service.database == expected_db
+
+    assert clone_attempts == 3
+    assert sleep_calls == [pytest.approx(0.2), pytest.approx(0.4)]
+    assert list(tmp_path.glob("pytest-databases-pg-tpl-ops-*.lock"))
+    if expect_drop:
+        assert drop_calls == [expected_db]
+    else:
+        assert drop_calls == []
+
+
+@pytest.mark.parametrize(
+    ("error_msg", "expected_attempts", "expected_sleeps"),
+    [
+        pytest.param(
+            'ERROR: source database "tpl" is being accessed by other users',
+            5,
+            [0.2, 0.4, 0.6, 0.8],
+            id="exhausts-five-attempts",
+        ),
+        pytest.param(
+            "ERROR: permission denied to create database",
+            1,
+            [],
+            id="non-contention-fails-immediately",
+        ),
+    ],
+)
+def test_clone_from_template_locked_failure_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    error_msg: str,
+    expected_attempts: int,
+    expected_sleeps: list[float],
+) -> None:
+    """Verify ``_clone_from_template_locked`` caps contention retries and does not retry unrelated errors."""
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(postgres_mod.time, "sleep", sleep_calls.append)
+
+    attempts = 0
+    admin = PostgresService(
+        host="127.0.0.1",
+        port=5432,
+        container=MagicMock(),
+        database="postgres",
+        user="postgres",
+        password="pw",
+    )
+
+    def fake_create(_self: PostgresService, _tpl: str, _db: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError(error_msg)
+
+    monkeypatch.setattr(PostgresService, "create_worker_database_from_template", fake_create)
+    with pytest.raises(RuntimeError, match=error_msg):
+        postgres_mod._clone_from_template_locked(
+            admin,
+            template_name="tpl",
+            db_name="worker_1",
+            lock_dir=tmp_path,
+            scope="127.0.0.1_5432",
+            lock_timeout=10.0,
+        )
+
+    assert attempts == expected_attempts
+    assert sleep_calls == pytest.approx(expected_sleeps)
+
+
+@pytest.mark.parametrize(
+    ("worker_num", "expected_db", "expect_drop"),
+    [
+        pytest.param(1, "extdb_1", True, id="external-xdist-drops-worker-db"),
+        pytest.param(None, "extdb", False, id="external-single-process-keeps-db"),
+    ],
+)
+def test_provide_external_postgres_service_template_retry_and_xdist_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    worker_num: int | None,
+    expected_db: str,
+    expect_drop: bool,
+) -> None:
+    """Verify external PostgreSQL template mode retries contention and drops xdist worker DBs under ops lock."""
+    monkeypatch.setattr(postgres_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: worker_num)
+    monkeypatch.setattr(postgres_mod, "tcp_port_open", lambda *_a, **_kw: True)
+    monkeypatch.setattr(postgres_mod, "run_simple_query", lambda *_a, **_kw: (0, b"1"))
+
+    clone_attempts = 0
+    drop_calls: list[str] = []
+
+    def fake_ensure_template(self: postgres_mod.ExternalPostgresService, *_a: Any, **_kw: Any) -> str:
+        return "ext_tpl_deadbeef"
+
+    def fake_create_worker_db(self: postgres_mod.ExternalPostgresService, template_name: str, worker_db: str) -> str:
+        nonlocal clone_attempts
+        assert template_name == "ext_tpl_deadbeef"
+        clone_attempts += 1
+        if clone_attempts == 1:
+            msg = "tuple concurrently updated"
+            raise RuntimeError(msg)
+        return worker_db
+
+    def fake_drop_db(self: postgres_mod.ExternalPostgresService, db_name: str) -> None:
+        drop_calls.append(db_name)
+
+    monkeypatch.setattr(postgres_mod.ExternalPostgresService, "ensure_template", fake_ensure_template)
+    monkeypatch.setattr(
+        postgres_mod.ExternalPostgresService,
+        "create_worker_database_from_template",
+        fake_create_worker_db,
+    )
+    monkeypatch.setattr(postgres_mod.ExternalPostgresService, "drop_database_force", fake_drop_db)
+
+    with provide_external_postgres_service(
+        "127.0.0.1",
+        5432,
+        database="extdb",
+        xdist_postgres_isolate="template",
+        template=PostgresTemplateOptions(name="ext_tpl", setup="CREATE TABLE items (id int);"),
+        lock_dir=tmp_path,
+    ) as svc:
+        assert svc.database == expected_db
+
+    assert clone_attempts == 2
+    assert list(tmp_path.glob("pytest-databases-pg-tpl-ops-*.lock"))
+    if expect_drop:
+        assert drop_calls == [expected_db]
+    else:
+        assert drop_calls == []
+
+
+@pytest.mark.parametrize(
+    (
+        "fixture_name",
+        "override_command",
+        "override_image_15",
+        "expected_contains_custom",
+        "expected_contains_textsearch",
+    ),
+    [
+        pytest.param("alloydb_omni_17_service", False, False, False, True, id="17-default"),
+        pytest.param("alloydb_omni_17_service", False, True, False, True, id="17-image-15-isolated"),
+        pytest.param("alloydb_omni_17_service", True, False, True, False, id="17-custom-command"),
+        pytest.param("alloydb_omni_17_service", True, True, True, False, id="17-custom-command-and-image-15"),
+        pytest.param("alloydb_omni_18_service", False, False, False, True, id="18-default"),
+        pytest.param("alloydb_omni_18_service", False, True, False, True, id="18-image-15-isolated"),
+        pytest.param("alloydb_omni_18_service", True, False, True, False, id="18-custom-command"),
+        pytest.param("alloydb_omni_18_service", True, True, True, False, id="18-custom-command-and-image-15"),
+    ],
+)
+def test_alloydb_omni_17_and_18_honor_external_command_override_without_image_leak(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+    override_command: bool,
+    override_image_15: bool,
+    expected_contains_custom: bool,
+    expected_contains_textsearch: bool,
+) -> None:
+    """Verify AlloyDB Omni 17/18 honor external ``alloydb_omni_command`` without evaluating ``alloydb_omni_image``."""
+    monkeypatch.delenv("ALLOYDB_OMNI_COMMAND", raising=False)
+    override_blocks: list[str] = []
+    if override_command:
+        override_blocks.append(
+            """
+@pytest.fixture(scope="session")
+def alloydb_omni_command():
+    return ["postgres", "-c", "max_connections=77"]
+"""
+        )
+    if override_image_15:
+        override_blocks.append(
+            """
+@pytest.fixture(scope="session")
+def alloydb_omni_image():
+    pytest.fail("alloydb_omni_image must not be evaluated for versioned AlloyDB Omni 17/18 services")
+"""
+        )
+    overrides_src = "\n".join(override_blocks)
+    pytester.makepyfile(f"""
+from contextlib import contextmanager
+from unittest.mock import MagicMock, patch
+import pytest
+from pytest_databases.docker import postgres as postgres_mod
+from pytest_databases.docker.postgres import PostgresService
+
+pytest_plugins = ["pytest_databases.docker.postgres"]
+
+captured_commands = []
+
+@pytest.fixture(scope="session")
+def docker_service():
+    return MagicMock()
+
+@pytest.fixture(autouse=True, scope="session")
+def patch_provide():
+    @contextmanager
+    def fake_provide(*args, **kwargs):
+        del args
+        captured_commands.append(kwargs["command"])
+        yield PostgresService(
+            host="127.0.0.1",
+            port=5432,
+            container=MagicMock(),
+            database="pytest_databases",
+            user="postgres",
+            password="super-secret",
+        )
+
+    with patch.object(postgres_mod, "provide_postgres_service", fake_provide):
+        yield
+
+{overrides_src}
+
+def test_command_wiring({fixture_name}):
+    assert len(captured_commands) == 1
+    cmd = captured_commands[0]
+    assert isinstance(cmd, list)
+    assert ("max_connections=77" in cmd) is {expected_contains_custom!r}
+    assert any("pg_textsearch" in arg for arg in cmd) is {expected_contains_textsearch!r}
+""")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
