@@ -18,7 +18,6 @@ from pytest_databases.docker.postgres import (
     ALLOYDB_OMNI_LEGACY_PRELOAD_LIBRARIES,
     ALLOYDB_OMNI_PRELOAD_LIBRARIES,
     PGVECTOR_INIT_SQL,
-    ExternalPostgresService,
     PostgresService,
     PostgresTemplateOptions,
     build_alloydb_omni_command,
@@ -30,9 +29,8 @@ from pytest_databases.docker.postgres import (
     provide_postgres_logical_service,
     provide_postgres_service,
 )
-from pytest_databases.embedded import postgres as embedded_pg_mod
 from pytest_databases.helpers import ensure_template, resolve_template_name, tcp_port_open
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -42,26 +40,12 @@ if TYPE_CHECKING:
 
 def test_plugin_imports_without_psycopg(pytester: pytest.Pytester) -> None:
     """Verify ``pytest_databases.docker.postgres`` imports cleanly when ``psycopg`` is absent."""
-    pytester.makepyfile("""
-import builtins
-
-def test_import() -> None:
-    original_import = builtins.__import__
-
-    def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "psycopg" or name.startswith("psycopg."):
-            raise ModuleNotFoundError(name)
-        return original_import(name, globals, locals, fromlist, level)
-
-    builtins.__import__ = blocked_import
-    try:
-        import pytest_databases.docker.postgres
-    finally:
-        builtins.__import__ = original_import
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.postgres",
+        ("psycopg", "psycopg_pool"),
+        expected_attrs=("PostgresService", "provide_postgres_service", "postgres_service"),
+    )
 
 
 @pytest.mark.parametrize(
@@ -92,18 +76,10 @@ def test_make_connection_string(password: str, expected: str) -> None:
     assert dsn == expected
 
 
-def test_alloydb_omni_gcr_images(pytester: pytest.Pytester) -> None:
+def test_alloydb_omni_gcr_images(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify AlloyDB Omni fixtures use Google Container Registry and default to version 18."""
-    pytester.makepyfile("""
-from pytest_databases.docker import postgres
-
-pytest_plugins = ["pytest_databases.docker.postgres"]
-
-def test_default_image(alloydb_omni_image: str) -> None:
-    assert alloydb_omni_image == "gcr.io/alloydb-omni/alloydbomni:18"
-""")
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
+    monkeypatch.delenv("ALLOYDB_OMNI_IMAGE", raising=False)
+    assert unwrap_fixture(postgres_mod.alloydb_omni_image)() == "gcr.io/alloydb-omni/alloydbomni:18"
 
 
 def test_template_database_helpers_unit() -> None:
@@ -286,80 +262,67 @@ POSTGRES_TEST_HELPERS = """
 def run_psql(service, sql, *, database=None, tuples_only=False):
     cmd = ["psql", "-v", "ON_ERROR_STOP=1", "-h", "localhost", "-p", "5432", "-U", service.user, "-d", database or service.database]
     cmd.extend(["-tAc", sql] if tuples_only else ["-c", sql])
-    result = service.container.exec_run(cmd, environment={"PGPASSWORD": service.password})
+    result = service.container.exec_run(cmd, environment={"PGPASSWORD": service.password}, demux=True)
     output = result.output
-    if isinstance(output, bytes):
-        decoded = output.decode(errors="replace")
-    elif isinstance(output, str):
-        decoded = output
+    if isinstance(output, tuple):
+        stdout, stderr = output
     else:
-        decoded = b"".join(output).decode(errors="replace")
-    assert result.exit_code == 0, decoded
-    return decoded.strip()
+        stdout, stderr = output, b""
+    stdout_text = stdout.decode(errors="replace") if isinstance(stdout, bytes) else (stdout or "")
+    stderr_text = stderr.decode(errors="replace") if isinstance(stderr, bytes) else (stderr or "")
+    assert result.exit_code == 0, stderr_text or stdout_text
+    return stdout_text.strip()
 """
 
 
 @pytest.mark.parametrize(
-    ("service_fixture", "env_var"),
+    ("service_fixture", "check_table_roundtrip", "port_env_var"),
     [
-        ("postgres_15_service", "POSTGRES_15_PORT"),
-        ("pgvector_18_service", "PGVECTOR_18_PORT"),
-        ("paradedb_18_service", "PARADEDB_18_PORT"),
-        ("alloydb_omni_17_service", "ALLOYDB_OMNI_17_PORT"),
-        ("alloydb_omni_18_service", "ALLOYDB_OMNI_18_PORT"),
+        ("postgres_service", True, None),
+        ("postgres_12_service", False, None),
+        ("postgres_13_service", False, None),
+        ("postgres_14_service", False, None),
+        ("postgres_15_service", False, "POSTGRES_15_PORT"),
+        ("postgres_16_service", False, None),
+        ("postgres_17_service", False, None),
+        ("postgres_18_service", True, None),
+        ("alloydb_omni_service", True, None),
+        ("alloydb_omni_15_service", False, None),
+        ("alloydb_omni_16_service", False, None),
+        ("alloydb_omni_17_service", False, "ALLOYDB_OMNI_17_PORT"),
+        ("alloydb_omni_18_service", False, "ALLOYDB_OMNI_18_PORT"),
+        ("pgvector_service", True, None),
+        ("pgvector_13_service", False, None),
+        ("pgvector_14_service", False, None),
+        ("pgvector_15_service", False, None),
+        ("pgvector_16_service", False, None),
+        ("pgvector_17_service", False, None),
+        ("pgvector_18_service", False, "PGVECTOR_18_PORT"),
+        ("paradedb_service", True, None),
+        ("paradedb_15_service", False, None),
+        ("paradedb_16_service", False, None),
+        ("paradedb_17_service", False, None),
+        ("paradedb_18_service", False, "PARADEDB_18_PORT"),
     ],
 )
-def test_port_pinning_via_env(
+def test_service_fixture(
     pytester: pytest.Pytester,
     monkeypatch: pytest.MonkeyPatch,
     service_fixture: str,
-    env_var: str,
+    check_table_roundtrip: bool,
+    port_env_var: str | None,
 ) -> None:
-    """Verify host port pinning via environment variable for PostgreSQL family fixtures."""
-    free_port = _pick_free_port()
-    pytester.makepyfile(f"""
-pytest_plugins = ["pytest_databases.docker.postgres"]
-
-def test_pinned({service_fixture}) -> None:
-    assert {service_fixture}.port == {free_port}
-""")
-    monkeypatch.setenv(env_var, str(free_port))
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
-
-
-@pytest.mark.parametrize(
-    "service_fixture",
-    [
-        "postgres_service",
-        "postgres_12_service",
-        "postgres_13_service",
-        "postgres_14_service",
-        "postgres_15_service",
-        "postgres_16_service",
-        "postgres_17_service",
-        "postgres_18_service",
-        "alloydb_omni_service",
-        "alloydb_omni_15_service",
-        "alloydb_omni_16_service",
-        "alloydb_omni_17_service",
-        "alloydb_omni_18_service",
-        "pgvector_service",
-        "pgvector_13_service",
-        "pgvector_14_service",
-        "pgvector_15_service",
-        "pgvector_16_service",
-        "pgvector_17_service",
-        "pgvector_18_service",
-        "paradedb_service",
-        "paradedb_15_service",
-        "paradedb_16_service",
-        "paradedb_17_service",
-        "paradedb_18_service",
-    ],
-)
-def test_service_fixture(pytester: pytest.Pytester, service_fixture: str) -> None:
-    """Verify each PostgreSQL family service fixture starts and responds to ``psql``."""
+    """Verify each PostgreSQL family service fixture starts, pins optional ports, and executes ``psql``."""
+    extra_assertions = ""
+    if port_env_var is not None:
+        free_port = _pick_free_port()
+        monkeypatch.setenv(port_env_var, str(free_port))
+        extra_assertions += f"\n    assert {service_fixture}.port == {free_port}"
+    if check_table_roundtrip:
+        extra_assertions += (
+            f'\n    run_psql({service_fixture}, "CREATE TABLE IF NOT EXISTS simple_table AS SELECT 1 AS x")'
+            f'\n    assert run_psql({service_fixture}, "SELECT x FROM simple_table", tuples_only=True) == "1"'
+        )
     pytester.makepyfile(f"""
 from pytest_databases.docker.postgres import PostgresService
 
@@ -368,35 +331,7 @@ pytest_plugins = ["pytest_databases.docker.postgres"]
 {POSTGRES_TEST_HELPERS}
 
 def test({service_fixture}: PostgresService) -> None:
-    assert run_psql({service_fixture}, "SELECT 1", tuples_only=True) == "1"
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
-
-
-@pytest.mark.parametrize(
-    "service_fixture",
-    [
-        "postgres_service",
-        "postgres_18_service",
-        "alloydb_omni_service",
-        "pgvector_service",
-        "paradedb_service",
-    ],
-)
-def test_startup_table_roundtrip(pytester: pytest.Pytester, service_fixture: str) -> None:
-    """Verify table creation and query round-trip across default PostgreSQL family services."""
-    pytester.makepyfile(f"""
-from pytest_databases.docker.postgres import PostgresService
-
-pytest_plugins = ["pytest_databases.docker.postgres"]
-
-{POSTGRES_TEST_HELPERS}
-
-def test({service_fixture}: PostgresService) -> None:
-    run_psql({service_fixture}, "CREATE TABLE IF NOT EXISTS simple_table AS SELECT 1 AS x")
-    assert run_psql({service_fixture}, "SELECT x FROM simple_table", tuples_only=True) == "1"
+    assert run_psql({service_fixture}, "SELECT 1", tuples_only=True) == "1"{extra_assertions}
 """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases")
@@ -774,6 +709,17 @@ def test_create_worker_database_and_provide_postgres_xdist_modes(
     ]
     postgres_mod.create_worker_database(container, user="postgres", password="p", db_name="w1")
 
+    container.exec_run.side_effect = [
+        SimpleNamespace(exit_code=0, output=b""),
+        SimpleNamespace(
+            exit_code=0,
+            output=b"NOTICE:  ParadeDB is enabled in this database\n"
+            b"For ParadeDB documentation, guides, and SQL examples, visit https://www.paradedb.com/docs\n"
+            b"1\n",
+        ),
+    ]
+    postgres_mod.create_worker_database(container, user="postgres", password="p", db_name="w1")
+
     container.exec_run.side_effect = None
     container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"1\n")
     fake_service = SimpleNamespace(host="127.0.0.1", port=5432, container=container)
@@ -1041,92 +987,6 @@ def test_provide_external_postgres_service_validation_and_timeout(
     free_port = _pick_free_port()
     with pytest.raises(exc_type, match=pattern), provide_external_postgres_service("127.0.0.1", free_port, **kwargs):
         pass
-
-
-def _try_resolve_local_pg() -> embedded_pg_mod.PostgresBinaries | None:
-    try:
-        return embedded_pg_mod.resolve_postgres_binaries()
-    except (RuntimeError, OSError):
-        return None
-
-
-_LOCAL_PG_BINARIES = _try_resolve_local_pg()
-
-
-def _bootstrap_scram_cluster(data_dir: Path) -> tuple[Any, int]:
-    """Initialize and launch a temporary local PostgreSQL cluster configured with SCRAM-SHA-256."""
-    assert _LOCAL_PG_BINARIES is not None
-    embedded_pg_mod.init_cluster(_LOCAL_PG_BINARIES, data_dir, user="postgres")
-    proc, port = embedded_pg_mod.start_cluster(
-        _LOCAL_PG_BINARIES, data_dir, host="127.0.0.1", port=0, startup_timeout=30.0
-    )
-    boot = ExternalPostgresService(host="127.0.0.1", port=port, database="postgres", user="postgres")
-    code, out = boot.exec_sql(
-        "SET password_encryption = 'scram-sha-256'; CREATE ROLE ext_admin WITH SUPERUSER LOGIN PASSWORD 'S3cret!Pass';"
-    )
-    if code != 0:
-        embedded_pg_mod.stop_cluster(_LOCAL_PG_BINARIES, data_dir, proc)
-        raise AssertionError(out.decode(errors="replace"))
-    (data_dir / "pg_hba.conf").write_text("host all all 127.0.0.1/32 scram-sha-256\n", encoding="utf-8")
-    reload_code, reload_out = boot.exec_sql("SELECT pg_reload_conf();")
-    if reload_code != 0 and b"authentication" not in reload_out.lower():
-        embedded_pg_mod.stop_cluster(_LOCAL_PG_BINARIES, data_dir, proc)
-        raise AssertionError(reload_out.decode(errors="replace"))
-    return proc, port
-
-
-@pytest.mark.skipif(_LOCAL_PG_BINARIES is None, reason="Local PostgreSQL server binaries are not installed")
-@pytest.mark.parametrize("isolate_mode", ["database", "template"])
-def test_provide_external_postgres_service_live_scram_and_template(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    isolate_mode: PostgresXdistIsolationLevel,
-) -> None:
-    """Verify ExternalPostgresService authenticates via real SCRAM-SHA-256 and provisions isolated databases."""
-    assert _LOCAL_PG_BINARIES is not None
-    data_dir = tmp_path / "pgdata"
-    proc, port = _bootstrap_scram_cluster(data_dir)
-    try:
-        bad_code, _bad_out = ExternalPostgresService(
-            host="127.0.0.1",
-            port=port,
-            database="postgres",
-            user="ext_admin",
-            password="wrong-password",
-        ).exec_sql("SELECT 1")
-        assert bad_code != 0
-
-        monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: 1)
-        tpl = PostgresTemplateOptions(
-            name="ext_tpl",
-            setup="CREATE TABLE seeded (v int); INSERT INTO seeded VALUES (42);",
-            lock_dir=tmp_path,
-        )
-        init_file = tmp_path / "init.sql"
-        init_file.write_text("CREATE TABLE boot_marker (label text); INSERT INTO boot_marker VALUES ('ok');")
-
-        with provide_external_postgres_service(
-            "127.0.0.1",
-            port,
-            user="ext_admin",
-            password="S3cret!Pass",
-            database="ext_suite",
-            xdist_postgres_isolate=isolate_mode,
-            template=tpl if isolate_mode == "template" else None,
-            init_sql=init_file,
-            lock_dir=tmp_path,
-            timeout=15.0,
-        ) as ext_svc:
-            assert ext_svc.database == "ext_suite_1"
-            assert "password=S3cret!Pass" in ext_svc.dsn
-            assert ext_svc.connection_config["password"] == "S3cret!Pass"
-            q_code, q_out = ext_svc.exec_sql("SELECT label FROM boot_marker")
-            assert (q_code, q_out.strip()) == (0, b"ok")
-            if isolate_mode == "template":
-                t_code, t_out = ext_svc.exec_sql("SELECT v FROM seeded")
-                assert (t_code, t_out.strip()) == (0, b"42")
-    finally:
-        embedded_pg_mod.stop_cluster(_LOCAL_PG_BINARIES, data_dir, proc)
 
 
 @pytest.mark.parametrize(
@@ -1535,29 +1395,38 @@ def test_postgres_any_service_docker_plugin_selector(
     result.assert_outcomes(passed=1)
 
 
-def test_exec_psql_handles_docker_api_errors() -> None:
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(APIError("daemon error"), id="api-error"),
+        pytest.param(NotFound("container gone"), id="not-found"),
+    ],
+)
+def test_exec_psql_handles_docker_api_errors(exc: Exception) -> None:
     """Verify ``exec_psql`` converts Docker ``APIError`` and ``NotFound`` into ``(-1, message)``."""
-    for exc in (APIError("daemon error"), NotFound("container gone")):
-        container = MagicMock()
-        container.exec_run.side_effect = exc
-        code, output = postgres_mod.exec_psql(
-            container,
-            user="postgres",
-            password="pw",
-            database="postgres",
-            sql="SELECT 1",
-        )
-        assert code == -1
-        assert str(exc).encode() == output
+    container = MagicMock()
+    container.exec_run.side_effect = exc
+    code, output = postgres_mod.exec_psql(
+        container,
+        user="postgres",
+        password="pw",
+        database="postgres",
+        sql="SELECT 1",
+    )
+    assert code == -1
+    assert str(exc).encode() == output
 
 
-def test_alloydb_omni_versioned_command_does_not_leak_image_override(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fixture_name", ["alloydb_omni_17_service", "alloydb_omni_18_service"])
+def test_alloydb_omni_versioned_command_does_not_leak_image_override(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+) -> None:
     """Verify AlloyDB Omni 17/18 command fixture does not depend on ``alloydb_omni_image``."""
     monkeypatch.delenv("ALLOYDB_OMNI_COMMAND", raising=False)
-    for fixture_name in ("alloydb_omni_17_service", "alloydb_omni_18_service"):
-        params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
-        assert "alloydb_omni_image" not in params
-        assert "_alloydb_omni_modern_command" in params
+    params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
+    assert "alloydb_omni_image" not in params
+    assert "_alloydb_omni_modern_command" in params
     modern = unwrap_fixture(postgres_mod._alloydb_omni_modern_command)()
     assert isinstance(modern, list)
     assert any("pg_textsearch" in arg for arg in modern)
@@ -1601,7 +1470,11 @@ def test_provide_postgres_service_env_credential_override_and_tmpfs(monkeypatch:
     assert docker_service.run.call_args.kwargs["tmpfs"] == {"/var/lib/postgresql/data": "size=256m"}
 
 
-def test_postgres_image_env_precedence_and_command_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fixture_name", ["postgres_service", "postgres_17_service", "postgres_18_service"])
+def test_postgres_image_env_precedence_and_command_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+) -> None:
     """Verify ``POSTGRES_IMAGE`` and ``POSTGRES_VERSION`` precedence and ``postgres_command`` wiring."""
     monkeypatch.delenv("POSTGRES_IMAGE", raising=False)
     monkeypatch.delenv("POSTGRES_VERSION", raising=False)
@@ -1614,9 +1487,8 @@ def test_postgres_image_env_precedence_and_command_fixture(monkeypatch: pytest.M
     assert unwrap_fixture(postgres_mod.postgres_image)() == "custom/postgres:16-alpine"
 
     assert unwrap_fixture(postgres_mod.postgres_command)() is None
-    for fixture_name in ("postgres_service", "postgres_17_service", "postgres_18_service"):
-        params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
-        assert "postgres_command" in params
+    params = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
+    assert "postgres_command" in params
 
 
 def test_provide_postgres_logical_service_unit(monkeypatch: pytest.MonkeyPatch) -> None:

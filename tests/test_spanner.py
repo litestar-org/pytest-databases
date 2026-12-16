@@ -29,7 +29,7 @@ from pytest_databases.docker.spanner import (
     spanner_connection,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import run_recording_deprecations, unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -245,7 +245,8 @@ def test_bootstrap_spanner_emulator_rest_calls() -> None:
 
 def test_bootstrap_spanner_emulator_handles_409() -> None:
     """Ensure bootstrap_spanner_emulator treats HTTP 409 conflict as success."""
-    with _spanner_loopback_server([409]) as port:
+    recorded_urls: list[str] = []
+    with _spanner_loopback_server([409], recorded_urls=recorded_urls) as port:
         bootstrap_spanner_emulator(
             "127.0.0.1",
             port,
@@ -253,6 +254,9 @@ def test_bootstrap_spanner_emulator_handles_409() -> None:
             instance_name="test-inst",
             database_name="test-db",
         )
+    assert len(recorded_urls) == 2
+    assert recorded_urls[0] == f"http://127.0.0.1:{port}/v1/projects/test-proj/instances"
+    assert recorded_urls[1] == f"http://127.0.0.1:{port}/v1/projects/test-proj/instances/test-inst/databases"
 
 
 def test_bootstrap_spanner_emulator_raises_on_500() -> None:
@@ -283,52 +287,54 @@ def test_send_spanner_request_with_retry_retries_503_then_succeeds(monkeypatch: 
 
 def test_plugin_imports_without_google_cloud_spanner(pytester: pytest.Pytester) -> None:
     """Verify spanner plugin imports cleanly without google-cloud-spanner installed."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"google.cloud.spanner", "google.api_core.client_options", "google.auth.credentials"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.spanner
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.spanner",
+        ("google.cloud.spanner", "google.api_core.client_options", "google.auth.credentials"),
+        expected_attrs=("SpannerService", "provide_spanner_service", "spanner_service"),
+    )
 
 
 def test_service_fixture(pytester: pytest.Pytester) -> None:
-    """Verify spanner_service starts and provisions a database."""
+    """Verify spanner_service starts and provisions a database via REST."""
     pytester.makepyfile("""
-    from google.api_core.client_options import ClientOptions
-    from google.auth.credentials import AnonymousCredentials
-    from google.cloud import spanner
+    import json
+
+    from pytest_databases import helpers
 
     pytest_plugins = ["pytest_databases.docker.spanner"]
 
     def test_spanner_service(spanner_service) -> None:
         assert spanner_service.endpoint == f"{spanner_service.host}:{spanner_service.port}"
+        assert spanner_service.rest_endpoint == f"{spanner_service.host}:{spanner_service.rest_port}"
 
-        spanner_client = spanner.Client(
-            project=spanner_service.project,
-            credentials=AnonymousCredentials(),
-            client_options=ClientOptions(api_endpoint=spanner_service.endpoint),
+        status, body = helpers.http_request(
+            f"http://{spanner_service.rest_endpoint}/v1/{spanner_service.database_path}/sessions",
+            method="POST",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            timeout=5.0,
         )
-        instance = spanner_client.instance(spanner_service.instance_name)
-        database = instance.database(spanner_service.database_name)
-
-        with database.snapshot() as snapshot:
-            resp = next(iter(snapshot.execute_sql("SELECT 1")))
-        assert resp[0] == 1
+        assert status == 200, body.decode("utf-8", errors="replace")
+        session_name = json.loads(body.decode("utf-8"))["name"]
+        try:
+            sql_status, sql_body = helpers.http_request(
+                f"http://{spanner_service.rest_endpoint}/v1/{session_name}:executeSql",
+                method="POST",
+                data=json.dumps({"sql": "SELECT 1"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                timeout=5.0,
+            )
+            assert sql_status == 200, sql_body.decode("utf-8", errors="replace")
+            payload = json.loads(sql_body.decode("utf-8"))
+            assert payload["rows"] == [["1"]]
+        finally:
+            delete_status, delete_body = helpers.http_request(
+                f"http://{spanner_service.rest_endpoint}/v1/{session_name}",
+                method="DELETE",
+                timeout=5.0,
+            )
+            assert delete_status == 200, delete_body.decode("utf-8", errors="replace")
     """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")

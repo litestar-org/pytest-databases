@@ -1,11 +1,17 @@
 name: Documentation Building
 
 on:
-  release:
-    types: [published]
   push:
     branches:
       - main
+    paths:
+      - "docs/**"
+      - "CONTRIBUTING.rst"
+      - "README.md"
+      - "src/pytest_databases/**"
+      - "scripts/build_docs.py"
+      - "pyproject.toml"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
@@ -30,7 +36,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: false
+          enable-cache: true
 
       - name: Set up Python
         run: uv python install 3.12

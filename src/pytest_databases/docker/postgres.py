@@ -435,7 +435,7 @@ def create_worker_database(
         sql="SELECT 1",
         tuples_only=True,
     )
-    if exit_code != 0 or output.strip() != b"1":
+    if exit_code != 0 or _last_output_line(output) != b"1":
         message = f"Verification SELECT against {safe_db!r} failed: {output.decode(errors='replace').strip()}"
         raise RuntimeError(message)
 
@@ -618,7 +618,11 @@ def _provide_postgres_container(
             sql=readiness_sql,
             tuples_only=True,
         )
-        return exit_code == 0 and output.strip() == expected_readiness and tcp_port_open(_service.host, _service.port)
+        return (
+            exit_code == 0
+            and _last_output_line(output) == expected_readiness
+            and tcp_port_open(_service.host, _service.port)
+        )
 
     with docker_service.run(
         image=image,
@@ -2061,3 +2065,9 @@ def _apply_external_init_sql(
     key = simple_string_hash(f"extpg:{target.host}:{target.port}:{target.database}:{fingerprint}")
     with filelock.FileLock(str(base_dir / f"pytest-databases-extpg-init-{key}.lock"), timeout=180.0):
         _run()
+
+
+def _last_output_line(output: bytes) -> bytes:
+    """Return the final stripped non-empty line from subprocess or container output."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1] if lines else b""

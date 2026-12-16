@@ -1000,7 +1000,7 @@ def create_database_from_template(run_sql: SQLRunner, *, template: str, target: 
         f"Failed to clone template database {template_name!r} into {target_name!r}",
     )
     exit_code, output = run_sql(target_name, "SELECT 1", tuples_only=True)
-    if exit_code != 0 or output.strip() != b"1":
+    if exit_code != 0 or _last_output_line(output) != b"1":
         msg = f"Verification SELECT against {target_name!r} failed: {output.decode(errors='replace').strip()}"
         raise RuntimeError(msg)
     return target_name
@@ -1287,7 +1287,13 @@ def _template_exists(run_sql: SQLRunner, name: str) -> bool:
     exit_code, output = run_sql(
         "postgres", f"SELECT 1 FROM pg_database WHERE datname = '{name}' AND datistemplate = true;", tuples_only=True
     )
-    return exit_code == 0 and output.strip() == b"1"
+    return exit_code == 0 and _last_output_line(output) == b"1"
+
+
+def _last_output_line(output: bytes) -> bytes:
+    """Return the final stripped non-empty line from ``psql`` output."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1] if lines else b""
 
 
 def _terminate_backends(run_sql: SQLRunner, database: str) -> None:

@@ -14,6 +14,7 @@ from pytest_databases.docker.hardcharger import (
     exec_hardcharger,
     provide_hardcharger_service,
 )
+from tests.conftest import assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from pytest import Pytester
@@ -22,26 +23,13 @@ if TYPE_CHECKING:
 
 
 def test_plugin_imports_without_adbc_driver_hardcharger(pytester: Pytester) -> None:
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "adbc_driver_hardcharger" or name.startswith("adbc_driver_hardcharger."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.hardcharger
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    """Verify the Hardcharger plugin imports cleanly without optional client libraries."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.hardcharger",
+        ("adbc_driver_hardcharger", "adbc_driver_flightsql"),
+        expected_attrs=("HardchargerService", "provide_hardcharger_service", "hardcharger_service"),
+    )
 
 
 def test_hardcharger_service_properties_and_exec() -> None:
@@ -218,6 +206,7 @@ def chargewire_sign_in(service, password):
 
 
 def test_service_fixture(pytester: Pytester) -> None:
+    """Verify Hardcharger URI, SQL execution, DDL/DML persistence, and Chargewire auth on one container."""
     pytester.makepyfile(f"""
 from pytest_databases.docker.hardcharger import HardchargerService
 
@@ -225,46 +214,21 @@ pytest_plugins = ["pytest_databases.docker.hardcharger"]
 
 {HARDCHARGER_TEST_HELPERS}
 
-def test(hardcharger_service: HardchargerService) -> None:
+def test_select_and_uri(hardcharger_service: HardchargerService) -> None:
     assert run_hardcharger(hardcharger_service, "SELECT 4242 AS answer") == ["answer", "4242"]
     assert hardcharger_service.uri == f"hardcharger://{{hardcharger_service.host}}:{{hardcharger_service.port}}?tls=false"
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
 
 
-def test_service_ddl_dml(pytester: Pytester) -> None:
-    pytester.makepyfile(f"""
-from pytest_databases.docker.hardcharger import HardchargerService
-
-pytest_plugins = ["pytest_databases.docker.hardcharger"]
-
-{HARDCHARGER_TEST_HELPERS}
-
-def test(hardcharger_service: HardchargerService) -> None:
+def test_ddl_dml(hardcharger_service: HardchargerService) -> None:
     \"\"\"Verify tables created by one client invocation are visible to the next.\"\"\"
     run_hardcharger(
         hardcharger_service,
         "CREATE OR REPLACE TABLE test_table (id INTEGER, name VARCHAR); INSERT INTO test_table VALUES (1, 'test');",
     )
     assert run_hardcharger(hardcharger_service, "SELECT id, name FROM test_table") == ["id,name", "1,test"]
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
 
 
-def test_service_published_port_speaks_chargewire(pytester: Pytester) -> None:
-    """The host and port the fixture reports accept the fixture's credentials, and only those."""
-    pytester.makepyfile(f"""
-from pytest_databases.docker.hardcharger import HardchargerService
-
-pytest_plugins = ["pytest_databases.docker.hardcharger"]
-
-{HARDCHARGER_TEST_HELPERS}
-
-def test_sign_in_and_query(hardcharger_service: HardchargerService) -> None:
+def test_chargewire_sign_in_and_auth(hardcharger_service: HardchargerService) -> None:
     status, token = chargewire_sign_in(hardcharger_service, hardcharger_service.password)
     assert status == 200, token
     status, session = chargewire_post(hardcharger_service, "/sessions", {{}}, token["access_token"])
@@ -279,15 +243,13 @@ def test_sign_in_and_query(hardcharger_service: HardchargerService) -> None:
     assert statement["state"] == "succeeded"
     assert [partition["rows"] for partition in statement["result"]["partitions"]] == [1]
 
-
-def test_wrong_password_is_refused(hardcharger_service: HardchargerService) -> None:
     status, error = chargewire_sign_in(hardcharger_service, hardcharger_service.password + "-wrong")
     assert status == 401, error
     assert "invalid_credentials" in str(error)
 """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=2)
+    result.assert_outcomes(passed=3)
 
 
 @pytest.mark.parametrize(

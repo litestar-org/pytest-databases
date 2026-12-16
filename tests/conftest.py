@@ -13,10 +13,10 @@ import platform
 import textwrap
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-
-    import pytest
 
 pytest_plugins = [
     "pytest_databases.docker",
@@ -31,6 +31,25 @@ def scrub_xdist_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remove parent pytest-xdist environment variables before spawning nested subprocesses."""
     for name in _XDIST_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_nested_xdist_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scrub outer xdist variables and default nested pytester -n runs to --dist=load."""
+    scrub_xdist_env(monkeypatch)
+    if "pytester" not in request.fixturenames:
+        return
+    pytester_inst = request.getfixturevalue("pytester")
+    original_run = pytester_inst.runpytest_subprocess
+
+    def _wrapped_runpytest_subprocess(*args: Any, **kwargs: Any) -> Any:
+        has_xdist = any(isinstance(arg, str) and arg.startswith("-n") for arg in args)
+        has_dist = any(isinstance(arg, str) and (arg == "--dist" or arg.startswith("--dist=")) for arg in args)
+        if has_xdist and not has_dist:
+            args = (*args, "--dist=load")
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(pytester_inst, "runpytest_subprocess", _wrapped_runpytest_subprocess)
 
 
 def assert_plugin_imports_without(
@@ -74,7 +93,9 @@ def assert_plugin_imports_without(
             """
         )
     )
-    result = pytester.runpytest_subprocess("-p", "no:sugar", "-p", "pytest_databases", "test_clientless.py")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        result = pytester.runpytest_subprocess("-p", "pytest_databases._service", "test_clientless.py")
     result.assert_outcomes(passed=1)
 
 
@@ -105,7 +126,9 @@ def run_recording_deprecations(pytester: pytest.Pytester, source: str) -> list[s
         """)
     )
     pytester.makepyfile(textwrap.dedent(source))
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-W", "always::DeprecationWarning")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        result = pytester.runpytest_subprocess("-p", "pytest_databases._service", "-W", "always::DeprecationWarning")
     result.assert_outcomes(passed=1)
     return json.loads((pytester.path / "deprecations.json").read_text())
 

@@ -20,7 +20,7 @@ from pytest_databases.docker.mssql import (
     provide_mssql_service,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import PLATFORM_PROCESSOR, unwrap_fixture
+from tests.conftest import PLATFORM_PROCESSOR, assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -31,26 +31,12 @@ if TYPE_CHECKING:
 
 def test_plugin_imports_without_pymssql(pytester: pytest.Pytester) -> None:
     """Verify mssql plugin imports cleanly without pymssql installed."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "pymssql":
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.mssql
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.mssql",
+        ("pymssql", "pyodbc"),
+        expected_attrs=("MSSQLService", "provide_mssql_service", "mssql_service"),
+    )
 
 
 def test_mssql_sqlcmd_fallback_and_images() -> None:
@@ -147,9 +133,27 @@ def mssql_test_helpers() -> str:
 
 
 @pytest.mark.skipif(PLATFORM_PROCESSOR == "arm", reason="SQL Server container image is not supported on ARM")
-@pytest.mark.parametrize("service_fixture", ["mssql_service", "mssql_2022_service", "mssql_2025_service"])
-def test_service_fixture(pytester: pytest.Pytester, mssql_test_helpers: str, service_fixture: str) -> None:
+@pytest.mark.parametrize(
+    ("service_fixtures", "verify_shared_container"),
+    [
+        pytest.param(("mssql_service", "mssql_2022_service"), True, id="mssql-2022"),
+        pytest.param(("mssql_2025_service",), False, id="mssql-2025"),
+    ],
+)
+def test_service_fixture(
+    pytester: pytest.Pytester,
+    mssql_test_helpers: str,
+    service_fixtures: tuple[str, ...],
+    verify_shared_container: bool,
+) -> None:
     """Verify each SQL Server service fixture starts and executes T-SQL queries with custom credentials."""
+    params = ", ".join(service_fixtures)
+    primary = service_fixtures[0]
+    shared_check = (
+        "\n        assert mssql_service.container.id == mssql_2022_service.container.id"
+        if verify_shared_container
+        else ""
+    )
     pytester.makepyfile(f"""
     import pytest
 
@@ -169,8 +173,8 @@ def test_service_fixture(pytester: pytest.Pytester, mssql_test_helpers: str, ser
 
     {mssql_test_helpers}
 
-    def test({service_fixture}):
-        service = {service_fixture}
+    def test({params}):{shared_check}
+        service = {primary}
         assert service.user == "custom_mssql_user"
         assert service.password == "Custom-secret1"
         assert service.database == "custom_mssql_database"

@@ -130,6 +130,7 @@ lint = [
 ]
 test = [
   "coverage[toml]>=6.2",
+  "cryptography",
   "pytest",
   "pytest-cov",
   "pytest-cdist>=0.2",
@@ -340,6 +341,7 @@ docstring-code-line-length = 60
 "src/pytest_databases/helpers.py" = ["S310"]
 "src/pytest_databases/docker/*" = ["S310"]
 "src/pytest_databases/embedded/*" = ["S404"]
+"tests/conftest.py" = ["pytest-fixture-autouse"]
 # Tests can use magic values, assertions, and relative imports
 "tests/**/*" = [
   "PLR2004",

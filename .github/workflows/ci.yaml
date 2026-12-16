@@ -6,8 +6,6 @@ on:
       - main
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -40,14 +38,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
-      - name: Install Python
-        run: uv python install 3.12
-
       - name: Select provider scope
         id: select
         env:
@@ -57,9 +47,7 @@ jobs:
         run: |
           args=(--github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY")
           full_reason=""
-          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            full_reason="nightly schedule"
-          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             full_reason="manual workflow dispatch"
           elif [[ "$LABEL_FULL" == "true" ]]; then
             full_reason="ci:full label"
@@ -71,19 +59,63 @@ jobs:
           else
             args+=(--base-ref "$BASE_SHA" --head-ref "$HEAD_SHA")
           fi
-          uv run --no-project --python 3.12 python -m scripts.ci.select_provider_tests "${args[@]}"
+          python3 -m scripts.ci.select_provider_tests "${args[@]}"
+
+  compatibility-canary:
+    name: Clientless compatibility / Python 3.12 (pytest>=9)
+    if: needs.select.outputs.run_compatibility == 'true'
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Install clientless test dependencies
+        run: uv sync --frozen --no-dev --group test --python 3.12
+
+      - name: Run clientless compatibility tests
+        run: uv run --no-sync python -m scripts.ci.run_tests --compatibility --coverage
+
+      - name: Name raw coverage data
+        run: |
+          if compgen -G ".coverage.*" > /dev/null; then
+            uv run --no-sync coverage combine --append
+          fi
+          mv .coverage .coverage.compatibility
+
+      - name: Upload coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-data-compatibility
+          path: .coverage.compatibility
+          include-hidden-files: true
+          if-no-files-found: ignore
 
   compatibility:
     name: Clientless compatibility / Python ${{ matrix.python-version }} (${{ matrix.pytest-spec }})
-    if: needs.select.outputs.run_compatibility == 'true'
-    needs: select
+    if: >-
+      needs.select.outputs.run_compatibility == 'true' &&
+      needs.quality.result == 'success' &&
+      needs.compatibility-canary.result == 'success'
+    needs: [select, quality, compatibility-canary]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: ${{ matrix.python-version == '3.15' }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.11", "3.13", "3.14", "3.15"]
         pytest-spec: ["pytest>=9"]
         include:
           - python-version: "3.12"
@@ -118,24 +150,7 @@ jobs:
           fi
 
       - name: Run clientless compatibility tests
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-          PYTEST_SPEC: ${{ matrix.pytest-spec }}
-        run: |
-          if [[ "$PYTHON_VERSION" == "3.12" && "$PYTEST_SPEC" == "pytest>=9" ]]; then
-            uv run --no-sync python -m scripts.ci.run_tests --compatibility --coverage
-          else
-            uv run --no-sync python -m scripts.ci.run_tests --compatibility
-          fi
-
-      - name: Upload coverage data
-        if: matrix.python-version == '3.12' && matrix.pytest-spec == 'pytest>=9'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-data-compatibility
-          path: .coverage*
-          include-hidden-files: true
-          if-no-files-found: ignore
+        run: uv run --no-sync python -m scripts.ci.run_tests --compatibility
 
   quality:
     name: Quality
@@ -158,9 +173,12 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --frozen --no-dev --group doc --python 3.12
+        run: uv sync --frozen --no-dev --group lint --group test --python 3.12
 
       - name: Run lint, type checks, and security checks
+        env:
+          UV_FROZEN: "1"
+          UV_NO_SYNC: "1"
         run: make lint
 
       - name: Run CI selector unit tests
@@ -194,8 +212,11 @@ jobs:
 
   provider:
     name: Provider / ${{ matrix.provider }} / Python ${{ matrix.python-version }}
-    if: needs.select.outputs.run_provider_tests == 'true'
-    needs: select
+    if: >-
+      needs.select.outputs.run_provider_tests == 'true' &&
+      needs.quality.result == 'success' &&
+      needs.compatibility-canary.result == 'success'
+    needs: [select, quality, compatibility-canary]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     continue-on-error: ${{ matrix.python-version == '3.15' }}
@@ -222,7 +243,13 @@ jobs:
       - name: Install dependencies
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
-        run: uv sync --frozen --all-extras --no-dev --group test --group extra --python "$PYTHON_VERSION"
+          PROVIDER_EXTRAS: ${{ join(matrix.extras, ' ') }}
+        run: |
+          extra_args=()
+          for extra in $PROVIDER_EXTRAS; do
+            extra_args+=(--extra "$extra")
+          done
+          uv sync --frozen --no-dev --group test --python "$PYTHON_VERSION" "${extra_args[@]}"
 
       - name: Pull provider images
         env:
@@ -246,12 +273,14 @@ jobs:
         env:
           PROVIDER: ${{ matrix.provider }}
         run: |
-          uv run --no-sync coverage combine
+          if compgen -G ".coverage.*" > /dev/null; then
+            uv run --no-sync coverage combine --append
+          fi
           mv .coverage ".coverage.$PROVIDER"
 
       - name: Upload raw coverage data
         if: matrix.python-version == '3.12'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-data-${{ matrix.provider }}
           path: .coverage.${{ matrix.provider }}
@@ -262,8 +291,8 @@ jobs:
     if: >-
       needs.select.outputs.run_provider_tests == 'true' &&
       needs.provider.result == 'success' &&
-      (needs.compatibility.result == 'success' || needs.compatibility.result == 'skipped')
-    needs: [select, compatibility, provider]
+      (needs.compatibility-canary.result == 'success' || needs.compatibility-canary.result == 'skipped')
+    needs: [select, compatibility-canary, provider]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -305,7 +334,7 @@ jobs:
   ci-required:
     name: CI required
     if: ${{ !cancelled() }}
-    needs: [select, quality, compatibility, docs, provider, coverage]
+    needs: [select, quality, compatibility-canary, compatibility, docs, provider, coverage]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -313,36 +342,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
-      - name: Install Python
-        run: uv python install 3.12
-
       - name: Validate required job results
         env:
           SELECT_RESULT: ${{ needs.select.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
+          COMPATIBILITY_CANARY_RESULT: ${{ needs.compatibility-canary.result }}
           COMPATIBILITY_RESULT: ${{ needs.compatibility.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
           PROVIDER_RESULT: ${{ needs.provider.result }}
           COVERAGE_RESULT: ${{ needs.coverage.result }}
           EXPECT_QUALITY: ${{ needs.select.outputs.run_quality }}
+          EXPECT_COMPATIBILITY_CANARY: ${{ needs.select.outputs.run_compatibility }}
           EXPECT_COMPATIBILITY: ${{ needs.select.outputs.run_compatibility }}
           EXPECT_DOCS: ${{ needs.select.outputs.run_docs }}
           EXPECT_PROVIDER: ${{ needs.select.outputs.run_provider_tests }}
           EXPECT_COVERAGE: ${{ needs.select.outputs.run_provider_tests }}
         run: >-
-          uv run --no-sync --python 3.12 python -m scripts.ci.check_required_jobs
+          python3 -m scripts.ci.check_required_jobs
           --select "$SELECT_RESULT"
           --quality "$QUALITY_RESULT"
+          --compatibility-canary "$COMPATIBILITY_CANARY_RESULT"
           --compatibility "$COMPATIBILITY_RESULT"
           --docs "$DOCS_RESULT"
           --provider "$PROVIDER_RESULT"
           --coverage "$COVERAGE_RESULT"
           --expect-quality "$EXPECT_QUALITY"
+          --expect-compatibility-canary "$EXPECT_COMPATIBILITY_CANARY"
           --expect-compatibility "$EXPECT_COMPATIBILITY"
           --expect-docs "$EXPECT_DOCS"
           --expect-provider "$EXPECT_PROVIDER"
