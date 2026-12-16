@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -419,7 +420,7 @@ def test_provide_mongodb_service_replica_set_keyfile_init_js_and_profiling(
     monkeypatch.setattr(mongodb_mod, "get_xdist_worker_num", lambda: None)
     monkeypatch.setattr(mongodb_mod, "tcp_port_open", lambda *_args, **_kwargs: True)
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(mongodb_mod.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     evals: list[list[str]] = []
     mock_container = MagicMock()
@@ -517,3 +518,53 @@ def test_mongodb_set_profiling_level_validation(level: Any, slow_ms: int | None,
     svc = MongoDBService(host="127.0.0.1", port=27017, container=MagicMock())
     with pytest.raises(ValueError, match=pattern):
         svc.set_profiling_level(level, slow_ms=slow_ms)
+
+
+@pytest.mark.parametrize("as_str", [False, True])
+def test_mongodb_propagates_session_lock_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    as_str: bool,
+) -> None:
+    """Verify provide_mongodb_service places replica-set locks and init_js markers inside docker_service.temp_dir."""
+    monkeypatch.setattr(mongodb_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mongodb_mod, "tcp_port_open", lambda *_args, **_kwargs: True)
+
+    session_dir = tmp_path / ("str_dir" if as_str else "path_dir")
+    evals: list[list[str]] = []
+    mock_container = MagicMock()
+    mock_container.id = "mongolockcid01"
+
+    def _exec(cmd: list[str]) -> MagicMock:
+        evals.append(cmd)
+        script = cmd[-1]
+        if "isWritablePrimary" in script:
+            return MagicMock(exit_code=0, output=b"true\n")
+        return MagicMock(exit_code=0, output=b"ok\n1\n")
+
+    mock_container.exec_run.side_effect = _exec
+    mock_docker = MagicMock()
+    mock_docker.temp_dir = str(session_dir) if as_str else session_dir
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=27017,
+        container=mock_container,
+    )
+
+    init_js = "db.t.insertOne({a: 1});"
+    for _ in range(2):
+        with provide_mongodb_service(
+            docker_service=mock_docker,
+            image="mongo:7",
+            name="mongodb",
+            isolation_level="database",
+            replica_set="rs0",
+            init_js=init_js,
+        ):
+            pass
+
+    rs_lock = session_dir / "pytest-databases-mongo-rs-mongolockcid.lock"
+    done_markers = list(session_dir.glob("pytest-databases-init-*.done"))
+    assert rs_lock.exists()
+    assert len(done_markers) == 1
+    assert sum(init_js in cmd[-1] for cmd in evals) == 1

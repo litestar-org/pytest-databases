@@ -105,24 +105,48 @@ The wallet and endpoints are available on the service:
 
 :attr:`~pytest_databases.docker.oracle.OracleADBService.mtls_alias` selects the
 first ``*_high`` ``TCPS`` alias (or falls back to the first rewritten ``TCPS``
-alias), and :meth:`~pytest_databases.docker.oracle.OracleADBService.build_wallet_zip`
+alias), :attr:`~pytest_databases.docker.oracle.OracleADBService.mtls_connection_config`
+returns the keyword arguments for ``oracledb.connect(**...)`` (``user``,
+``password``, ``dsn``, ``config_dir``, ``wallet_location``, and
+``wallet_password``), and
+:meth:`~pytest_databases.docker.oracle.OracleADBService.build_wallet_zip`
 archives host-mapped wallet artifacts (including ``cwallet.sso`` when
 ``include_sso=True`` and lazily synthesized PKCS#12 ``ewallet.p12`` from
 ``ewallet.pem`` when optional ``cryptography`` is installed, omitting
 ``ewallet.p12`` cleanly otherwise).
 
+To connect over mTLS with the extracted wallet:
+
+.. code-block:: python
+
+   import oracledb
+   from pytest_databases.docker.oracle import OracleADBService
+
+
+   def test_adb_mtls_connection(oracle_adb_service: OracleADBService) -> None:
+       with oracledb.connect(**oracle_adb_service.mtls_connection_config) as conn:
+           with conn.cursor() as cur:
+               cur.execute("SELECT 1 FROM dual")
+               assert cur.fetchone()[0] == 1
+
 Parallel Execution
 ------------------
 
 By default, ``xdist_oracle_isolation_level`` returns ``"database"``. Under
-``pytest-xdist``, workers share one container per Oracle flavor
-(``oracle26ai``, ``oracle18c``, and ``oracle_adb``) and each worker receives
-an isolated user named ``<oracle_user>_<worker>`` (for example ``app_0`` and
+``pytest-xdist``, workers share both one container per Oracle flavor
+(``oracle26ai``, ``oracle18c``, and ``oracle_adb``) and one pluggable database
+(``FREEPDB1``, ``xepdb1``, or the ADB PDB) while isolating schemas via
+per-worker users named ``<oracle_user>_<worker>`` (for example ``app_0`` and
 ``app_1``). Both single-process and ``pytest-xdist`` sessions provision the
 active user via :func:`~pytest_databases.docker.oracle.ensure_oracle_user`
 under a cross-worker file lock with identical ``CONNECT``, ``RESOURCE``, and
 ``DBA`` roles plus ``QUOTA UNLIMITED ON USERS``, idempotently tolerating
 ``ORA-01920`` and retrying transient ``ORA-*`` startup or lock errors.
+
+Because workers share the same pluggable database under ``"database"``
+isolation, PDB-wide state (such as public synonyms, ``ALTER SYSTEM`` changes,
+and listener sessions) is shared across workers unless
+``xdist_oracle_isolation_level`` is overridden to ``"server"``.
 
 :meth:`~pytest_databases.docker.oracle.OracleService.exec_sql`,
 :func:`~pytest_databases.docker.oracle.exec_oracle_sql`, and public

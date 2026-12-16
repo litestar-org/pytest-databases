@@ -10,10 +10,12 @@ from docker.errors import APIError
 
 from pytest_databases.docker import cockroachdb
 from pytest_databases.docker.cockroachdb import (
+    DEFAULT_COCKROACHDB_STARTUP_TIMEOUT,
     CockroachDBService,
     _prepare_database,
     cockroachdb_connection,
     cockroachdb_driver_opts,
+    cockroachdb_startup_timeout,
     exec_cockroach_sql,
     provide_cockroachdb_service,
 )
@@ -357,8 +359,9 @@ def test_cockroachdb_service_exec_sql_and_public_helper(
     assert b"boom" in err_out
 
 
-def test_cockroachdb_all_fixtures_inprocess(pytester: Pytester) -> None:
+def test_cockroachdb_all_fixtures_inprocess(monkeypatch: pytest.MonkeyPatch, pytester: Pytester) -> None:
     """Exercise all CockroachDB session fixtures in-process with a mocked provide_cockroachdb_service."""
+    monkeypatch.delenv("COCKROACHDB_STARTUP_TIMEOUT", raising=False)
     pytester.makepyfile("""
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
@@ -384,8 +387,101 @@ def test_cockroachdb_all_fixtures_inprocess(pytester: Pytester) -> None:
 
     def test_all(request):
         with patch.object(crdb_mod, "provide_cockroachdb_service", _fake_provide):
-            for name in ("xdist_cockroachdb_isolation_level", "cockroachdb_image", "cockroachdb_driver_opts", "cockroachdb_service"):
-                assert request.getfixturevalue(name) is not None
+            for name in crdb_mod.__all__:
+                if name.isupper() or name in {
+                    "CockroachDBService",
+                    "cockroachdb_connection",
+                    "exec_cockroach_sql",
+                    "provide_cockroachdb_service",
+                }:
+                    continue
+                value = request.getfixturevalue(name)
+                if name == "cockroachdb_startup_timeout":
+                    assert value == 60
+                else:
+                    assert value is not None
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected"),
+    [
+        pytest.param(None, 60, id="unset"),
+        pytest.param("   ", 60, id="blank"),
+        pytest.param("120", 120, id="positive-int"),
+        pytest.param("0", ValueError, id="zero"),
+        pytest.param("-5", ValueError, id="negative"),
+        pytest.param("abc", ValueError, id="non-int"),
+    ],
+)
+def test_cockroachdb_startup_timeout_fixture_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    expected: int | type[ValueError],
+) -> None:
+    """Verify cockroachdb_startup_timeout honors COCKROACHDB_STARTUP_TIMEOUT and rejects invalid values."""
+    assert DEFAULT_COCKROACHDB_STARTUP_TIMEOUT == 60
+    if env_value is None:
+        monkeypatch.delenv("COCKROACHDB_STARTUP_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("COCKROACHDB_STARTUP_TIMEOUT", env_value)
+
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            unwrap_fixture(cockroachdb_startup_timeout)()
+    else:
+        assert unwrap_fixture(cockroachdb_startup_timeout)() == expected
+
+
+@pytest.mark.parametrize(
+    ("timeout", "should_raise"),
+    [
+        pytest.param(90, False, id="positive"),
+        pytest.param(0, True, id="zero"),
+        pytest.param(-1, True, id="negative"),
+        pytest.param(True, True, id="bool-true"),
+        pytest.param(False, True, id="bool-false"),
+    ],
+)
+def test_provide_cockroachdb_service_timeout_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: int,
+    should_raise: bool,
+) -> None:
+    """Verify provide_cockroachdb_service validates timeout and forwards it to docker_service.run."""
+    monkeypatch.setattr("pytest_databases.docker.cockroachdb.time.sleep", lambda _s: None)
+    monkeypatch.setattr("pytest_databases.docker.cockroachdb.get_xdist_worker_num", lambda: None)
+    mock_docker = MagicMock()
+    mock_container = MagicMock()
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=26257,
+        container=mock_container,
+    )
+
+    if should_raise:
+        with (
+            pytest.raises(ValueError, match="positive integer"),
+            provide_cockroachdb_service(
+                docker_service=mock_docker,
+                isolation_level="database",
+                driver_opts={"sslmode": "disable"},
+                image="cockroachdb/cockroach:latest",
+                timeout=timeout,
+            ),
+        ):
+            pass
+        mock_docker.run.assert_not_called()
+    else:
+        with provide_cockroachdb_service(
+            docker_service=mock_docker,
+            isolation_level="database",
+            driver_opts={"sslmode": "disable"},
+            image="cockroachdb/cockroach:latest",
+            timeout=timeout,
+        ):
+            pass
+        assert mock_docker.run.call_args.kwargs["timeout"] == timeout

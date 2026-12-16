@@ -111,7 +111,7 @@
     "db2": {
       "source_globs": ["src/pytest_databases/docker/db2.py"],
       "test_paths": ["tests/test_db2.py"],
-      "images": ["icr.io/db2_community/db2:12.1.5.0"],
+      "images": ["icr.io/db2_community/db2:12.1.6.0"],
       "docs_globs": ["docs/supported-databases/db2.rst"],
       "workers": 1
     },
@@ -229,7 +229,8 @@
         "mariadb:11.4",
         "mariadb:11.8",
         "mariadb:12.3",
-        "mariadb:13.0"
+        "mariadb:13.0",
+        "mariadb:13.1"
       ],
       "docs_globs": ["docs/supported-databases/mariadb.rst"]
     },
@@ -262,7 +263,8 @@
         "mysql:5.6",
         "mysql:5.7",
         "mysql:8",
-        "mysql:9.7"
+        "mysql:9.7",
+        "mysql:26.10"
       ],
       "docs_globs": ["docs/supported-databases/mysql.rst"]
     },

@@ -113,12 +113,51 @@ def test_mysql_platform_and_legacy_platform_fixture(pytester: pytest.Pytester, m
 
 
 @pytest.mark.parametrize(
+    ("fixture_name", "expected_image", "expected_name"),
+    [
+        ("mysql_8_service", "mysql:8", "mysql-8"),
+        ("mysql_84_service", "mysql:8.4", "mysql-8.4"),
+        ("mysql_96_service", "mysql:9.6", "mysql-9.6"),
+        ("mysql_97_service", "mysql:9.7", "mysql-9.7"),
+        ("mysql_2610_service", "mysql:26.10", "mysql-26.10"),
+    ],
+)
+def test_mysql_modern_service_fixture_contracts(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+    expected_image: str,
+    expected_name: str,
+) -> None:
+    """Verify modern MySQL versioned fixtures pass expected image, name, and native platform."""
+    captured: dict[str, object] = {}
+
+    @contextmanager
+    def fake_provide(**kwargs: object) -> Generator[str, None, None]:
+        captured.update(kwargs)
+        yield "service"
+
+    monkeypatch.setattr(mysql_mod, "provide_mysql_service", fake_provide)
+    request = MagicMock()
+    request._fixturemanager.getfixturedefs.return_value = [SimpleNamespace(func=mysql_mod.platform)]
+    request.getfixturevalue.return_value = "linux/x86_64"
+
+    fixture_gen = unwrap_fixture(getattr(mysql_mod, fixture_name))(
+        request, MagicMock(), "database", "app", "pw", "pw", "db", None
+    )
+    assert next(fixture_gen) == "service"
+    assert captured["image"] == expected_image
+    assert captured["name"] == expected_name
+    assert captured["platform"] is None
+
+
+@pytest.mark.parametrize(
     "service_fixture",
     [
         "mysql_8_service",
         "mysql_56_service",
         "mysql_57_service",
         "mysql_97_service",
+        "mysql_2610_service",
     ],
 )
 def test_service_fixture(pytester: pytest.Pytester, service_fixture: str) -> None:
@@ -297,6 +336,76 @@ def test_provide_mysql_service_xdist_and_retry_exhaustion(
         ),
     ):
         pass
+
+
+@pytest.mark.parametrize("mode", ["standalone", "replication-primary", "replication-replica"])
+def test_mysql_check_short_circuits_when_tcp_port_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """Verify MySQL standalone and replication readiness checks return False without calling exec_run when TCP is closed."""
+    monkeypatch.setattr(mysql_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda _h, _p: True)
+
+    if mode == "standalone":
+        mock_docker = MagicMock()
+        mock_docker.temp_dir = tmp_path
+        mock_container = MagicMock()
+        mock_container.id = None
+        mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+        svc_container = ServiceContainer(host="127.0.0.1", port=33306, container=mock_container)
+        mock_docker.run.return_value.__enter__.return_value = svc_container
+
+        with provide_mysql_service(
+            docker_service=mock_docker,
+            image="mysql:26.10",
+            name="mysql-26.10",
+            isolation_level="database",
+            platform=None,
+            user="app",
+            password="secret",
+            root_password="secret",
+            database="db",
+        ):
+            pass
+
+        check = mock_docker.run.call_args.kwargs["check"]
+        mock_container.exec_run.reset_mock()
+        monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda _h, _p: False)
+        assert check(svc_container) is False
+        mock_container.exec_run.assert_not_called()
+
+        monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda _h, _p: True)
+        assert check(svc_container) is True
+        mock_container.exec_run.assert_called_once()
+        return
+
+    harness = _make_fake_mysql_replication_harness(tmp_path)
+    with provide_mysql_replication_service(
+        harness.docker_service,
+        image="mysql:26.10",
+        name="mysql-repl-check",
+    ):
+        pass
+
+    if mode == "replication-primary":
+        check = harness.run_calls[0]["check"]
+        target_raw = harness.primary_raw
+        target_container = harness.primary_container
+    else:
+        check = harness.run_calls[1]["check"]
+        target_raw = harness.replica_raw
+        target_container = harness.replica_container
+
+    before_calls = len(target_container.calls)
+    monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda _h, _p: False)
+    assert check(target_raw) is False
+    assert len(target_container.calls) == before_calls
+
+    monkeypatch.setattr(mysql_mod, "tcp_port_open", lambda _h, _p: True)
+    assert check(target_raw) is True
+    assert len(target_container.calls) == before_calls + 1
 
 
 def test_mysql_command_env_init_sql_and_exec_sql(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -703,6 +812,8 @@ def test_mysql_root_password_env_override_tmpfs_and_url(monkeypatch: pytest.Monk
     assert unwrap_fixture(mysql_mod.mysql_image)() == "mysql:8.4"
     monkeypatch.setenv("MYSQL_VERSION", "9.7")
     assert unwrap_fixture(mysql_mod.mysql_image)() == "mysql:9.7"
+    monkeypatch.setenv("MYSQL_VERSION", "26.10")
+    assert unwrap_fixture(mysql_mod.mysql_image)() == "mysql:26.10"
     monkeypatch.setenv("MYSQL_IMAGE", "custom/mysql:8.4-custom")
     assert unwrap_fixture(mysql_mod.mysql_image)() == "custom/mysql:8.4-custom"
 

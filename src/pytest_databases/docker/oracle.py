@@ -10,7 +10,6 @@ import os
 import re
 import shlex
 import tarfile
-import tempfile
 import time
 import warnings
 import zipfile
@@ -390,6 +389,34 @@ class OracleADBService(OracleService):
                     return alias
         return next(iter(tcps_entries))
 
+    @property
+    def mtls_connection_config(self) -> dict[str, str]:
+        """Driver keyword arguments for mTLS wallet connections via ``oracledb.connect(**...)``.
+
+        Returns:
+            Dictionary containing ``user``, ``password``, ``dsn``, ``config_dir``, ``wallet_location``,
+            and ``wallet_password``.
+
+        Raises:
+            RuntimeError: If ``wallet_dir`` is unavailable or ``tnsnames.ora`` contains no ``TCPS`` alias.
+        """
+        if self.wallet_dir is None or not self.wallet_dir.is_dir():
+            msg = "Oracle ADB wallet directory is not available; pass wallet_dir when starting the service."
+            raise RuntimeError(msg)
+        alias = self.mtls_alias
+        if alias is None:
+            msg = f"No TCPS mTLS alias found in {self.wallet_dir / 'tnsnames.ora'}."
+            raise RuntimeError(msg)
+        resolved_wallet = str(self.wallet_dir.resolve())
+        return {
+            "user": self.user,
+            "password": self.password,
+            "dsn": alias,
+            "config_dir": resolved_wallet,
+            "wallet_location": resolved_wallet,
+            "wallet_password": self.wallet_password,
+        }
+
     def extract_wallet(self, target_dir: Path) -> Path:
         """Extract the container wallet files into ``target_dir`` and rewrite ``tnsnames.ora`` and ``sqlnet.ora``."""
         return extract_adb_wallet(
@@ -602,9 +629,15 @@ def rewrite_tnsnames(
         Updated ``tnsnames.ora`` text.
     """
     updated = re.sub(r"(\(\s*HOST\s*=\s*)[^)\s]+(\s*\))", rf"\g<1>{host}\2", tns_content, flags=re.IGNORECASE)
-    updated = re.sub(r"(\(\s*PORT\s*=\s*)1521(\s*\))", rf"\g<1>{port}\2", updated, flags=re.IGNORECASE)
+    port_map: dict[str, int] = {"1521": port}
     if tls_port is not None:
-        updated = re.sub(r"(\(\s*PORT\s*=\s*)1522(\s*\))", rf"\g<1>{tls_port}\2", updated, flags=re.IGNORECASE)
+        port_map["1522"] = tls_port
+    updated = re.sub(
+        r"(\(\s*PORT\s*=\s*)(1521|1522)(\s*\))",
+        lambda match: f"{match.group(1)}{port_map.get(match.group(2), match.group(2))}{match.group(3)}",
+        updated,
+        flags=re.IGNORECASE,
+    )
     return re.sub(
         r"(\(\s*SSL_SERVER_DN_MATCH\s*=\s*)(?:YES|ON|TRUE)(\s*\))",
         r"\g<1>NO\2",
@@ -985,7 +1018,12 @@ def exec_sqlplus(
     return exit_code, output.decode("utf-8", errors="replace")
 
 
-def configure_oracle_processes(container: Container, processes: int) -> None:
+def configure_oracle_processes(
+    container: Container,
+    processes: int,
+    *,
+    lock_dir: Path | str | None = None,
+) -> None:
     """Raise the Oracle ``processes`` SPFILE parameter and restart the instance once per container.
 
     Applies ``ALTER SYSTEM SET processes=<n> SCOPE=SPFILE``, restarts ``CDB$ROOT``, and opens any
@@ -995,6 +1033,7 @@ def configure_oracle_processes(container: Container, processes: int) -> None:
     Args:
         container: Running Oracle container handle.
         processes: Positive integer target value for Oracle's ``processes`` initialization parameter.
+        lock_dir: Optional directory for cross-worker lock and completion marker files.
 
     Raises:
         ValueError: If ``processes`` is not a positive integer.
@@ -1020,7 +1059,7 @@ def configure_oracle_processes(container: Container, processes: int) -> None:
             msg = f"Failed to configure Oracle processes={validated} (exit {exit_code}): {detail}"
             raise RuntimeError(msg)
 
-    run_container_init_once(container, "oracle:processes", str(validated), _apply)
+    run_container_init_once(container, "oracle:processes", str(validated), _apply, lock_dir=lock_dir)
 
 
 @contextlib.contextmanager
@@ -1085,6 +1124,7 @@ def provide_oracle_service(
         password=password,
         service_name=service_name,
         system_password=system_password,
+        lock_dir=docker_service.temp_dir,
     )
     with docker_service.run(
         image=image,
@@ -1108,6 +1148,7 @@ def provide_oracle_service(
             system_password=system_password,
             processes=processes,
             init_sql=init_sql,
+            lock_dir=docker_service.temp_dir,
         )
 
 
@@ -1190,6 +1231,7 @@ def provide_oracle_adb_service(
         password=password,
         service_name=default_service_name,
         admin_password=system_password,
+        lock_dir=docker_service.temp_dir,
     )
     with docker_service.run(
         image=image,
@@ -1228,6 +1270,7 @@ def provide_oracle_adb_service(
             service_names=service_names,
             wallet_dir=wallet_dir,
             init_sql=init_sql,
+            lock_dir=docker_service.temp_dir,
         )
 
 
@@ -1790,14 +1833,18 @@ def _resolve_oracle_targets(
 
 
 def _oracle_user_lock(
-    container: Container, *, service_name: str, user: str
+    container: Container,
+    *,
+    service_name: str,
+    user: str,
+    lock_dir: Path | str | None = None,
 ) -> contextlib.AbstractContextManager[object]:
     """Return a cross-process file lock serializing Oracle user provisioning per container/PDB/user."""
     digest = simple_string_hash(f"{service_name}:{user.lower()}")
     return container_file_lock(
         container,
         f"pytest-databases-oracle-user-{{container_id_short}}-{digest}.lock",
-        lock_dir=tempfile.gettempdir(),
+        lock_dir=lock_dir,
         timeout=180.0,
     )
 
@@ -1808,6 +1855,7 @@ def _build_oracle_readiness_check(
     password: str,
     service_name: str,
     system_password: str,
+    lock_dir: Path | str | None = None,
 ) -> Callable[[ServiceContainer], bool]:
     """Build a readiness predicate that provisions ``effective_user`` once and probes ``SELECT 1 FROM dual``."""
     user_provisioned = False
@@ -1823,6 +1871,7 @@ def _build_oracle_readiness_check(
                 password=password,
                 service_name=service_name,
                 system_password=system_password,
+                lock_dir=lock_dir,
             ):
                 return False
             user_provisioned = True
@@ -1847,16 +1896,18 @@ def _finalize_oracle_service(
     system_password: str,
     processes: int | None,
     init_sql: str | Path | Sequence[str | Path] | None,
+    lock_dir: Path | str | None = None,
 ) -> OracleService:
     """Apply optional SPFILE ``processes`` configuration, execute ``init_sql``, and return ``OracleService``."""
     if processes is not None:
-        configure_oracle_processes(service.container, processes)
+        configure_oracle_processes(service.container, processes, lock_dir=lock_dir)
     _apply_oracle_init_sql(
         service.container,
         service_name=service_name,
         user=user,
         password=password,
         init_sql=init_sql,
+        lock_dir=lock_dir,
     )
     return OracleService(
         host=service.host,
@@ -1899,6 +1950,7 @@ def _build_oracle_adb_readiness_check(
     password: str,
     service_name: str,
     admin_password: str,
+    lock_dir: Path | str | None = None,
 ) -> Callable[[ServiceContainer], bool]:
     """Build a readiness predicate that provisions ADB user/ORDS schema once and probes ``SELECT 1 FROM dual``."""
     user_provisioned = False
@@ -1915,6 +1967,7 @@ def _build_oracle_adb_readiness_check(
                     password=password,
                     service_name=service_name,
                     admin_password=admin_password,
+                    lock_dir=lock_dir,
                 )
             except RuntimeError:
                 return False
@@ -1945,6 +1998,7 @@ def _finalize_oracle_adb_service(
     service_names: tuple[str, ...],
     wallet_dir: Path | None,
     init_sql: str | Path | Sequence[str | Path] | None,
+    lock_dir: Path | str | None = None,
 ) -> OracleADBService:
     """Run ``init_sql``, resolve ADB endpoints and wallet extraction, and return ``OracleADBService``."""
     _apply_oracle_init_sql(
@@ -1953,6 +2007,7 @@ def _finalize_oracle_adb_service(
         user=user,
         password=password,
         init_sql=init_sql,
+        lock_dir=lock_dir,
     )
     tls_port, ords_port, mongo_port, extracted_wallet_dir = _resolve_adb_endpoints(service, wallet_dir)
     return OracleADBService(
@@ -1980,6 +2035,7 @@ def _provision_oracle_app_user(
     password: str,
     service_name: str,
     system_password: str,
+    lock_dir: Path | str | None = None,
 ) -> bool:
     """Ensure ``user`` exists with ``CONNECT, RESOURCE, DBA`` and unlimited ``USERS`` quota."""
     sys_exit, sys_out = _exec_sqlplus(
@@ -1992,7 +2048,7 @@ def _provision_oracle_app_user(
     )
     if sys_exit != 0 or sys_out.strip() != b"1":
         return False
-    with _oracle_user_lock(container, service_name=service_name, user=user):
+    with _oracle_user_lock(container, service_name=service_name, user=user, lock_dir=lock_dir):
         return ensure_oracle_user(
             container,
             user=user,
@@ -2009,6 +2065,7 @@ def _provision_oracle_adb_app_user(
     password: str,
     service_name: str,
     admin_password: str,
+    lock_dir: Path | str | None = None,
 ) -> bool:
     """Ensure ``user`` exists and is ORDS-enabled inside an Oracle ADB-Free container."""
     admin_exit, admin_out = _exec_sqlplus(
@@ -2021,7 +2078,7 @@ def _provision_oracle_adb_app_user(
     )
     if admin_exit != 0 or admin_out.strip() != b"1":
         return False
-    with _oracle_user_lock(container, service_name=service_name, user=user):
+    with _oracle_user_lock(container, service_name=service_name, user=user, lock_dir=lock_dir):
         ensure_oracle_adb_user(
             container,
             user=user,
@@ -2103,6 +2160,7 @@ def _apply_oracle_init_sql(
     user: str,
     password: str,
     init_sql: str | Path | Sequence[str | Path] | None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Execute ``init_sql`` scripts once per ``(container, service_name, user)``."""
     run_container_init_scripts(
@@ -2119,7 +2177,7 @@ def _apply_oracle_init_sql(
         ),
         error_prefix=f"Oracle init_sql failed for {user!r} on {service_name!r}",
         separator="\n/\n",
-        lock_dir=tempfile.gettempdir(),
+        lock_dir=lock_dir,
     )
 
 

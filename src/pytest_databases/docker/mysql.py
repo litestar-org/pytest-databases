@@ -51,6 +51,7 @@ __all__ = (
     "mysql_84_service",
     "mysql_96_service",
     "mysql_97_service",
+    "mysql_2610_service",
     "mysql_database",
     "mysql_image",
     "mysql_password",
@@ -315,8 +316,10 @@ def provide_mysql_service(
     )
 
     def check(_service: ServiceContainer) -> bool:
+        if not tcp_port_open(_service.host, _service.port):
+            return False
         code, _ = exec_mysql(_service.container, "SELECT 1", user="root", password=effective_root_password)
-        return code == 0 and tcp_port_open(_service.host, _service.port)
+        return code == 0
 
     with docker_service.run(
         image=image,
@@ -812,6 +815,12 @@ mysql_97_service = _make_mysql_modern_service_fixture(
     "mysql:9.7",
     "mysql-9.7",
     "Provide a running MySQL 9.7 container service.",
+)
+mysql_2610_service = _make_mysql_modern_service_fixture(
+    "mysql_2610_service",
+    image="mysql:26.10",
+    name="mysql-26.10",
+    doc="Session-scoped MySQL 26.10 Innovation service fixture.",
 )
 
 

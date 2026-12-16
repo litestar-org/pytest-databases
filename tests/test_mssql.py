@@ -275,7 +275,9 @@ def test_provide_mssql_service_and_prepare_database_branches(
     assert mock_docker.run.call_args.kwargs["name"] == expected_name
     assert check(svc_container) is True
     monkeypatch.setattr("pytest_databases.docker.mssql.tcp_port_open", lambda _h, _p: False)
+    exec_calls_before = mock_container.exec_run.call_count
     assert check(svc_container) is False
+    assert mock_container.exec_run.call_count == exec_calls_before
     monkeypatch.setattr("pytest_databases.docker.mssql.tcp_port_open", lambda _h, _p: True)
     mock_container.exec_run.side_effect = APIError("boom")
     assert check(svc_container) is False
@@ -459,3 +461,113 @@ def test_mssql_login_url_connection_config_and_version_env(monkeypatch: pytest.M
     assert unwrap_fixture(mssql.mssql_image)(img22, img25) == img22
     monkeypatch.setenv("MSSQL_IMAGE", "custom/mssql:2025-custom")
     assert unwrap_fixture(mssql.mssql_image)(img22, img25) == "custom/mssql:2025-custom"
+
+
+def test_exec_sqlcmd_caches_discovered_binary_per_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exec_sqlcmd caches discovered sqlcmd binary per container ID and evicts stale entries."""
+    monkeypatch.setattr(mssql, "_SQLCMD_CACHE", {})
+
+    container_a = MagicMock()
+    container_a.id = "mssql-container-aaa111"
+    container_a.exec_run.side_effect = [
+        MagicMock(exit_code=127, output=b"executable file not found"),
+        MagicMock(exit_code=0, output=b"1\n"),
+    ]
+    assert exec_sqlcmd(container_a, "SELECT 1") == (0, b"1\n")
+    assert container_a.exec_run.call_count == 2
+    assert container_a.exec_run.call_args_list[0].args[0][0] == "/opt/mssql-tools18/bin/sqlcmd"
+    assert container_a.exec_run.call_args_list[1].args[0][0] == "/opt/mssql-tools/bin/sqlcmd"
+
+    container_a.exec_run.reset_mock()
+    container_a.exec_run.side_effect = [MagicMock(exit_code=0, output=b"2\n")]
+    assert exec_sqlcmd(container_a, "SELECT 2") == (0, b"2\n")
+    assert container_a.exec_run.call_count == 1
+    assert container_a.exec_run.call_args_list[0].args[0][0] == "/opt/mssql-tools/bin/sqlcmd"
+
+    container_b = MagicMock()
+    container_b.id = "mssql-container-bbb222"
+    container_b.exec_run.return_value = MagicMock(exit_code=0, output=b"3\n")
+    assert exec_sqlcmd(container_b, "SELECT 3") == (0, b"3\n")
+    assert container_b.exec_run.call_count == 1
+    assert container_b.exec_run.call_args_list[0].args[0][0] == "/opt/mssql-tools18/bin/sqlcmd"
+
+    container_a.exec_run.reset_mock()
+    container_a.exec_run.side_effect = [
+        MagicMock(exit_code=127, output=b"no such file"),
+        MagicMock(exit_code=127, output=b"executable file not found"),
+        MagicMock(exit_code=0, output=b"4\n"),
+    ]
+    assert exec_sqlcmd(container_a, "SELECT 4") == (0, b"4\n")
+    assert container_a.exec_run.call_count == 3
+    assert container_a.exec_run.call_args_list[0].args[0][0] == "/opt/mssql-tools/bin/sqlcmd"
+    assert container_a.exec_run.call_args_list[1].args[0][0] == "/opt/mssql-tools18/bin/sqlcmd"
+    assert container_a.exec_run.call_args_list[2].args[0][0] == "sqlcmd"
+
+    container_a.exec_run.reset_mock()
+    container_a.exec_run.side_effect = [MagicMock(exit_code=0, output=b"5\n")]
+    assert exec_sqlcmd(container_a, "SELECT 5") == (0, b"5\n")
+    assert container_a.exec_run.call_count == 1
+    assert container_a.exec_run.call_args_list[0].args[0][0] == "sqlcmd"
+
+
+@pytest.mark.parametrize(
+    ("container_id", "should_cache"),
+    [
+        pytest.param("  mssql-trimmed-id  ", True, id="trimmed-string-id"),
+        pytest.param("   ", False, id="blank-string-id"),
+        pytest.param(MagicMock(), False, id="mock-non-string-id"),
+    ],
+)
+def test_exec_sqlcmd_cache_key_filtering_and_bound(
+    monkeypatch: pytest.MonkeyPatch,
+    container_id: object,
+    should_cache: bool,
+) -> None:
+    """Verify _SQLCMD_CACHE skips non-string/blank IDs and bounds entries at _SQLCMD_CACHE_MAX_ENTRIES."""
+    monkeypatch.setattr(mssql, "_SQLCMD_CACHE", {})
+    container = MagicMock()
+    container.id = container_id
+    container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+
+    assert exec_sqlcmd(container, "SELECT 1") == (0, b"1\n")
+    assert bool(mssql._SQLCMD_CACHE) is should_cache
+
+    monkeypatch.setattr(mssql, "_SQLCMD_CACHE", {})
+    monkeypatch.setattr(mssql, "_SQLCMD_CACHE_MAX_ENTRIES", 2)
+    for idx in range(3):
+        bounded_container = MagicMock()
+        bounded_container.id = f"cid-{idx}"
+        bounded_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+        exec_sqlcmd(bounded_container, "SELECT 1")
+    assert list(mssql._SQLCMD_CACHE) == ["cid-1", "cid-2"]
+
+
+def test_mssql_propagates_session_lock_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify provide_mssql_service writes database lock and init marker files under docker_service.temp_dir."""
+    monkeypatch.setattr(mssql, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mssql, "_SQLCMD_CACHE", {})
+    mock_container = MagicMock()
+    mock_container.id = "mssqlcid123456"
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker = MagicMock()
+    mock_docker.temp_dir = tmp_path
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=1433,
+        container=mock_container,
+    )
+
+    with provide_mssql_service(
+        docker_service=mock_docker,
+        xdist_mssql_isolation_level="database",
+        image="mcr.microsoft.com/mssql/server:2022-latest",
+        name="mssql",
+        mssql_user="sa",
+        mssql_password="Secret-password1",
+        mssql_database="appdb",
+        init_sql="SELECT 1;",
+    ):
+        pass
+
+    assert (tmp_path / "pytest-databases-mssql-mssqlcid1234.lock").exists()
+    assert len(list(tmp_path.glob("pytest-databases-init-*.done"))) == 1

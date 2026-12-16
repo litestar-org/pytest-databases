@@ -9,7 +9,6 @@ import os
 import re
 import secrets
 import shlex
-import tempfile
 import time
 import warnings
 from dataclasses import dataclass
@@ -269,6 +268,7 @@ def provide_mongodb_service(
             slow_ms=slow_ms,
             timeout=timeout,
             pause=pause,
+            lock_dir=docker_service.temp_dir,
         )
         yield handle
 
@@ -496,22 +496,30 @@ def _finalize_mongodb_service(
     slow_ms: int | None,
     timeout: int,
     pause: float,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Initialize replica set primary election, run ``init_js`` once, and configure profiling."""
     if service.replica_set is not None:
-        _ensure_mongodb_replica_set(service, timeout=timeout, pause=pause)
+        _ensure_mongodb_replica_set(service, timeout=timeout, pause=pause, lock_dir=lock_dir)
     run_container_init_scripts(
         service.container,
         f"mongodb:{service.database}",
         init_js,
         service.exec_js,
         error_prefix=f"MongoDB init_js failed on database {service.database!r}",
+        lock_dir=lock_dir,
     )
     if profiling_level is not None:
         service.set_profiling_level(profiling_level, slow_ms=slow_ms)
 
 
-def _ensure_mongodb_replica_set(service: MongoDBService, *, timeout: int, pause: float) -> None:
+def _ensure_mongodb_replica_set(
+    service: MongoDBService,
+    *,
+    timeout: int,
+    pause: float,
+    lock_dir: Path | str | None = None,
+) -> None:
     """Initiate a single-node replica set idempotently and wait until it becomes writable ``PRIMARY``."""
     rs_config = json.dumps({"_id": service.replica_set, "members": [{"_id": 0, "host": "localhost:27017"}]})
     init_script = (
@@ -527,7 +535,7 @@ def _ensure_mongodb_replica_set(service: MongoDBService, *, timeout: int, pause:
     with container_file_lock(
         service.container,
         "pytest-databases-mongo-rs-{container_id_short}.lock",
-        lock_dir=tempfile.gettempdir(),
+        lock_dir=lock_dir,
         timeout=120.0,
     ):
         code, output = service.exec_js(init_script, database="admin")

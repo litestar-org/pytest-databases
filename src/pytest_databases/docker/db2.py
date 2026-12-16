@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import filelock
 import pytest
+from docker.errors import DockerException
 
 from pytest_databases.helpers import (
     container_file_lock,
@@ -59,10 +60,11 @@ __all__ = (
     "xdist_db2_isolation_level",
 )
 
-DEFAULT_DB2_IMAGE = "icr.io/db2_community/db2:12.1.5.0"
+DEFAULT_DB2_IMAGE = "icr.io/db2_community/db2:12.1.6.0"
 DEFAULT_DB2_IPC_MODE = "host"
 DB2_PORT = 50000
 DB2_MAX_DB_NAME_LENGTH = 8
+_DB2_XDIST_INITIAL_DBNAME = "ptdb_0"
 _DB2_INIT_LOCK_TIMEOUT = 300.0
 _DB2_CONTAINER_LOCK_FILE = f"/{'tmp'}/pytest_databases_db2_init.lock"
 _DB2_4K_REGISTRY_SETTINGS: tuple[tuple[str, str], ...] = (("DB2_4K_DEVICE_SUPPORT", "ON"), ("DB2_DIRECT_IO", "NO"))
@@ -579,8 +581,7 @@ def _resolve_db2_targets(
         return "db2", validate_db2_database_name(db2_dbname), False
     if isolation_level == "server":
         return f"db2_{worker_num}", validate_db2_database_name(db2_dbname), True
-    initial_db = validate_db2_database_name(os.getenv("DB2_DBNAME", "pytestdb"))
-    return "db2", initial_db, False
+    return "db2", validate_db2_database_name(_DB2_XDIST_INITIAL_DBNAME), False
 
 
 def _collect_db2_registry_settings(
@@ -645,7 +646,7 @@ def _is_missing_db2_database_error(err_text: str) -> bool:
 def _raise_if_fatal_db2_failure(container: Container, db_name: str, err_text: str) -> None:
     """Raise ``RuntimeError`` immediately when CLP output or container logs contain a fatal Db2 startup marker."""
     raw_logs: object = None
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(DockerException, OSError):
         raw_logs = container.logs(tail=100)
     log_text = ""
     if isinstance(raw_logs, (bytes, bytearray)):

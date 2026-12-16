@@ -60,6 +60,7 @@ def test_mariadb_performance_schema_and_version_fixtures() -> None:
         "mariadb_118_service",
         "mariadb_123_service",
         "mariadb_130_service",
+        "mariadb_131_service",
     ],
 )
 def test_service_fixture(pytester: pytest.Pytester, service_fixture: str) -> None:
@@ -193,7 +194,9 @@ def test_provide_mariadb_service_xdist_and_retry_exhaustion(
     assert mock_docker.run.call_args.kwargs["name"] == expected_name
     assert check(svc_container) is True
     monkeypatch.setattr("pytest_databases.docker.mariadb.tcp_port_open", lambda _h, _p: False)
+    mock_container.exec_run.reset_mock()
     assert check(svc_container) is False
+    mock_container.exec_run.assert_not_called()
     monkeypatch.setattr("pytest_databases.docker.mariadb.tcp_port_open", lambda _h, _p: True)
     mock_container.exec_run.side_effect = APIError("not ready")
     assert check(svc_container) is False
@@ -549,5 +552,82 @@ def test_mariadb_root_password_env_override_tmpfs_and_url(monkeypatch: pytest.Mo
     assert unwrap_fixture(mariadb_mod.mariadb_image)() == "mariadb:11.4"
     monkeypatch.setenv("MARIADB_VERSION", "11.8")
     assert unwrap_fixture(mariadb_mod.mariadb_image)() == "mariadb:11.8"
+    monkeypatch.setenv("MARIADB_VERSION", "13.1")
+    assert unwrap_fixture(mariadb_mod.mariadb_image)() == "mariadb:13.1"
     monkeypatch.setenv("MARIADB_IMAGE", "custom/mariadb:11.8-custom")
     assert unwrap_fixture(mariadb_mod.mariadb_image)() == "custom/mariadb:11.8-custom"
+
+
+def test_mariadb_check_short_circuits_when_tcp_port_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MariaDB readiness check skips exec_mariadb when the host TCP port is not open."""
+    monkeypatch.setattr(mariadb_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(mariadb_mod, "tcp_port_open", lambda _h, _p: False)
+    mock_container = MagicMock()
+    mock_container.id = None
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    svc_container = ServiceContainer(host="127.0.0.1", port=33306, container=mock_container)
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = svc_container
+
+    with provide_mariadb_service(
+        docker_service=mock_docker,
+        image="mariadb:11.4",
+        name="mariadb-11.4",
+        isolation_level="database",
+        user="app",
+        password="secret",
+        root_password="secret",
+        database="db",
+    ):
+        pass
+
+    check = mock_docker.run.call_args.kwargs["check"]
+    mock_container.exec_run.reset_mock()
+    assert check(svc_container) is False
+    mock_container.exec_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected_image", "expected_name"),
+    [
+        ("mariadb_113_service", "mariadb:11.3", "mariadb-11.3"),
+        ("mariadb_114_service", "mariadb:11.4", "mariadb-11.4"),
+        ("mariadb_118_service", "mariadb:11.8", "mariadb-11.8"),
+        ("mariadb_122_service", "mariadb:12.2", "mariadb-12.2"),
+        ("mariadb_123_service", "mariadb:12.3", "mariadb-12.3"),
+        ("mariadb_130_service", "mariadb:13.0", "mariadb-13.0"),
+        ("mariadb_131_service", "mariadb:13.1", "mariadb-13.1"),
+    ],
+)
+def test_mariadb_versioned_service_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    fixture_name: str,
+    expected_image: str,
+    expected_name: str,
+) -> None:
+    """Verify versioned MariaDB fixtures forward their pinned image and container name."""
+    assert fixture_name in mariadb_mod.__all__
+    captured: dict[str, Any] = {}
+
+    @contextmanager
+    def _spy_provide(**kwargs: Any) -> Generator[mariadb_mod.MariaDBService, None, None]:
+        captured.update(kwargs)
+        yield mariadb_mod.MariaDBService(
+            host="127.0.0.1",
+            port=3306,
+            container=MagicMock(),
+            db=kwargs["database"],
+            user=kwargs["user"],
+            password=kwargs["password"],
+        )
+
+    monkeypatch.setattr(mariadb_mod, "provide_mariadb_service", _spy_provide)
+    fixture_fn = unwrap_fixture(getattr(mariadb_mod, fixture_name))
+    gen = fixture_fn(MagicMock(), "database", "app", "secret", "root-secret", "db", None)
+    svc = next(gen)
+    assert svc.db == "db"
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    assert captured["image"] == expected_image
+    assert captured["name"] == expected_name
