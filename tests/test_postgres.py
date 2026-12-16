@@ -22,9 +22,11 @@ from pytest_databases.docker.postgres import (
     PostgresService,
     PostgresTemplateOptions,
     build_alloydb_omni_command,
+    build_postgres_command,
     clone_template_database,
     drop_database_force,
     make_connection_string,
+    provide_default_postgres_session,
     provide_external_postgres_service,
     provide_postgres_connection,
     provide_postgres_logical_service,
@@ -301,6 +303,7 @@ def run_psql(service, sql, *, database=None, tuples_only=False):
         ("postgres_16_service", False, None),
         ("postgres_17_service", False, None),
         ("postgres_18_service", True, None),
+        ("postgres_19_service", True, None),
         ("alloydb_omni_service", True, None),
         ("alloydb_omni_15_service", False, None),
         ("alloydb_omni_16_service", False, None),
@@ -313,11 +316,13 @@ def run_psql(service, sql, *, database=None, tuples_only=False):
         ("pgvector_16_service", False, None),
         ("pgvector_17_service", False, None),
         ("pgvector_18_service", False, "PGVECTOR_18_PORT"),
+        ("pgvector_19_service", False, "PGVECTOR_19_PORT"),
         ("paradedb_service", True, None),
         ("paradedb_15_service", False, None),
         ("paradedb_16_service", False, None),
         ("paradedb_17_service", False, None),
         ("paradedb_18_service", False, "PARADEDB_18_PORT"),
+        ("paradedb_19_service", False, "PARADEDB_19_PORT"),
     ],
 )
 def test_service_fixture(
@@ -635,9 +640,22 @@ def test_provide_postgres_service_template_isolation(
     ],
 )
 def test_family_services_forward_template_options(fixture_name: str) -> None:
-    """Verify every PostgreSQL family service fixture requests ``postgres_template_options``."""
+    """Verify every PostgreSQL family service fixture requests its flavor template and isolation fixtures."""
     parameters = inspect.signature(unwrap_fixture(getattr(postgres_mod, fixture_name))).parameters
-    assert "postgres_template_options" in parameters, fixture_name
+    if fixture_name.startswith("pgvector"):
+        expected_template = "pgvector_template_options"
+        expected_isolation = "xdist_pgvector_isolation_level"
+    elif fixture_name.startswith("paradedb"):
+        expected_template = "paradedb_template_options"
+        expected_isolation = "xdist_paradedb_isolation_level"
+    elif fixture_name.startswith("alloydb_omni"):
+        expected_template = "alloydb_omni_template_options"
+        expected_isolation = "xdist_alloydb_omni_isolation_level"
+    else:
+        expected_template = "postgres_template_options"
+        expected_isolation = "xdist_postgres_isolation_level"
+    assert expected_template in parameters, fixture_name
+    assert expected_isolation in parameters, fixture_name
 
 
 def test_family_services_template_count() -> None:
@@ -655,7 +673,7 @@ def test_family_services_template_count() -> None:
             "postgres_any_service",
         }
     ]
-    assert len(service_fixtures) == 29
+    assert len(service_fixtures) == 32
 
 
 def test_xdist_isolate_template(pytester: pytest.Pytester) -> None:
@@ -862,9 +880,18 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             patch.object(postgres_mod, "provide_postgres_connection", _fake_provide_conn),
         ):
             for name in postgres_mod.__all__:
-                if name.endswith(("_port", "_image", "_service", "_connection")) or name.startswith(
-                    ("postgres_", "xdist_")
-                ):
+                if name.endswith((
+                    "_port",
+                    "_image",
+                    "_service",
+                    "_connection",
+                    "_startup_timeout",
+                    "_template_name",
+                    "_template_setup",
+                    "_template_lock_dir",
+                    "_template_fingerprint_sources",
+                    "_template_options",
+                )) or name.startswith(("postgres_", "xdist_")):
                     if name in {
                         "ExternalPostgresService",
                         "PostgresReplicationService",
@@ -883,7 +910,15 @@ def test_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
                     }:
                         continue
                     val = request.getfixturevalue(name)
-                    if name.endswith("_port") or name in {"postgres_external_host", "postgres_command"}:
+                    if name.endswith("_port") or name in {
+                        "postgres_external_host",
+                        "postgres_command",
+                        "postgres_shm_size",
+                        "postgres_mem_limit",
+                        "postgres_tmpfs",
+                        "postgres_env",
+                        "postgres_gucs",
+                    }:
                         assert val is None
             with pytest.raises(pytest.skip.Exception):
                 request.getfixturevalue("postgres_external_service")
@@ -1283,16 +1318,83 @@ def test_provide_postgres_and_external_template_init_sql_skip_duplicate_post_clo
 
 
 @pytest.mark.parametrize(
-    ("fixture_name", "expected_timeout", "expected_shm", "expected_init_sql", "expect_cmd"),
+    (
+        "fixture_name",
+        "expected_timeout",
+        "expected_shm",
+        "expected_isolate",
+        "expected_template_name",
+        "expected_init_sql",
+        "expect_cmd",
+    ),
     [
-        pytest.param("postgres_service", 60, None, None, None, id="postgres"),
-        pytest.param("pgvector_service", 60, None, PGVECTOR_INIT_SQL, None, id="pgvector"),
-        pytest.param("pgvector_16_service", 60, None, PGVECTOR_INIT_SQL, None, id="pgvector-16"),
-        pytest.param("paradedb_service", 60, None, None, None, id="paradedb"),
-        pytest.param("alloydb_omni_service", 90, "256m", ALLOYDB_OMNI_INIT_SQL, "full", id="alloydb-omni"),
-        pytest.param("alloydb_omni_15_service", 90, "256m", ALLOYDB_OMNI_INIT_SQL, "legacy", id="alloydb-omni-15"),
-        pytest.param("alloydb_omni_16_service", 90, "256m", ALLOYDB_OMNI_INIT_SQL, "legacy", id="alloydb-omni-16"),
-        pytest.param("alloydb_omni_18_service", 90, "256m", ALLOYDB_OMNI_INIT_SQL, "full", id="alloydb-omni-18"),
+        pytest.param("postgres_service", 60, "128m", "database", "pg_tpl", None, None, id="postgres"),
+        pytest.param("postgres_19_service", 60, "128m", "database", "pg_tpl", None, None, id="postgres-19"),
+        pytest.param(
+            "pgvector_service", 65, "128m", "template", "pgvector_tpl", PGVECTOR_INIT_SQL, None, id="pgvector"
+        ),
+        pytest.param(
+            "pgvector_16_service",
+            65,
+            "128m",
+            "template",
+            "pgvector_tpl",
+            PGVECTOR_INIT_SQL,
+            None,
+            id="pgvector-16",
+        ),
+        pytest.param(
+            "pgvector_19_service",
+            65,
+            "128m",
+            "template",
+            "pgvector_tpl",
+            PGVECTOR_INIT_SQL,
+            None,
+            id="pgvector-19",
+        ),
+        pytest.param("paradedb_service", 70, "128m", "server", "paradedb_tpl", None, None, id="paradedb"),
+        pytest.param("paradedb_19_service", 70, "128m", "server", "paradedb_tpl", None, None, id="paradedb-19"),
+        pytest.param(
+            "alloydb_omni_service",
+            90,
+            "256m",
+            "template",
+            "alloydb_tpl",
+            ALLOYDB_OMNI_INIT_SQL,
+            "full",
+            id="alloydb-omni",
+        ),
+        pytest.param(
+            "alloydb_omni_15_service",
+            90,
+            "256m",
+            "template",
+            "alloydb_tpl",
+            ALLOYDB_OMNI_INIT_SQL,
+            "legacy",
+            id="alloydb-omni-15",
+        ),
+        pytest.param(
+            "alloydb_omni_16_service",
+            90,
+            "256m",
+            "template",
+            "alloydb_tpl",
+            ALLOYDB_OMNI_INIT_SQL,
+            "legacy",
+            id="alloydb-omni-16",
+        ),
+        pytest.param(
+            "alloydb_omni_18_service",
+            90,
+            "256m",
+            "template",
+            "alloydb_tpl",
+            ALLOYDB_OMNI_INIT_SQL,
+            "full",
+            id="alloydb-omni-18",
+        ),
     ],
 )
 def test_family_services_forward_runtime_options_and_init_sql(
@@ -1300,10 +1402,12 @@ def test_family_services_forward_runtime_options_and_init_sql(
     fixture_name: str,
     expected_timeout: int,
     expected_shm: str | None,
+    expected_isolate: PostgresXdistIsolationLevel,
+    expected_template_name: str,
     expected_init_sql: tuple[str, ...] | None,
     expect_cmd: str | None,
 ) -> None:
-    """Verify generated PostgreSQL family fixtures forward timeout, shm_size, command, and init_sql."""
+    """Verify generated PostgreSQL family fixtures forward flavor isolation, template, tuning, and init_sql."""
     captured: list[dict[str, Any]] = []
 
     @contextmanager
@@ -1317,18 +1421,32 @@ def test_family_services_forward_runtime_options_and_init_sql(
     fixture_params = list(inspect.signature(fixture_fn).parameters)
     sample_values: dict[str, Any] = {
         "docker_service": MagicMock(),
-        "postgres_image": "postgres:18",
-        "pgvector_image": "pgvector/pgvector:pg18",
-        "paradedb_image": "paradedb/paradedb:latest-pg18",
+        "postgres_image": "postgres:19",
+        "pgvector_image": "pgvector/pgvector:pg19",
+        "paradedb_image": "paradedb/paradedb:latest-pg19",
         "alloydb_omni_image": "gcr.io/alloydb-omni/alloydbomni:18",
         "xdist_postgres_isolation_level": "database",
+        "xdist_pgvector_isolation_level": "template",
+        "xdist_paradedb_isolation_level": "server",
+        "xdist_alloydb_omni_isolation_level": "template",
         "postgres_host": "127.0.0.1",
         "postgres_user": "postgres",
         "postgres_password": "secret",
         "postgres_database": "pytest_databases",
-        "postgres_template_options": PostgresTemplateOptions(),
+        "postgres_template_options": PostgresTemplateOptions(name="pg_tpl"),
+        "pgvector_template_options": PostgresTemplateOptions(name="pgvector_tpl"),
+        "paradedb_template_options": PostgresTemplateOptions(name="paradedb_tpl"),
+        "alloydb_omni_template_options": PostgresTemplateOptions(name="alloydb_tpl"),
         "postgres_startup_timeout": 60,
+        "pgvector_startup_timeout": 65,
+        "paradedb_startup_timeout": 70,
         "alloydb_omni_startup_timeout": 90,
+        "postgres_command": None,
+        "postgres_shm_size": "128m",
+        "postgres_mem_limit": "512m",
+        "postgres_tmpfs": {"/var/lib/postgresql/data": "size=64m"},
+        "postgres_env": {"POSTGRES_INITDB_ARGS": "--data-checksums"},
+        "postgres_gucs": {"work_mem": "16MB"},
         "alloydb_omni_shm_size": "256m",
         "alloydb_omni_command": build_alloydb_omni_command(include_textsearch=True),
         "alloydb_omni_legacy_command": build_alloydb_omni_command(include_textsearch=False),
@@ -1343,6 +1461,12 @@ def test_family_services_forward_runtime_options_and_init_sql(
     assert len(captured) == 1
     assert captured[0]["timeout"] == expected_timeout
     assert captured[0]["shm_size"] == expected_shm
+    assert captured[0]["mem_limit"] == "512m"
+    assert captured[0]["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert captured[0]["env"] == {"POSTGRES_INITDB_ARGS": "--data-checksums"}
+    assert captured[0]["gucs"] == {"work_mem": "16MB"}
+    assert captured[0]["xdist_postgres_isolate"] == expected_isolate
+    assert captured[0]["template"].name == expected_template_name
     assert captured[0]["init_sql"] == expected_init_sql
     if expect_cmd == "full":
         assert any("pg_textsearch" in part for part in captured[0]["command"])
@@ -1541,7 +1665,10 @@ def test_provide_postgres_service_env_credential_override_and_tmpfs(monkeypatch:
     assert docker_service.run.call_args.kwargs["tmpfs"] == {"/var/lib/postgresql/data": "size=256m"}
 
 
-@pytest.mark.parametrize("fixture_name", ["postgres_service", "postgres_17_service", "postgres_18_service"])
+@pytest.mark.parametrize(
+    "fixture_name",
+    ["postgres_service", "postgres_17_service", "postgres_18_service", "postgres_19_service"],
+)
 def test_postgres_image_env_precedence_and_command_fixture(
     monkeypatch: pytest.MonkeyPatch,
     fixture_name: str,
@@ -1549,7 +1676,11 @@ def test_postgres_image_env_precedence_and_command_fixture(
     """Verify ``POSTGRES_IMAGE`` and ``POSTGRES_VERSION`` precedence and ``postgres_command`` wiring."""
     monkeypatch.delenv("POSTGRES_IMAGE", raising=False)
     monkeypatch.delenv("POSTGRES_VERSION", raising=False)
-    assert unwrap_fixture(postgres_mod.postgres_image)() == "postgres:18"
+    assert unwrap_fixture(postgres_mod.postgres_image)() == "postgres:19"
+    assert unwrap_fixture(postgres_mod.pgvector_image)() == "pgvector/pgvector:pg19"
+    assert unwrap_fixture(postgres_mod.paradedb_image)() == "paradedb/paradedb:latest-pg19"
+    assert inspect.signature(provide_postgres_logical_service).parameters["image"].default == "postgres:19"
+    assert inspect.signature(provide_postgres_replication_service).parameters["image"].default == "postgres:19"
 
     monkeypatch.setenv("POSTGRES_VERSION", "17")
     assert unwrap_fixture(postgres_mod.postgres_image)() == "postgres:17"
@@ -2499,3 +2630,407 @@ def test_command_wiring({fixture_name}):
 """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("flavor", ["pgvector", "paradedb", "alloydb_omni"])
+@pytest.mark.parametrize("mode", ["inherit", "override", "clear_empty"])
+def test_flavor_template_and_isolation_inheritance_and_override(
+    pytester: pytest.Pytester,
+    flavor: str,
+    mode: str,
+) -> None:
+    """Verify flavor isolation and template overrides inherit from generic fixtures and override independently."""
+    extra_overrides = ""
+    if mode == "override":
+        extra_overrides = f"""
+@pytest.fixture(scope="session")
+def xdist_{flavor}_isolation_level():
+    return "database"
+
+@pytest.fixture(scope="session")
+def {flavor}_template_name():
+    return "flavor_tpl"
+
+@pytest.fixture(scope="session")
+def {flavor}_template_setup():
+    return ["CREATE TABLE flavor_only (id int)"]
+
+@pytest.fixture(scope="session")
+def {flavor}_template_lock_dir():
+    return "/tmp/flavor-locks"
+
+@pytest.fixture(scope="session")
+def {flavor}_template_fingerprint_sources():
+    return ("v2",)
+"""
+    elif mode == "clear_empty":
+        extra_overrides = f"""
+@pytest.fixture(scope="session")
+def {flavor}_template_setup():
+    return ()
+
+@pytest.fixture(scope="session")
+def {flavor}_template_fingerprint_sources():
+    return ()
+"""
+
+    pytester.makepyfile(f"""
+from contextlib import contextmanager
+from unittest.mock import MagicMock, patch
+import pytest
+from pytest_databases.docker import postgres as postgres_mod
+from pytest_databases.docker.postgres import PostgresService
+
+pytest_plugins = ["pytest_databases.docker.postgres"]
+
+captured = {{}}
+
+@pytest.fixture(scope="session")
+def docker_service():
+    return MagicMock()
+
+@pytest.fixture(autouse=True, scope="session")
+def patch_provide():
+    @contextmanager
+    def fake_provide(*args, **kwargs):
+        del args
+        captured[kwargs["name"]] = kwargs
+        yield PostgresService(
+            host="127.0.0.1",
+            port=5432,
+            container=MagicMock(),
+            database="pytest_databases",
+            user="postgres",
+            password="super-secret",
+        )
+
+    with patch.object(postgres_mod, "provide_postgres_service", fake_provide):
+        yield
+
+@pytest.fixture(scope="session")
+def xdist_postgres_isolation_level():
+    return "template"
+
+@pytest.fixture(scope="session")
+def postgres_template_name():
+    return "base_tpl"
+
+@pytest.fixture(scope="session")
+def postgres_template_setup():
+    return ["CREATE TABLE shared_tbl (id int)"]
+
+@pytest.fixture(scope="session")
+def postgres_template_lock_dir():
+    return "/tmp/base-locks"
+
+@pytest.fixture(scope="session")
+def postgres_template_fingerprint_sources():
+    return ("v1",)
+
+{extra_overrides}
+
+def test_inheritance(postgres_service, {flavor}_service):
+    del postgres_service, {flavor}_service
+    base_call = captured["postgres"]
+    flavor_key = "{flavor}".replace("_", "-")
+    flavor_call = captured[flavor_key]
+    assert base_call["xdist_postgres_isolate"] == "template"
+    assert base_call["template"].name == "base_tpl"
+    assert base_call["template"].setup == ["CREATE TABLE shared_tbl (id int)"]
+    assert base_call["template"].lock_dir == "/tmp/base-locks"
+    assert base_call["template"].fingerprint_sources == ("v1",)
+
+    if {mode!r} == "inherit":
+        assert flavor_call["xdist_postgres_isolate"] == "template"
+        assert flavor_call["template"].name == "base_tpl"
+        assert flavor_call["template"].setup == ["CREATE TABLE shared_tbl (id int)"]
+        assert flavor_call["template"].lock_dir == "/tmp/base-locks"
+        assert flavor_call["template"].fingerprint_sources == ("v1",)
+    elif {mode!r} == "override":
+        assert flavor_call["xdist_postgres_isolate"] == "database"
+        assert flavor_call["template"].name == "flavor_tpl"
+        assert flavor_call["template"].setup == ["CREATE TABLE flavor_only (id int)"]
+        assert flavor_call["template"].lock_dir == "/tmp/flavor-locks"
+        assert flavor_call["template"].fingerprint_sources == ("v2",)
+    else:
+        assert flavor_call["xdist_postgres_isolate"] == "template"
+        assert flavor_call["template"].name == "base_tpl"
+        assert flavor_call["template"].setup == ()
+        assert flavor_call["template"].fingerprint_sources == ()
+""")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    ("gucs", "base_command", "expected"),
+    [
+        pytest.param(None, None, None, id="both-none"),
+        pytest.param({}, ["postgres", "-N", "20"], ["postgres", "-N", "20"], id="empty-gucs-keeps-base"),
+        pytest.param({"fsync": "off"}, None, ["postgres", "-c", "fsync=off"], id="gucs-no-base"),
+        pytest.param({"fsync": "off"}, [], ["postgres", "-c", "fsync=off"], id="gucs-empty-list-base"),
+        pytest.param({"fsync": "off"}, "   ", ["postgres", "-c", "fsync=off"], id="gucs-blank-str-base"),
+        pytest.param(
+            {"work_mem": "16MB"},
+            ["postgres", "-c", "wal_level=logical"],
+            ["postgres", "-c", "wal_level=logical", "-c", "work_mem=16MB"],
+            id="gucs-append-list",
+        ),
+        pytest.param(
+            {"work_mem": "16MB"},
+            "postgres -N 50",
+            ["postgres", "-N", "50", "-c", "work_mem=16MB"],
+            id="gucs-append-str",
+        ),
+        pytest.param(
+            {"pg_stat_statements.track": "all", "work_mem": "32MB"},
+            None,
+            ["postgres", "-c", "pg_stat_statements.track=all", "-c", "work_mem=32MB"],
+            id="dotted-guc-key",
+        ),
+    ],
+)
+def test_build_postgres_command_valid(
+    gucs: dict[str, str] | None,
+    base_command: str | list[str] | None,
+    expected: list[str] | None,
+) -> None:
+    """Verify ``build_postgres_command`` builds validated ``-c`` arguments without mutating caller lists."""
+    snapshot = list(base_command) if isinstance(base_command, list) else base_command
+    assert build_postgres_command(gucs, base_command=base_command) == expected
+    if isinstance(base_command, list):
+        assert base_command == snapshot
+
+
+@pytest.mark.parametrize("bad_key", ["", "bad;drop", "123abc", "work mem", "bad=key"])
+def test_build_postgres_command_invalid_guc_key(bad_key: str) -> None:
+    """Verify invalid GUC parameter names raise ``ValueError``."""
+    with pytest.raises(ValueError, match="Invalid PostgreSQL GUC parameter name"):
+        build_postgres_command({bad_key: "1"})
+
+
+@pytest.mark.parametrize(
+    ("env_var", "raw_value", "fixture_name", "expected"),
+    [
+        pytest.param("POSTGRES_COMMAND", None, "postgres_command", None, id="command-unset"),
+        pytest.param("POSTGRES_COMMAND", "   ", "postgres_command", None, id="command-blank"),
+        pytest.param(
+            "POSTGRES_COMMAND",
+            'postgres -N 50 -c "log_statement=all"',
+            "postgres_command",
+            ["postgres", "-N", "50", "-c", "log_statement=all"],
+            id="command-parsed",
+        ),
+        pytest.param("POSTGRES_SHM_SIZE", None, "postgres_shm_size", None, id="shm-unset"),
+        pytest.param("POSTGRES_SHM_SIZE", "   ", "postgres_shm_size", None, id="shm-blank"),
+        pytest.param("POSTGRES_SHM_SIZE", " 256m ", "postgres_shm_size", "256m", id="shm-set"),
+        pytest.param("POSTGRES_MEM_LIMIT", None, "postgres_mem_limit", None, id="mem-unset"),
+        pytest.param("POSTGRES_MEM_LIMIT", "   ", "postgres_mem_limit", None, id="mem-blank"),
+        pytest.param("POSTGRES_MEM_LIMIT", " 1g ", "postgres_mem_limit", "1g", id="mem-set"),
+    ],
+)
+def test_tuning_env_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    raw_value: str | None,
+    fixture_name: str,
+    expected: Any,
+) -> None:
+    """Verify PostgreSQL command, shm_size, and mem_limit fixtures parse and strip environment overrides."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    assert unwrap_fixture(getattr(postgres_mod, fixture_name))() == expected
+
+
+@pytest.mark.parametrize(
+    ("env_var", "fixture_name"),
+    [
+        pytest.param("PGVECTOR_STARTUP_TIMEOUT", "pgvector_startup_timeout", id="pgvector"),
+        pytest.param("PARADEDB_STARTUP_TIMEOUT", "paradedb_startup_timeout", id="paradedb"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        pytest.param(None, 75, id="inherit-default"),
+        pytest.param("   ", 75, id="blank-inherits"),
+        pytest.param("120", 120, id="valid-override"),
+        pytest.param("0", ValueError, id="zero-invalid"),
+        pytest.param("-5", ValueError, id="negative-invalid"),
+        pytest.param("abc", ValueError, id="non-int-invalid"),
+    ],
+)
+def test_flavor_startup_timeout_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    fixture_name: str,
+    raw_value: str | None,
+    expected: int | type[Exception],
+) -> None:
+    """Verify flavor startup timeout fixtures inherit ``postgres_startup_timeout`` or validate env overrides."""
+    if raw_value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, raw_value)
+    fixture_fn = unwrap_fixture(getattr(postgres_mod, fixture_name))
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            fixture_fn(75)
+    else:
+        assert fixture_fn(75) == expected
+
+
+def test_build_postgres_command_and_tuning_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``provide_postgres_service``, ``provide_postgres_logical_service``, and session fallback forward tuning."""
+    monkeypatch.setattr(postgres_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(postgres_mod, "tcp_port_open", lambda *_a, **_kw: True)
+
+    def _respond(_db: str, sql: str) -> Any:
+        if sql == "SHOW wal_level":
+            return SimpleNamespace(exit_code=0, output=b"logical\n")
+        return SimpleNamespace(exit_code=0, output=b"1\n" if sql == "SELECT 1" else b"")
+
+    container = RecordingContainer(_respond)
+    fake_service = SimpleNamespace(host="127.0.0.1", port=15432, container=container, container_port=5432)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    docker_service = MagicMock()
+    docker_service.run.return_value = run_ctx
+
+    with provide_postgres_service(
+        docker_service,
+        image="postgres:18",
+        name="postgres",
+        host="127.0.0.1",
+        user="postgres",
+        password="pw",
+        xdist_postgres_isolate="database",
+        command="postgres -N 50",
+        gucs={"work_mem": "16MB"},
+    ):
+        pass
+    assert docker_service.run.call_args.kwargs["command"] == ["postgres", "-N", "50", "-c", "work_mem=16MB"]
+
+    alloydb_cmd = build_alloydb_omni_command(include_textsearch=True)
+    with provide_postgres_service(
+        docker_service,
+        image="gcr.io/alloydb-omni/alloydbomni:18",
+        name="alloydb-omni",
+        host="127.0.0.1",
+        user="postgres",
+        password="pw",
+        xdist_postgres_isolate="database",
+        command=alloydb_cmd,
+        gucs={"work_mem": "16MB"},
+    ):
+        pass
+    alloydb_effective = docker_service.run.call_args.kwargs["command"]
+    assert "-c" in alloydb_effective
+    assert "work_mem=16MB" in alloydb_effective
+    assert any("shared_preload_libraries=" in arg for arg in alloydb_effective)
+
+    with provide_postgres_logical_service(
+        docker_service,
+        gucs={"work_mem": "16MB"},
+        shm_size="256m",
+        mem_limit="512m",
+        tmpfs={"/var/lib/postgresql/data": "size=64m"},
+        env={"POSTGRES_INITDB_ARGS": "--data-checksums"},
+    ):
+        pass
+    logical_kwargs = docker_service.run.call_args.kwargs
+    assert logical_kwargs["command"] == [
+        "postgres",
+        "-c",
+        "wal_level=logical",
+        "-c",
+        "max_replication_slots=8",
+        "-c",
+        "max_wal_senders=8",
+        "-c",
+        "work_mem=16MB",
+    ]
+    assert logical_kwargs["shm_size"] == "256m"
+    assert logical_kwargs["mem_limit"] == "512m"
+    assert logical_kwargs["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert logical_kwargs["env"]["POSTGRES_INITDB_ARGS"] == "--data-checksums"
+
+
+def test_logical_and_default_session_forward_tuning_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``postgres_logical_service`` and ``provide_default_postgres_session`` forward tuning fixtures."""
+    captured_logical: list[dict[str, Any]] = []
+    captured_default: list[dict[str, Any]] = []
+
+    @contextmanager
+    def _spy_logical(*args: Any, **kwargs: Any) -> Any:
+        del args
+        captured_logical.append(kwargs)
+        yield MagicMock()
+
+    @contextmanager
+    def _spy_default(*args: Any, **kwargs: Any) -> Any:
+        del args
+        captured_default.append(kwargs)
+        yield MagicMock()
+
+    monkeypatch.setattr(postgres_mod, "provide_postgres_logical_service", _spy_logical)
+    logical_fn = unwrap_fixture(postgres_mod.postgres_logical_service)
+    gen = logical_fn(
+        docker_service=MagicMock(),
+        postgres_image="postgres:18",
+        xdist_postgres_isolation_level="database",
+        postgres_host="127.0.0.1",
+        postgres_user="postgres",
+        postgres_password="pw",
+        postgres_database="pytest_databases",
+        postgres_logical_port=None,
+        postgres_template_options=PostgresTemplateOptions(),
+        postgres_startup_timeout=60,
+        postgres_shm_size="128m",
+        postgres_mem_limit="512m",
+        postgres_tmpfs={"/var/lib/postgresql/data": "size=64m"},
+        postgres_env={"PG_TZ": "UTC"},
+        postgres_gucs={"work_mem": "16MB"},
+    )
+    next(gen)
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert len(captured_logical) == 1
+    assert captured_logical[0]["shm_size"] == "128m"
+    assert captured_logical[0]["mem_limit"] == "512m"
+    assert captured_logical[0]["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert captured_logical[0]["env"] == {"PG_TZ": "UTC"}
+    assert captured_logical[0]["gucs"] == {"work_mem": "16MB"}
+
+    monkeypatch.setattr(postgres_mod, "provide_postgres_service", _spy_default)
+    monkeypatch.setenv("POSTGRES_COMMAND", "postgres -N 40")
+    monkeypatch.setenv("POSTGRES_SHM_SIZE", "256m")
+    monkeypatch.setenv("POSTGRES_MEM_LIMIT", "1g")
+    monkeypatch.delenv("POSTGRES_EXTERNAL_HOST", raising=False)
+    monkeypatch.delenv("POSTGRES_IMAGE", raising=False)
+    monkeypatch.delenv("POSTGRES_VERSION", raising=False)
+
+    fake_request = MagicMock()
+    fixture_values: dict[str, Any] = {
+        "docker_service": MagicMock(),
+        "postgres_tmpfs": {"/var/run/postgresql": "size=16m"},
+        "postgres_env": {"TZ": "UTC"},
+        "postgres_gucs": {"fsync": "off"},
+    }
+    fake_request.session._fixturemanager.getfixturedefs.side_effect = lambda name, _node: (
+        [object()] if name in fixture_values else None
+    )
+    fake_request.getfixturevalue.side_effect = fixture_values.__getitem__
+
+    with provide_default_postgres_session(fake_request):
+        pass
+    assert len(captured_default) == 1
+    assert captured_default[0]["command"] == ["postgres", "-N", "40"]
+    assert captured_default[0]["shm_size"] == "256m"
+    assert captured_default[0]["mem_limit"] == "1g"
+    assert captured_default[0]["tmpfs"] == {"/var/run/postgresql": "size=16m"}
+    assert captured_default[0]["env"] == {"TZ": "UTC"}
+    assert captured_default[0]["gucs"] == {"fsync": "off"}

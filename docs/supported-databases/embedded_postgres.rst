@@ -7,10 +7,14 @@ Overview
 --------
 
 ``pytest_databases.embedded.postgres`` runs ``initdb`` and ``postgres`` in a temporary directory and serves the
-cluster on a loopback TCP port. The cluster uses ``trust`` authentication (``password`` defaults to ``""`` and is
-reflected in ``dsn`` and ``connection_config`` whenever non-empty) and has Unix-domain sockets
-disabled, plus non-durable settings (``fsync = off``, ``synchronous_commit = off``, ``full_page_writes = off``) that
-suit throwaway test data. The fixture runs its own SQL over a stdlib PostgreSQL v3 wire client (which supports ``trust``, cleartext, MD5, and
+cluster on a loopback TCP port. When ``embedded_postgres_locale`` is unset, ``initdb`` initializes UTF-8 clusters with
+``--locale=C.UTF-8`` and falls back automatically to ``en_US.UTF-8`` and ``--no-locale`` on locale errors; setting
+``embedded_postgres_locale`` (or ``EMBEDDED_POSTGRES_LOCALE``) passes that locale verbatim without fallback. The cluster
+uses ``trust`` authentication (``password`` defaults to ``""`` and is reflected in ``dsn`` and ``connection_config``
+whenever non-empty), disables Unix-domain sockets, and appends fast throwaway defaults
+(``DEFAULT_EMBEDDED_POSTGRES_CONF``: ``fsync = off``, ``synchronous_commit = off``, ``full_page_writes = off``,
+``shared_buffers = 32MB``, ``max_connections = 100``), which you can extend or override via ``embedded_postgres_conf``.
+The fixture runs its own SQL over a stdlib PostgreSQL v3 wire client (which supports ``trust``, cleartext, MD5, and
 ``SCRAM-SHA-256`` authentication and also powers ``postgres_external_service`` in :doc:`postgres`), so neither ``psql``
 nor a Python driver is required. ``EmbeddedPostgresService`` satisfies :class:`~pytest_databases.PostgresServiceProtocol`
 alongside ``PostgresService`` and ``ExternalPostgresService``. Any PostgreSQL client (``psycopg``, ``asyncpg``, SQLAlchemy, SQLSpec) connects with
@@ -76,9 +80,12 @@ that target either containerized PostgreSQL or local embedded binaries:
         assert output.strip() == b"1"
 
 Switch backends with ``--postgres-backend=embedded``, ini ``postgres_backend = "embedded"``, or
-``PYTEST_DATABASES_POSTGRES_BACKEND=embedded`` (precedence ``CLI -> ini -> env -> "docker"``). Suites registering
-only ``pytest_databases.docker.postgres`` still resolve ``embedded`` lazily via ``resolve_postgres_binaries()`` (honoring
-``PG_BIN_DIR``) without probing Docker or Podman.
+``PYTEST_DATABASES_POSTGRES_BACKEND=embedded`` (precedence ``CLI -> ini -> env -> "docker"``). Both Docker and
+embedded plugins delegate ``postgres_any_service`` to :func:`~pytest_databases.embedded.postgres.provide_postgres_any_service`,
+so suites registering only ``pytest_databases.docker.postgres`` still resolve ``embedded`` lazily via
+:func:`~pytest_databases.embedded.postgres.resolve_postgres_binaries` (honoring ``PG_BIN_DIR``) without probing Docker
+or Podman. Under ``--postgres-backend=embedded``, if ``embedded_postgres_conf`` is not overridden directly, it falls back
+to ``postgres_gucs`` when registered so portable GUC overrides apply across both backends.
 
 Isolation and Template Databases
 --------------------------------
@@ -91,8 +98,11 @@ Isolation and Template Databases
 * ``"database"``: as above, but each database starts empty.
 * ``"server"``: each worker starts its own cluster.
 
-The shared cluster is stopped and its data directory removed when the last worker finishes; worker databases are
-dropped at teardown.
+Under ``pytest-xdist`` ``"template"`` or ``"database"`` isolation, each worker holds an OS-level ``filelock``
+(``flock``) lease file alongside the shared cluster state. When a worker exits (or crashes under ``SIGKILL``),
+surviving workers probe and reap any unlocked stale leases and stop the shared postmaster and remove its data directory
+only when no active leases remain; worker databases are dropped at teardown. Template creation, cloning, and teardown
+are serialized per cluster scope so concurrent workers do not race.
 
 .. code-block:: python
 
@@ -150,6 +160,13 @@ Available Fixtures
 * ``embedded_postgres_database``: Base name of the yielded database (defaults to ``"pytest_databases"``;
   ``pytest_databases_<worker>`` under xdist).
 * ``embedded_postgres_port``: Server port (defaults to ``0``, a free port).
+* ``embedded_postgres_startup_timeout``: Cluster startup readiness timeout in seconds (defaults to ``30.0`` via
+  ``DEFAULT_EMBEDDED_POSTGRES_STARTUP_TIMEOUT``, env ``EMBEDDED_POSTGRES_STARTUP_TIMEOUT``).
+* ``embedded_postgres_locale``: Optional explicit ``initdb --locale=...`` override passed verbatim without fallback
+  (defaults to ``None``, env ``EMBEDDED_POSTGRES_LOCALE``).
+* ``embedded_postgres_conf``: Optional ``Mapping[str, str]`` of ``postgresql.conf`` GUC overrides merged over
+  ``DEFAULT_EMBEDDED_POSTGRES_CONF`` with validated parameter names, newline rejection, and safe quoting (defaults to
+  ``None``, falling back to ``postgres_gucs`` under ``postgres_any_service --postgres-backend=embedded``).
 * ``embedded_postgres_bin_dir``: Directory holding ``initdb`` / ``postgres`` (defaults to ``None``, which searches the
   locations listed above).
 * ``xdist_embedded_postgres_isolation_level``: ``"template"`` (default), ``"database"``, or ``"server"``.
@@ -160,8 +177,11 @@ Available Fixtures
 * ``embedded_postgres_template_lock_dir``: Directory for the template lock file (``None`` means the system temp
   directory).
 
-For a cluster outside the fixture, use ``provide_embedded_postgres_service(..., password="", init_sql=None)`` and
-``ensure_template(..., init_sql=...)`` for extension initialization prior to user template setup. Its
+For a cluster outside the fixture, use
+:func:`~pytest_databases.embedded.postgres.provide_embedded_postgres_service`
+(``provide_embedded_postgres_service(..., timeout=15.0, password="", init_sql=None, locale=None, postgresql_conf=None)``)
+and ``ensure_template(..., init_sql=...)`` for extension initialization prior to user template setup, or
+:func:`~pytest_databases.embedded.postgres.provide_postgres_any_service` for backend-switching helpers. Its
 ``cleanup_mode="delete"`` removes the temporary data directory on exit and ``"keep"`` leaves it for inspection; a
 ``data_dir`` you pass is never deleted.
 

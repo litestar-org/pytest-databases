@@ -50,7 +50,7 @@ def test_live_manifest_validates_against_repository_inventory() -> None:
     validate_manifest(manifest, project_root=PROJECT_ROOT)
     assert manifest["supported_python_versions"] == ["3.11", "3.12", "3.13", "3.14", "3.15"]
     assert len(manifest["providers"]) == 37
-    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 70
+    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 73
     assert manifest["providers"]["minio"]["images"] == ["cgr.dev/chainguard/minio:latest"]
     assert manifest["providers"]["spanner"]["images"] == ["gcr.io/cloud-spanner-emulator/emulator:latest"]
     assert manifest["providers"]["bigquery"]["images"] == ["ghcr.io/goccy/bigquery-emulator:0.8.1"]
@@ -986,13 +986,13 @@ def test_classify_uv_lock_diff(head_lock: str, expected: str) -> None:
         (
             "src/pytest_databases/embedded/_pgwire.py",
             ["embedded_postgres", "postgres"],
-            21,
+            24,
             ["embedded-postgres"],
         ),
         (
             "src/pytest_databases/docker/postgres.py",
             ["embedded_postgres", "postgres"],
-            21,
+            24,
             ["embedded-postgres"],
         ),
     ],

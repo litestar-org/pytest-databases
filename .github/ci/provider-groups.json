@@ -289,19 +289,22 @@
         "paradedb/paradedb:latest-pg16",
         "paradedb/paradedb:latest-pg17",
         "paradedb/paradedb:latest-pg18",
+        "paradedb/paradedb:latest-pg19",
         "pgvector/pgvector:pg13",
         "pgvector/pgvector:pg14",
         "pgvector/pgvector:pg15",
         "pgvector/pgvector:pg16",
         "pgvector/pgvector:pg17",
         "pgvector/pgvector:pg18",
+        "pgvector/pgvector:pg19",
         "postgres:12",
         "postgres:13",
         "postgres:14",
         "postgres:15",
         "postgres:16",
         "postgres:17",
-        "postgres:18"
+        "postgres:18",
+        "postgres:19"
       ],
       "docs_globs": ["docs/supported-databases/postgres.rst"],
       "workers": 4

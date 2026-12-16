@@ -188,7 +188,8 @@ def test_pgbouncer_fixture_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.delenv("PGBOUNCER_POOL_MODE", raising=False)
     monkeypatch.delenv("PGBOUNCER_PORT", raising=False)
 
-    assert unwrap_fixture(pgbouncer_mod.pgbouncer_image)() == DEFAULT_PGBOUNCER_IMAGE
+    assert DEFAULT_PGBOUNCER_IMAGE == "edoburu/pgbouncer:v1.26.1-p1"
+    assert unwrap_fixture(pgbouncer_mod.pgbouncer_image)() == "edoburu/pgbouncer:v1.26.1-p1"
     assert unwrap_fixture(pgbouncer_mod.pgbouncer_pool_mode)() == "transaction"
     assert unwrap_fixture(pgbouncer_mod.pgbouncer_port)() is None
 

@@ -2,7 +2,7 @@ PgBouncer
 =========
 
 Clientless `PgBouncer <https://www.pgbouncer.org/>`_ connection pooler container fixtures backed by a running
-:class:`~pytest_databases.docker.postgres.PostgresService` (default image ``edoburu/pgbouncer:v1.26.0-p0``).
+:class:`~pytest_databases.docker.postgres.PostgresService` (default image ``edoburu/pgbouncer:v1.26.1-p1``).
 
 Readiness is verified with a standard-library PostgreSQL ``SSLRequest`` wire probe over TCP, so no PostgreSQL driver is
 required in the base package.
@@ -37,7 +37,7 @@ Enable both the PostgreSQL and PgBouncer plugins in ``conftest.py``:
 Available Fixtures
 ------------------
 
-* ``pgbouncer_image``: Container image (default ``edoburu/pgbouncer:v1.26.0-p0``, env ``PGBOUNCER_IMAGE``).
+* ``pgbouncer_image``: Container image (default ``edoburu/pgbouncer:v1.26.1-p1``, env ``PGBOUNCER_IMAGE``).
 * ``pgbouncer_pool_mode``: Pool mode for ``pgbouncer_service`` (default ``"transaction"``, env ``PGBOUNCER_POOL_MODE``).
 * ``pgbouncer_port``: Optional pinned host TCP port (env ``PGBOUNCER_PORT``).
 * ``pgbouncer_service``: :class:`~pytest_databases.docker.pgbouncer.PgBouncerService` using ``pgbouncer_pool_mode``.
