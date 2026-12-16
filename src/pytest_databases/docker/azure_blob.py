@@ -12,11 +12,17 @@ import urllib.request
 import warnings
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from pytest_databases.helpers import get_xdist_worker_count, get_xdist_worker_num, send_http_request
+from pytest_databases import helpers
+from pytest_databases.helpers import (
+    get_xdist_worker_count,
+    get_xdist_worker_num,
+    has_external_fixture_override,
+    send_http_request,
+)
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -28,11 +34,15 @@ __all__ = (
     "AZURE_API_VERSION",
     "DEFAULT_ACCOUNT_KEY",
     "DEFAULT_ACCOUNT_NAME",
+    "DEFAULT_AZURE_BLOB_IMAGE",
+    "DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT",
     "AzureBlobService",
     "azure_blob_async_container_client",
     "azure_blob_container_client",
     "azure_blob_default_container_name",
+    "azure_blob_image",
     "azure_blob_service",
+    "azure_blob_startup_timeout",
     "azure_blob_xdist_isolation_level",
     "azurite_container_exists",
     "azurite_in_memory",
@@ -41,10 +51,13 @@ __all__ = (
     "provide_azure_blob_async_container_client",
     "provide_azure_blob_container_client",
     "provide_azure_blob_service",
+    "xdist_azure_blob_isolation_level",
 )
 
 DEFAULT_ACCOUNT_KEY = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
 DEFAULT_ACCOUNT_NAME = "devstoreaccount1"
+DEFAULT_AZURE_BLOB_IMAGE = "mcr.microsoft.com/azure-storage/azurite"
+DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT = 60
 AZURE_API_VERSION = "2021-08-06"
 
 
@@ -217,9 +230,43 @@ async def provide_azure_blob_async_container_client(
 
 
 @pytest.fixture(scope="session")
-def azure_blob_xdist_isolation_level() -> XdistIsolationLevel:
+def xdist_azure_blob_isolation_level(request: pytest.FixtureRequest) -> XdistIsolationLevel:
     """Return the default pytest-xdist isolation level for Azure Blob Storage."""
+    if has_external_fixture_override(request, "azure_blob_xdist_isolation_level"):
+        warnings.warn(
+            "Overriding 'azure_blob_xdist_isolation_level' is deprecated in v0.22.0 and will be removed in v1.0.0. "
+            "Override 'xdist_azure_blob_isolation_level' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return cast("XdistIsolationLevel", request.getfixturevalue("azure_blob_xdist_isolation_level"))
     return "database"
+
+
+@pytest.fixture(scope="session")
+def azure_blob_xdist_isolation_level(
+    xdist_azure_blob_isolation_level: XdistIsolationLevel,
+) -> XdistIsolationLevel:
+    """Return the pytest-xdist isolation level via the deprecated legacy fixture name."""
+    warnings.warn(
+        "The 'azure_blob_xdist_isolation_level' fixture is deprecated in v0.22.0 and will be removed in v1.0.0. "
+        "Use 'xdist_azure_blob_isolation_level' instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return xdist_azure_blob_isolation_level
+
+
+@pytest.fixture(scope="session")
+def azure_blob_image() -> str:
+    """Return the Azurite container image."""
+    return helpers.env_str("AZURE_BLOB_IMAGE", DEFAULT_AZURE_BLOB_IMAGE) or DEFAULT_AZURE_BLOB_IMAGE
+
+
+@pytest.fixture(scope="session")
+def azure_blob_startup_timeout() -> int:
+    """Return the startup timeout in seconds for the Azurite container."""
+    return helpers.env_positive_int("AZURE_BLOB_STARTUP_TIMEOUT", DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT)
 
 
 @pytest.fixture(scope="session")
@@ -229,9 +276,13 @@ def azurite_in_memory() -> bool:
 
 
 @pytest.fixture(scope="session")
-def azure_blob_default_container_name() -> str:
+def azure_blob_default_container_name(xdist_azure_blob_isolation_level: XdistIsolationLevel) -> str:
     """Return the default blob container name created on startup."""
-    return "pytest-databases"
+    base = helpers.env_str("AZURE_BLOB_DEFAULT_CONTAINER_NAME", "pytest-databases") or "pytest-databases"
+    worker_num = get_xdist_worker_num()
+    if worker_num is not None and xdist_azure_blob_isolation_level == "database":
+        return f"{base}-{worker_num}"
+    return base
 
 
 @contextmanager
@@ -241,6 +292,8 @@ def provide_azure_blob_service(
     azurite_in_memory: bool,
     azure_blob_xdist_isolation_level: XdistIsolationLevel,
     azure_blob_default_container_name: str,
+    image: str = DEFAULT_AZURE_BLOB_IMAGE,
+    timeout: int = DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT,
 ) -> Generator[AzureBlobService, None, None]:
     """Start and manage an Azurite Blob Storage container with the default container initialized.
 
@@ -276,14 +329,15 @@ def provide_azure_blob_service(
         )
 
     with docker_service.run(
-        image="mcr.microsoft.com/azure-storage/azurite",
+        image=image,
         name=name,
         command=command,
         wait_for_log="Azurite Blob service successfully listens on",
         check=check,
         container_port=10000,
+        timeout=timeout,
         env=env,
-        transient=azure_blob_xdist_isolation_level == "server",
+        transient=worker_num is not None and azure_blob_xdist_isolation_level == "server",
     ) as service:
         account_url = f"http://{service.host}:{service.port}/{account_name}"
         connection_string = (
@@ -308,8 +362,10 @@ def provide_azure_blob_service(
 def azure_blob_service(
     docker_service: DockerService,
     azurite_in_memory: bool,
-    azure_blob_xdist_isolation_level: XdistIsolationLevel,
+    xdist_azure_blob_isolation_level: XdistIsolationLevel,
     azure_blob_default_container_name: str,
+    azure_blob_image: str,
+    azure_blob_startup_timeout: int,
 ) -> Generator[AzureBlobService, None, None]:
     """Provide a session-scoped Azurite Blob Storage service with the default container initialized.
 
@@ -319,8 +375,10 @@ def azure_blob_service(
     with provide_azure_blob_service(
         docker_service,
         azurite_in_memory=azurite_in_memory,
-        azure_blob_xdist_isolation_level=azure_blob_xdist_isolation_level,
+        azure_blob_xdist_isolation_level=xdist_azure_blob_isolation_level,
         azure_blob_default_container_name=azure_blob_default_container_name,
+        image=azure_blob_image,
+        timeout=azure_blob_startup_timeout,
     ) as service:
         yield service
 

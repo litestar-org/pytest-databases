@@ -146,19 +146,19 @@ def elasticsearch_service_memory_limit() -> str:
 @pytest.fixture(scope="session")
 def elasticsearch_7_image() -> str:
     """Return the Elasticsearch 7 container image."""
-    return "elasticsearch:7.17.19"
+    return "elasticsearch:7.17.28"
 
 
 @pytest.fixture(scope="session")
 def elasticsearch_8_image() -> str:
     """Return the Elasticsearch 8 container image."""
-    return "elasticsearch:8.13.0"
+    return "elasticsearch:8.19.26"
 
 
 @pytest.fixture(scope="session")
 def elasticsearch_9_image() -> str:
     """Return the Elasticsearch 9 container image."""
-    return "elasticsearch:9.5.5"
+    return "elasticsearch:9.5.7"
 
 
 @pytest.fixture(autouse=False, scope="session")

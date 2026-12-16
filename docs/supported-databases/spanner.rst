@@ -39,10 +39,11 @@ Usage Example
         assert row[0] == 1
 
 ``SpannerService.emulator_host`` formats ``f"{host}:{port}"`` for ``SPANNER_EMULATOR_HOST``. Session startup calls
-:func:`~pytest_databases.docker.spanner.configure_spanner_emulator_client_guards`, setting
-``SPANNER_DISABLE_BUILTIN_METRICS="true"``, shortening ``google.cloud.spanner_v1`` sync and async
-``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to ``0.1`` seconds (restored on teardown), raising
-``database_sessions_manager`` loggers to ``WARNING``, and suppressing closed-stream ``ValueError`` shutdown noise.
+:func:`~pytest_databases.docker.spanner.configure_spanner_emulator_client_guards` (re-entrant via reference counting),
+setting ``SPANNER_DISABLE_BUILTIN_METRICS="true"``, shortening ``google.cloud.spanner_v1`` sync and async
+``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to ``0.1`` seconds (restored when the last active
+guard exits), raising ``database_sessions_manager`` loggers to ``WARNING``, and keeping closed-stream ``ValueError``
+``callHandlers`` guards installed across fixture teardown until ``pytest_unconfigure``.
 
 Available Fixtures
 ------------------
@@ -51,6 +52,7 @@ Available Fixtures
 * ``spanner_project``: Google Cloud project ID (default: ``emulator-test-project``).
 * ``spanner_instance_name``: Spanner instance ID (default: ``emulator-test-instance``).
 * ``spanner_database_name``: Spanner database ID (default: ``emulator-test-database``).
+* ``spanner_startup_timeout``: Maximum seconds to wait for emulator readiness (default: ``60`` via ``DEFAULT_SPANNER_STARTUP_TIMEOUT``, env ``SPANNER_STARTUP_TIMEOUT``).
 * ``xdist_spanner_isolation_level``: ``"database"`` (default, per-worker database in a shared emulator) or ``"server"`` (per-worker container).
 * ``spanner_service``: Provides a running ``SpannerService`` instance.
 

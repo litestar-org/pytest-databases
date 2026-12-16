@@ -24,8 +24,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 import pytest
 
+from pytest_databases.docker.azure_blob import AZURE_API_VERSION, build_shared_key_authorization
 from pytest_databases.helpers import (
     TRUE_VALUES,
+    build_service_url,
     create_s3_bucket,
     get_xdist_worker_num,
     http_get_json,
@@ -58,6 +60,7 @@ __all__ = (
     "FlociOCIService",
     "FlociService",
     "check_floci_health",
+    "ensure_az_container",
     "ensure_gcs_bucket",
     "ensure_oci_bucket",
     "floci_aws_access_key",
@@ -68,6 +71,7 @@ __all__ = (
     "floci_aws_service",
     "floci_az_account_key",
     "floci_az_account_name",
+    "floci_az_default_container_name",
     "floci_az_image",
     "floci_az_service",
     "floci_gcp_compat_proxy",
@@ -96,10 +100,10 @@ FLOCI_HEALTH_PATHS: Final[dict[FlociCloud, str]] = {
     "gcp": "/_floci-gcp/health",
     "oci": "/_floci-oci/health",
 }
-DEFAULT_FLOCI_AWS_IMAGE = "floci/floci:2.4.0"
-DEFAULT_FLOCI_AZ_IMAGE = "floci/floci-az:0.16.0"
-DEFAULT_FLOCI_GCP_IMAGE = "floci/floci-gcp:0.12.0"
-DEFAULT_FLOCI_OCI_IMAGE = "floci/floci-oci:0.6.0"
+DEFAULT_FLOCI_AWS_IMAGE = "floci/floci:2.7.0"
+DEFAULT_FLOCI_AZ_IMAGE = "floci/floci-az:0.19.0"
+DEFAULT_FLOCI_GCP_IMAGE = "floci/floci-gcp:0.15.0"
+DEFAULT_FLOCI_OCI_IMAGE = "floci/floci-oci:0.9.0"
 DEFAULT_FLOCI_OCI_NAMESPACE = "floci-local"
 DEFAULT_FLOCI_OCI_COMPARTMENT_ID = "ocid1.tenancy.oc1..flocilocaltenancy0000000000000000000000000000000000000000"
 _AZURITE_DEFAULT_ACCOUNT = "devstoreaccount1"
@@ -236,6 +240,46 @@ class FlociAzureService(FlociService):
         """The path-style Azure Blob Storage endpoint URL."""
         return f"{self.endpoint_url}/{self.account_name}"
 
+    @property
+    def connection_string(self) -> str:
+        """The Azure Storage connection string for this emulator."""
+        return (
+            "DefaultEndpointsProtocol=http;"
+            f"AccountName={self.account_name};"
+            f"AccountKey={self.account_key};"
+            f"BlobEndpoint={self.blob_endpoint};"
+        )
+
+    @property
+    def fsspec_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``fsspec`` / ``adlfs`` filesystem against this emulator."""
+        return {
+            "account_name": self.account_name,
+            "account_key": self.account_key,
+            "connection_string": self.connection_string,
+        }
+
+    @property
+    def obstore_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for constructing an ``obstore`` Azure store against this emulator."""
+        return {
+            "account_name": self.account_name,
+            "account_key": self.account_key,
+            "endpoint": self.blob_endpoint,
+            "client_options": {"allow_http": not self.blob_endpoint.startswith("https://")},
+        }
+
+    def ensure_container(self, container_name: str, *, timeout: float = 5.0) -> None:
+        """Create ``container_name`` idempotently on the running Floci Azure emulator without a host SDK."""
+        ensure_az_container(
+            self.host,
+            self.port,
+            container_name,
+            account_name=self.account_name,
+            account_key=self.account_key,
+            timeout=timeout,
+        )
+
 
 def check_floci_health(
     host: str,
@@ -257,6 +301,66 @@ def check_floci_health(
     """
     payload = http_get_json(f"http://{host}:{port}{health_path}", timeout=timeout)
     return payload if isinstance(payload, dict) else None
+
+
+def ensure_az_container(
+    host: str,
+    port: int,
+    container_name: str,
+    *,
+    account_name: str = _AZURITE_DEFAULT_ACCOUNT,
+    account_key: str = _AZURITE_DEFAULT_KEY,
+    timeout: float = 5.0,
+) -> bool:
+    """Create an Azure Blob Storage container on a Floci Azure emulator via stdlib HTTP.
+
+    An existing container (HTTP 409 with ``x-ms-error-code: ContainerAlreadyExists``) returns ``False`` instead of
+    raising.
+
+    Args:
+        host: Mapped container host address.
+        port: Mapped container gateway port.
+        container_name: Name of the Blob container to create.
+        account_name: Azure storage account name.
+        account_key: Base64-encoded Azure storage account key.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        ``True`` when the container was newly created, or ``False`` when it already existed.
+
+    Raises:
+        RuntimeError: On network errors or unexpected HTTP error responses.
+    """
+    ms_date = email.utils.formatdate(usegmt=True)
+    authorization = build_shared_key_authorization(
+        method="PUT",
+        account_name=account_name,
+        account_key=account_key,
+        container_name=container_name,
+        ms_date=ms_date,
+    )
+    url = f"{build_service_url('http', host, port)}/{account_name}/{container_name}?restype=container"
+    headers = {
+        "x-ms-date": ms_date,
+        "x-ms-version": AZURE_API_VERSION,
+        "Authorization": authorization,
+        "Content-Length": "0",
+    }
+    try:
+        status, resp_headers, body = send_http_request(url, method="PUT", headers=headers, timeout=timeout)
+    except (OSError, http.client.HTTPException) as exc:
+        msg = f"Failed to create Azure Blob container {container_name!r} at {url}: {exc}"
+        raise RuntimeError(msg) from exc
+    if status == 201:
+        return True
+    if status == 409:
+        error_code = next((value for key, value in resp_headers.items() if key.lower() == "x-ms-error-code"), "")
+        if error_code == "ContainerAlreadyExists":
+            return False
+    detail = body.decode("utf-8", errors="replace").strip()
+    suffix = f" ({detail})" if detail else ""
+    msg = f"Failed to create Azure Blob container {container_name!r} at {url}: HTTP {status}{suffix}"
+    raise RuntimeError(msg)
 
 
 def ensure_gcs_bucket(
@@ -373,14 +477,14 @@ def xdist_floci_isolation_level() -> XdistIsolationLevel:
 
 
 @pytest.fixture(scope="session")
-def floci_resource_prefix() -> str:
+def floci_resource_prefix(xdist_floci_isolation_level: XdistIsolationLevel) -> str:
     """Provide a worker-scoped resource name prefix for Floci emulators."""
-    if value := os.getenv("FLOCI_RESOURCE_PREFIX"):
-        return value
+    env_value = os.getenv("FLOCI_RESOURCE_PREFIX")
+    base = env_value or "pytest-databases-"
     worker_num = get_xdist_worker_num()
-    if worker_num is None:
-        return "pytest-databases-"
-    return f"pytest-databases-{worker_num}-"
+    if worker_num is not None and (xdist_floci_isolation_level == "database" or not env_value):
+        return f"{base}{worker_num}-" if base.endswith("-") else f"{base}-{worker_num}-"
+    return base
 
 
 @pytest.fixture(scope="session")
@@ -390,14 +494,14 @@ def floci_gcp_image() -> str:
 
 
 @pytest.fixture(scope="session")
-def floci_gcp_project() -> str:
+def floci_gcp_project(xdist_floci_isolation_level: XdistIsolationLevel) -> str:
     """Provide a worker-scoped GCP project ID for Floci GCP tests."""
-    if value := os.getenv("FLOCI_GCP_PROJECT"):
-        return value
+    env_value = os.getenv("FLOCI_GCP_PROJECT")
+    base = env_value or "pytest-databases"
     worker_num = get_xdist_worker_num()
-    if worker_num is None:
-        return "pytest-databases"
-    return f"pytest-databases-{worker_num}"
+    if worker_num is not None and (xdist_floci_isolation_level == "database" or not env_value):
+        return f"{base}-{worker_num}"
+    return base
 
 
 @contextmanager
@@ -625,6 +729,12 @@ def floci_az_account_name() -> str:
 def floci_az_account_key() -> str:
     """Provide the default Azure storage account key for the Floci Azure emulator."""
     return os.getenv("FLOCI_AZ_ACCOUNT_KEY", _AZURITE_DEFAULT_KEY)
+
+
+@pytest.fixture(scope="session")
+def floci_az_default_container_name(floci_resource_prefix: str) -> str:
+    """Provide a worker-isolated default Blob Storage container name for Floci Azure tests."""
+    return os.getenv("FLOCI_AZ_DEFAULT_CONTAINER_NAME", f"{floci_resource_prefix}az")
 
 
 @pytest.fixture(scope="session")

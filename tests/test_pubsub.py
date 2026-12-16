@@ -17,7 +17,7 @@ from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-PUBSUB_IMAGE = "gcr.io/google.com/cloudsdktool/google-cloud-cli:577.0.0-emulators"
+PUBSUB_IMAGE = "gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.0-emulators"
 
 
 def test_pubsub_service_metadata() -> None:

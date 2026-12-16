@@ -29,7 +29,7 @@ __all__ = (
     "xdist_pubsub_isolation_level",
 )
 
-PUBSUB_EMULATOR_IMAGE = "gcr.io/google.com/cloudsdktool/google-cloud-cli:577.0.0-emulators"
+PUBSUB_EMULATOR_IMAGE = "gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.0-emulators"
 PUBSUB_EMULATOR_PORT = 8085
 
 

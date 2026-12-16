@@ -18,7 +18,12 @@ from pytest_databases.docker.azure_blob import (
     AZURE_API_VERSION,
     DEFAULT_ACCOUNT_KEY,
     DEFAULT_ACCOUNT_NAME,
+    DEFAULT_AZURE_BLOB_IMAGE,
+    DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT,
     AzureBlobService,
+    azure_blob_default_container_name,
+    azure_blob_image,
+    azure_blob_startup_timeout,
     azurite_container_exists,
     build_shared_key_authorization,
     ensure_azurite_container,
@@ -26,8 +31,8 @@ from pytest_databases.docker.azure_blob import (
     provide_azure_blob_container_client,
     provide_azure_blob_service,
 )
-from pytest_databases.types import ServiceContainer
-from tests.conftest import assert_plugin_imports_without
+from pytest_databases.types import ServiceContainer, XdistIsolationLevel
+from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
 
 
 def test_plugin_imports_without_azure_storage_blob(pytester: pytest.Pytester) -> None:
@@ -357,6 +362,7 @@ def test_one(
         container_name=azure_blob_default_container_name,
     )
     assert azure_blob_service.account_name == f"test_account_{get_xdist_worker_num()}"
+    assert azure_blob_default_container_name == f"pytest-databases-{get_xdist_worker_num()}"
 
 
 def test_two(
@@ -370,18 +376,192 @@ def test_two(
         container_name=azure_blob_default_container_name,
     )
     assert azure_blob_service.account_name == f"test_account_{get_xdist_worker_num()}"
+    assert azure_blob_default_container_name == f"pytest-databases-{get_xdist_worker_num()}"
 """)
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-n", "2")
     result.assert_outcomes(passed=2)
 
 
 @pytest.mark.parametrize(
-    ("isolation_level", "worker_num", "worker_count", "expected_account", "expected_name"),
+    ("env_val", "worker", "isolation_level", "expected"),
     [
-        ("database", None, 0, DEFAULT_ACCOUNT_NAME, "azurite-blob"),
-        ("database", 1, 2, "test_account_1", "azurite-blob"),
-        ("database", 2, 0, "test_account_2", "azurite-blob"),
-        ("server", 1, 2, DEFAULT_ACCOUNT_NAME, "azurite-blob_1"),
+        (None, None, "database", "pytest-databases"),
+        ("", None, "database", "pytest-databases"),
+        ("my-blobs", None, "database", "my-blobs"),
+        (None, "gw2", "database", "pytest-databases-2"),
+        ("my-blobs", "gw2", "database", "my-blobs-2"),
+        (None, "gw2", "server", "pytest-databases"),
+        ("my-blobs", "gw2", "server", "my-blobs"),
+    ],
+)
+def test_azure_blob_default_container_name_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    env_val: str | None,
+    worker: str | None,
+    isolation_level: XdistIsolationLevel,
+    expected: str,
+) -> None:
+    """Verify ``azure_blob_default_container_name`` isolates per worker under ``database`` mode."""
+    if env_val is None:
+        monkeypatch.delenv("AZURE_BLOB_DEFAULT_CONTAINER_NAME", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_BLOB_DEFAULT_CONTAINER_NAME", env_val)
+    if worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+    assert unwrap_fixture(azure_blob_default_container_name)(isolation_level) == expected
+
+
+@pytest.mark.parametrize("mode", ["default", "override", "legacy_override", "legacy"])
+def test_xdist_azure_blob_isolation_level_and_legacy_alias(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Verify standard ``xdist_azure_blob_isolation_level`` and deprecated ``azure_blob_xdist_isolation_level``."""
+    monkeypatch.delenv("AZURE_BLOB_DEFAULT_CONTAINER_NAME", raising=False)
+    if mode == "override":
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+        source = """
+        import pytest
+
+        pytest_plugins = ["pytest_databases.docker.azure_blob"]
+
+        @pytest.fixture(scope="session")
+        def xdist_azure_blob_isolation_level():
+            return "server"
+
+        def test_isolation(
+            xdist_azure_blob_isolation_level,
+            azure_blob_default_container_name,
+            azure_blob_xdist_isolation_level,
+        ):
+            assert xdist_azure_blob_isolation_level == "server"
+            assert azure_blob_default_container_name == "pytest-databases"
+            assert azure_blob_xdist_isolation_level == "server"
+        """
+    elif mode == "legacy_override":
+        source = """
+        import pytest
+
+        pytest_plugins = ["pytest_databases.docker.azure_blob"]
+
+        @pytest.fixture(scope="session")
+        def azure_blob_xdist_isolation_level():
+            return "server"
+
+        def test_isolation(xdist_azure_blob_isolation_level):
+            assert xdist_azure_blob_isolation_level == "server"
+        """
+    elif mode == "legacy":
+        source = """
+        pytest_plugins = ["pytest_databases.docker.azure_blob"]
+
+        def test_isolation(azure_blob_xdist_isolation_level):
+            assert azure_blob_xdist_isolation_level == "database"
+        """
+    else:
+        source = """
+        pytest_plugins = ["pytest_databases.docker.azure_blob"]
+
+        def test_isolation(xdist_azure_blob_isolation_level):
+            assert xdist_azure_blob_isolation_level == "database"
+        """
+
+    recorded = run_recording_deprecations(pytester, source)
+    if mode == "default":
+        assert recorded == []
+        return
+    assert len(recorded) == 1, recorded
+    assert "xdist_azure_blob_isolation_level" in recorded[0]
+    assert "v1.0.0" in recorded[0]
+
+
+@pytest.mark.parametrize(
+    ("image_env", "timeout_env", "expected_image", "expected_timeout"),
+    [
+        (None, None, DEFAULT_AZURE_BLOB_IMAGE, DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT),
+        ("", "", DEFAULT_AZURE_BLOB_IMAGE, DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT),
+        ("   ", "   ", DEFAULT_AZURE_BLOB_IMAGE, DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT),
+        (
+            "mcr.microsoft.com/azure-storage/azurite:3.30.0",
+            "120",
+            "mcr.microsoft.com/azure-storage/azurite:3.30.0",
+            120,
+        ),
+        ("ghcr.io/example/azurite:latest", " 45 ", "ghcr.io/example/azurite:latest", 45),
+    ],
+)
+def test_azure_blob_image_and_startup_timeout_fixtures(
+    monkeypatch: pytest.MonkeyPatch,
+    image_env: str | None,
+    timeout_env: str | None,
+    expected_image: str,
+    expected_timeout: int,
+) -> None:
+    """Verify ``azure_blob_image`` and ``azure_blob_startup_timeout`` env handling and provider forwarding."""
+    if image_env is None:
+        monkeypatch.delenv("AZURE_BLOB_IMAGE", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_BLOB_IMAGE", image_env)
+    if timeout_env is None:
+        monkeypatch.delenv("AZURE_BLOB_STARTUP_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_BLOB_STARTUP_TIMEOUT", timeout_env)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr("pytest_databases.docker.azure_blob.ensure_azurite_container", lambda **_kw: True)
+
+    resolved_image = unwrap_fixture(azure_blob_image)()
+    resolved_timeout = unwrap_fixture(azure_blob_startup_timeout)()
+    assert resolved_image == expected_image
+    assert resolved_timeout == expected_timeout
+
+    docker_service = MagicMock()
+    captured: list[tuple[str, int]] = []
+
+    def fake_run(image: str, **kwargs: Any) -> Any:
+        @contextmanager
+        def _ctx() -> Any:
+            captured.append((image, kwargs["timeout"]))
+            yield ServiceContainer(host="127.0.0.1", port=10000, container=MagicMock())
+
+        return _ctx()
+
+    docker_service.run.side_effect = fake_run
+
+    with provide_azure_blob_service(
+        docker_service,
+        azurite_in_memory=True,
+        azure_blob_xdist_isolation_level="database",
+        azure_blob_default_container_name="pytest-databases",
+        image=resolved_image,
+        timeout=resolved_timeout,
+    ):
+        pass
+
+    assert captured == [(expected_image, expected_timeout)]
+
+
+@pytest.mark.parametrize("bad_timeout", ["0", "-10", "abc"])
+def test_azure_blob_startup_timeout_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_timeout: str,
+) -> None:
+    """Verify ``azure_blob_startup_timeout`` raises ``ValueError`` for non-positive or non-integer values."""
+    monkeypatch.setenv("AZURE_BLOB_STARTUP_TIMEOUT", bad_timeout)
+    with pytest.raises(ValueError):
+        unwrap_fixture(azure_blob_startup_timeout)()
+
+
+@pytest.mark.parametrize(
+    ("isolation_level", "worker_num", "worker_count", "expected_account", "expected_name", "expected_transient"),
+    [
+        ("database", None, 0, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
+        ("database", 1, 2, "test_account_1", "azurite-blob", False),
+        ("database", 2, 0, "test_account_2", "azurite-blob", False),
+        ("server", None, 0, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
+        ("server", 1, 2, DEFAULT_ACCOUNT_NAME, "azurite-blob_1", True),
     ],
 )
 def test_provide_azure_blob_service_xdist_and_readiness(
@@ -391,6 +571,7 @@ def test_provide_azure_blob_service_xdist_and_readiness(
     worker_count: int,
     expected_account: str,
     expected_name: str,
+    expected_transient: bool,
 ) -> None:
     """Verify provide_azure_blob_service readiness checks, worker-count fallback, and xdist container naming."""
     monkeypatch.setattr("pytest_databases.docker.azure_blob.get_xdist_worker_num", lambda: worker_num)
@@ -403,12 +584,12 @@ def test_provide_azure_blob_service_xdist_and_readiness(
 
     monkeypatch.setattr("pytest_databases.docker.azure_blob.ensure_azurite_container", fake_ensure_container)
     docker_service = MagicMock()
-    captured_name: list[str] = []
+    captured_runs: list[tuple[str, bool]] = []
 
     def fake_run(image: str, **kwargs: Any) -> Any:
         @contextmanager
         def _ctx() -> Any:
-            captured_name.append(kwargs["name"])
+            captured_runs.append((kwargs["name"], kwargs["transient"]))
             svc = ServiceContainer(host="127.0.0.1", port=10000, container=MagicMock())
             assert kwargs["check"](svc) is True
             yield svc
@@ -424,7 +605,7 @@ def test_provide_azure_blob_service_xdist_and_readiness(
         azure_blob_default_container_name="pytest-databases",
     ) as service:
         assert service.account_name == expected_account
-        assert captured_name == [expected_name]
+        assert captured_runs == [(expected_name, expected_transient)]
         assert "pytest-databases" in ensured_containers
 
 
@@ -466,13 +647,19 @@ def test_azure_blob_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
 
     def test_fixtures(
         azurite_in_memory,
+        xdist_azure_blob_isolation_level,
         azure_blob_xdist_isolation_level,
+        azure_blob_image,
+        azure_blob_startup_timeout,
         azure_blob_default_container_name,
         azure_blob_service,
         azure_blob_container_client,
     ):
         assert azurite_in_memory is True
+        assert xdist_azure_blob_isolation_level == "database"
         assert azure_blob_xdist_isolation_level == "database"
+        assert azure_blob_image == ab_mod.DEFAULT_AZURE_BLOB_IMAGE
+        assert azure_blob_startup_timeout == ab_mod.DEFAULT_AZURE_BLOB_STARTUP_TIMEOUT
         assert azure_blob_default_container_name == "pytest-databases"
         assert azure_blob_service.port == 10000
         assert azure_blob_container_client is not None

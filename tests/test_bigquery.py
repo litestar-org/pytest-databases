@@ -17,6 +17,7 @@ import pytest
 
 from pytest_databases.docker import bigquery as bigquery_mod
 from pytest_databases.docker.bigquery import (
+    DEFAULT_BIGQUERY_DATASET,
     DEFAULT_BIGQUERY_IMAGE,
     BigQueryService,
     _ensure_bigquery_dataset,
@@ -127,7 +128,7 @@ def test_deprecated_bigquery_client_and_properties(monkeypatch: pytest.MonkeyPat
         port=9050,
         container=MagicMock(),
         project="emulator-test-project",
-        dataset="test-dataset",
+        dataset="test_dataset",
     )
     assert service.endpoint == "http://127.0.0.1:9050"
 
@@ -157,7 +158,7 @@ def test_bigquery_service_deprecated_credentials_argument() -> None:
             port=9050,
             container=MagicMock(),
             project="emulator-test-project",
-            dataset="test-dataset",
+            dataset="test_dataset",
             credentials=object(),
         )
 
@@ -165,7 +166,7 @@ def test_bigquery_service_deprecated_credentials_argument() -> None:
     assert record[0].filename == __file__
     assert (service.project, service.dataset, service.endpoint) == (
         "emulator-test-project",
-        "test-dataset",
+        "test_dataset",
         "http://127.0.0.1:9050",
     )
 
@@ -177,19 +178,19 @@ def test_bigquery_service_without_credentials_argument_does_not_warn(recwarn: py
         port=9050,
         container=MagicMock(),
         project="emulator-test-project",
-        dataset="test-dataset",
+        dataset="test_dataset",
     )
     assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
 
 
 def test_provide_bigquery_service_isolation_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify ``provide_bigquery_service`` isolates dataset per worker in database mode and container in server mode."""
-    captured: list[tuple[str, bool]] = []
+    captured: list[dict[str, Any]] = []
     ensured_datasets: list[str] = []
 
     class FakeDockerService:
         def run(self, **kwargs: Any) -> Any:
-            captured.append((str(kwargs["name"]), bool(kwargs["transient"])))
+            captured.append(kwargs)
             ctx = MagicMock()
             ctx.__enter__.return_value = ServiceContainer(host="127.0.0.1", port=9050, container=MagicMock())
             ctx.__exit__.return_value = False
@@ -201,19 +202,28 @@ def test_provide_bigquery_service_isolation_modes(monkeypatch: pytest.MonkeyPatc
         lambda _host, _port, _project, dataset: ensured_datasets.append(dataset),
     )
 
+    assert DEFAULT_BIGQUERY_DATASET == "test_dataset"
     fake_docker: Any = FakeDockerService()
     monkeypatch.setattr(bigquery_mod, "get_xdist_worker_num", lambda: None)
     with provide_bigquery_service(fake_docker, "server", DEFAULT_BIGQUERY_IMAGE, "linux/x86_64") as svc_master:
-        assert svc_master.dataset == "test-dataset"
+        assert svc_master.dataset == "test_dataset"
 
     monkeypatch.setattr(bigquery_mod, "get_xdist_worker_num", lambda: 1)
     with provide_bigquery_service(fake_docker, "database", DEFAULT_BIGQUERY_IMAGE, "linux/x86_64") as svc_db:
-        assert svc_db.dataset == "test-dataset_1"
+        assert svc_db.dataset == "test_dataset_1"
     with provide_bigquery_service(fake_docker, "server", DEFAULT_BIGQUERY_IMAGE, "linux/x86_64") as svc_srv:
-        assert svc_srv.dataset == "test-dataset"
+        assert svc_srv.dataset == "test_dataset"
 
-    assert captured == [("bigquery", False), ("bigquery", False), ("bigquery_1", True)]
-    assert ensured_datasets == ["test-dataset_1"]
+    assert [(str(item["name"]), bool(item["transient"])) for item in captured] == [
+        ("bigquery", False),
+        ("bigquery", False),
+        ("bigquery_1", True),
+    ]
+    assert ensured_datasets == ["test_dataset_1"]
+    for item in captured:
+        assert item["pause"] == pytest.approx(0.5)
+        assert "--dataset=test_dataset" in str(item["command"])
+        assert item["env"]["DATASET_NAME"] == "test_dataset"
 
 
 @pytest.mark.parametrize("mode", ["default", "override", "legacy"])
@@ -260,7 +270,7 @@ def test_xdist(pytester: pytest.Pytester) -> None:
             bigquery_service.host,
             bigquery_service.port,
             bigquery_service.project,
-            f"CREATE TABLE `{bigquery_service.dataset}.test_one` AS SELECT 1 AS the_value",
+            f"CREATE TABLE {bigquery_service.dataset}.test_one AS SELECT 1 AS the_value",
         )
 
     def test_two(bigquery_service) -> None:
@@ -268,7 +278,7 @@ def test_xdist(pytester: pytest.Pytester) -> None:
             bigquery_service.host,
             bigquery_service.port,
             bigquery_service.project,
-            f"CREATE TABLE `{bigquery_service.dataset}.test_two` AS SELECT 1 AS the_value",
+            f"CREATE TABLE {bigquery_service.dataset}.test_two AS SELECT 1 AS the_value",
         )
     """)
 
@@ -305,9 +315,9 @@ def test_ensure_bigquery_dataset_status_codes(
 @pytest.mark.parametrize(
     ("isolation_level", "worker_num", "expected_dataset", "expected_name"),
     [
-        ("database", None, "test-dataset", "bigquery"),
-        ("database", 2, "test-dataset_2", "bigquery"),
-        ("server", 2, "test-dataset", "bigquery_2"),
+        ("database", None, "test_dataset", "bigquery"),
+        ("database", 2, "test_dataset_2", "bigquery"),
+        ("server", 2, "test_dataset", "bigquery_2"),
     ],
 )
 def test_query_bigquery_emulator_and_provide_bigquery_service_check_branches(
@@ -392,7 +402,7 @@ def test_bigquery_service_is_healthy_http_responses(
             port=port,
             container=MagicMock(),
             project="test-proj",
-            dataset="test-dataset",
+            dataset="test_dataset",
         )
         assert service.is_healthy(timeout=1.0) is expected
 
@@ -408,7 +418,7 @@ def test_bigquery_service_is_healthy_unreachable() -> None:
         port=closed_port,
         container=MagicMock(),
         project="test-proj",
-        dataset="test-dataset",
+        dataset="test_dataset",
     )
     assert service.is_healthy(timeout=1.0) is False
 

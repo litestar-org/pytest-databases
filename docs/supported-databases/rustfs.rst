@@ -80,8 +80,10 @@ Available Fixtures
 * ``rustfs_secret_key``: Secret key for RustFS (default: ``pytest-databases-rustfs-secret``; override via
   ``RUSTFS_SECRET_KEY``).
 * ``rustfs_secure``: Whether to use HTTPS for RustFS (default: ``False``; override via ``RUSTFS_SECURE``).
-* ``rustfs_default_bucket_name``: Default bucket automatically provisioned on startup (default: ``pytest-databases``,
-  suffixed with the worker number under ``pytest-xdist``; override via ``RUSTFS_DEFAULT_BUCKET_NAME``).
+* ``rustfs_default_bucket_name``: Default bucket automatically provisioned on startup (default: ``pytest-databases``;
+  override via ``RUSTFS_DEFAULT_BUCKET_NAME``). Under ``pytest-xdist`` ``database`` isolation, ``-{worker_num}`` is
+  appended even when ``RUSTFS_DEFAULT_BUCKET_NAME`` is set so shared-container workers stay isolated; serial runs,
+  ``server`` mode env overrides, and explicit fixture overrides keep their exact name.
 * ``rustfs_service``: Provides a running ``RustfsService`` instance.
 
 Service API

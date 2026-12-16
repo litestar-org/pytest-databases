@@ -1,8 +1,8 @@
 RabbitMQ
 ========
 
-Integration with `RabbitMQ 4.3 <https://www.rabbitmq.com/docs>`_ using the official
-``rabbitmq:4.3-management`` container image.
+Integration with `RabbitMQ 4.4 <https://www.rabbitmq.com/docs>`_ using the official
+``rabbitmq:4.4-management`` container image.
 
 Installation
 ------------
@@ -42,7 +42,7 @@ Usage example
 Available fixtures
 ------------------
 
-* ``rabbitmq_image``: Container image, defaulting to ``rabbitmq:4.3-management``.
+* ``rabbitmq_image``: Container image, defaulting to ``rabbitmq:4.4-management``.
 * ``rabbitmq_username`` and ``rabbitmq_password``: Non-guest test credentials.
 * ``rabbitmq_vhost``: Worker-specific virtual host with default xdist isolation.
 * ``rabbitmq_service``: ``RabbitMQService`` with host, port, ``management_port``, ``management_url``, container,

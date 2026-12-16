@@ -21,7 +21,7 @@ Docker Image
 ------------
 
 The default is the pinned official image
-``docker.redpanda.com/redpandadata/redpanda:v26.1.13``. The fixture works with
+``docker.redpanda.com/redpandadata/redpanda:v26.3.2``. The fixture works with
 both Docker and Podman through the selected container runtime. See
 :doc:`../getting-started/configuration`.
 
@@ -29,7 +29,7 @@ Configuration
 -------------
 
 * ``REDPANDA_IMAGE``: image override (default:
-  ``docker.redpanda.com/redpandadata/redpanda:v26.1.13``).
+  ``docker.redpanda.com/redpandadata/redpanda:v26.3.2``).
 * ``REDPANDA_PORT``: optional fixed host port. By default the container runtime
   allocates a free port.
 * ``xdist_redpanda_isolation_level``: xdist isolation level (default:

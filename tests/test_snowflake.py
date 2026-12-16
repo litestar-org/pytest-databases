@@ -10,6 +10,7 @@ import os
 import socket
 import threading
 import urllib.parse
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Self
 from unittest.mock import MagicMock
 
@@ -24,15 +25,21 @@ from pytest_databases.docker.snowflake import (
     login_snowflake_emulator,
     provide_snowflake_service,
     query_snowflake_emulator,
+    snowflake_database,
+    snowflake_schema,
     snowflake_wire_compat,
 )
+from pytest_databases.helpers import container_file_lock as real_container_file_lock
 from pytest_databases.helpers import http_request, send_http_request
 from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
+    from pathlib import Path
 
     from pytest import MonkeyPatch
+
+    from pytest_databases.types import XdistIsolationLevel
 
 
 class FakeEmbucket:
@@ -529,12 +536,156 @@ def test_snowflake_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
     assert unwrap_fixture(snowflake.snowflake_user)() == "embucket"
     assert unwrap_fixture(snowflake.snowflake_password)() == "embucket"
     assert unwrap_fixture(snowflake.snowflake_account)() == "embucket"
-    assert unwrap_fixture(snowflake.snowflake_database)() == "embucket"
+    assert unwrap_fixture(snowflake.snowflake_database)(isolation_level) == "embucket"
     assert unwrap_fixture(snowflake.snowflake_schema)(isolation_level) == "public"
     assert unwrap_fixture(snowflake.snowflake_warehouse)() == "embucket"
     assert unwrap_fixture(snowflake.snowflake_role)() == "sysadmin"
     assert unwrap_fixture(snowflake_wire_compat)() is True
     assert isolation_level == "database"
+
+
+@pytest.mark.parametrize(
+    ("worker", "isolation_level", "env_db", "env_schema", "expected_db", "expected_schema"),
+    [
+        (None, "database", None, None, "embucket", "public"),
+        (None, "database", "", None, "embucket", "public"),
+        (None, "database", "   ", None, "embucket", "public"),
+        (None, "database", "custom_db", "analytics", "custom_db", "analytics"),
+        ("gw2", "database", None, None, "embucket_2", "public_2"),
+        ("gw2", "database", "", None, "embucket_2", "public_2"),
+        ("gw2", "database", None, "analytics", "embucket_2", "analytics"),
+        ("gw2", "database", "warehouse", None, "warehouse_2", "public_2"),
+        ("gw2", "server", None, None, "embucket", "public"),
+        ("gw2", "server", "warehouse", "analytics", "warehouse", "analytics"),
+    ],
+)
+def test_snowflake_database_and_schema_fixture_isolation(
+    monkeypatch: MonkeyPatch,
+    worker: str | None,
+    isolation_level: XdistIsolationLevel,
+    env_db: str | None,
+    env_schema: str | None,
+    expected_db: str,
+    expected_schema: str,
+) -> None:
+    """Verify ``snowflake_database`` and ``snowflake_schema`` isolation and explicit env overrides."""
+    if worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+    if env_db is None:
+        monkeypatch.delenv("SNOWFLAKE_DATABASE", raising=False)
+    else:
+        monkeypatch.setenv("SNOWFLAKE_DATABASE", env_db)
+    if env_schema is None:
+        monkeypatch.delenv("SNOWFLAKE_SCHEMA", raising=False)
+    else:
+        monkeypatch.setenv("SNOWFLAKE_SCHEMA", env_schema)
+
+    assert unwrap_fixture(snowflake_database)(isolation_level) == expected_db
+    assert unwrap_fixture(snowflake_schema)(isolation_level) == expected_schema
+
+
+def test_snowflake_xdist_server_override_inprocess(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
+    """Overriding ``xdist_snowflake_isolation_level`` to ``server`` injects into both database and schema fixtures."""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw2")
+    monkeypatch.delenv("SNOWFLAKE_DATABASE", raising=False)
+    monkeypatch.delenv("SNOWFLAKE_SCHEMA", raising=False)
+    pytester.makepyfile("""
+    import pytest
+
+    pytest_plugins = ["pytest_databases.docker.snowflake"]
+
+    @pytest.fixture(scope="session")
+    def xdist_snowflake_isolation_level():
+        return "server"
+
+    def test_server_override(snowflake_database, snowflake_schema):
+        assert snowflake_database == "embucket"
+        assert snowflake_schema == "public"
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("schema", ["analytics", "public"])
+def test_provide_snowflake_service_xdist_database_bootstrap_uses_lock(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    schema: str,
+) -> None:
+    """Under xdist ``database`` mode, bootstrap seeds ``embucket`` and serializes DDL inside ``container_file_lock``."""
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+    lock_calls: list[tuple[object, str, Path | str | None]] = []
+    lock_states: list[bool] = []
+    lock_held = False
+
+    @contextmanager
+    def tracked_lock(
+        container: object,
+        lock_name: str,
+        *,
+        lock_dir: Path | str | None = None,
+        timeout: float = 180.0,
+    ) -> Generator[None, None, None]:
+        nonlocal lock_held
+        lock_calls.append((container, lock_name, lock_dir))
+        with real_container_file_lock(container, lock_name, lock_dir=lock_dir, timeout=timeout):
+            lock_held = True
+            try:
+                yield
+            finally:
+                lock_held = False
+
+    monkeypatch.setattr(snowflake, "container_file_lock", tracked_lock)
+
+    with FakeEmbucket() as fake:
+        container_handle = MagicMock(id="cid-bootstrap")
+        container_service = MagicMock()
+        container_service.temp_dir = tmp_path
+        container_service.run.return_value.__enter__.return_value = MagicMock(
+            host="127.0.0.1", port=fake.port, container=container_handle
+        )
+
+        def record_lock_responder(path: str, _payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            lock_states.append(lock_held)
+            return 200, {"success": True, "data": {"rowset": [[1]]}}
+
+        fake.responder = record_lock_responder
+
+        with provide_snowflake_service(
+            container_service=container_service,
+            snowflake_image=DEFAULT_SNOWFLAKE_IMAGE,
+            snowflake_user="embucket",
+            snowflake_password="embucket",
+            snowflake_account="embucket",
+            snowflake_database="embucket_1",
+            snowflake_schema=schema,
+            snowflake_warehouse="embucket",
+            snowflake_role="sysadmin",
+            xdist_snowflake_isolation_level="database",
+            wire_compat=False,
+        ) as service:
+            assert service.database == "embucket_1"
+            assert service.schema == schema
+            assert service._token is None
+
+    run_kwargs = container_service.run.call_args.kwargs
+    assert run_kwargs["env"]["VOLUME_DATABASE"] == "embucket"
+    assert lock_calls == [(container_handle, "{container_id}_snowflake_bootstrap.lock", tmp_path)]
+    assert (tmp_path / "cid-bootstrap_snowflake_bootstrap.lock").exists()
+
+    login_req = fake.requests[0]
+    login_qs = urllib.parse.parse_qs(urllib.parse.urlsplit(login_req[0]).query)
+    assert login_qs["databaseName"] == ["embucket"]
+    assert login_qs["schemaName"] == ["public"]
+
+    sql_statements = [req[2]["sqlText"] for req in fake.requests[1:]]
+    assert sql_statements == [
+        "CREATE DATABASE IF NOT EXISTS embucket_1 EXTERNAL_VOLUME = 'embucket'",
+        f"CREATE SCHEMA IF NOT EXISTS embucket_1.{schema}",
+    ]
+    assert lock_states == [True, True]
 
 
 def test_snowflake_service_live(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
@@ -562,7 +713,8 @@ def test_snowflake_service_live(pytester: pytest.Pytester, monkeypatch: MonkeyPa
 
 @pytest.mark.xdist_group(name="snowflake_nested_xdist")
 def test_snowflake_service_live_xdist_database_isolation(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
-    """Under xdist with ``database`` isolation, workers share one container and query their own schema."""
+    """Under xdist with ``database`` isolation, workers share one container and query their own database and schema."""
+    monkeypatch.delenv("SNOWFLAKE_DATABASE", raising=False)
     monkeypatch.delenv("SNOWFLAKE_SCHEMA", raising=False)
     monkeypatch.setenv("SNOWFLAKE_RECORD_DIR", str(pytester.path))
     pytester.makepyfile("""
@@ -577,15 +729,18 @@ def test_snowflake_service_live_xdist_database_isolation(pytester: pytest.Pytest
     @pytest.mark.parametrize("case", [0, 1])
     def test_isolation(snowflake_service, case) -> None:
         worker_id = os.environ["PYTEST_XDIST_WORKER"]
-        schema = f"public_{int(worker_id.removeprefix('gw'))}"
+        worker_num = int(worker_id.removeprefix("gw"))
+        database = f"embucket_{worker_num}"
+        schema = f"public_{worker_num}"
+        assert snowflake_service.database == database
         assert snowflake_service.schema == schema
         context = snowflake_service.query("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
-        assert context["data"]["rowset"] == [["embucket", schema]]
+        assert context["data"]["rowset"] == [[database, schema]]
         snowflake_service.query(f"CREATE TABLE IF NOT EXISTS marker_{case} (worker VARCHAR)")
         snowflake_service.query(f"INSERT INTO marker_{case} VALUES ('{worker_id}')")
-        rows = snowflake_service.query(f"SELECT worker FROM embucket.{schema}.marker_{case}")["data"]["rowset"]
+        rows = snowflake_service.query(f"SELECT worker FROM {database}.{schema}.marker_{case}")["data"]["rowset"]
         assert rows == [[worker_id]]
-        record = {"container_id": snowflake_service.container.id, "schema": schema}
+        record = {"container_id": snowflake_service.container.id, "database": database, "schema": schema}
         path = Path(os.environ["SNOWFLAKE_RECORD_DIR"]) / f"snowflake-{worker_id}.json"
         path.write_text(json.dumps(record), encoding="utf-8")
     """)
@@ -594,6 +749,7 @@ def test_snowflake_service_live_xdist_database_isolation(pytester: pytest.Pytest
     result.assert_outcomes(passed=2)
     records = [json.loads(path.read_text(encoding="utf-8")) for path in pytester.path.glob("snowflake-gw*.json")]
     assert len(records) == 2
+    assert {record["database"] for record in records} == {"embucket_0", "embucket_1"}
     assert {record["schema"] for record in records} == {"public_0", "public_1"}
     assert len({record["container_id"] for record in records}) == 1
 
@@ -604,7 +760,7 @@ def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
     from contextlib import contextmanager
     from unittest.mock import MagicMock, patch
     import pytest
-    from pytest_databases.docker.snowflake import snowflake_schema
+    from pytest_databases.docker.snowflake import snowflake_database, snowflake_schema
 
     pytest_plugins = ["pytest_databases.docker.snowflake"]
 
@@ -633,8 +789,10 @@ def test_snowflake_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             assert request.getfixturevalue("snowflake_service") is mock_svc
 
         with patch("pytest_databases.docker.snowflake.get_xdist_worker_num", return_value=2):
-            fn = getattr(snowflake_schema, "__wrapped__", snowflake_schema)
-            assert fn("database") == "public_2"
+            db_fn = getattr(snowflake_database, "__wrapped__", snowflake_database)
+            schema_fn = getattr(snowflake_schema, "__wrapped__", snowflake_schema)
+            assert db_fn("database") == "embucket_2"
+            assert schema_fn("database") == "public_2"
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)

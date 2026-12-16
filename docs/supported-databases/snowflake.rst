@@ -44,25 +44,30 @@ front of Embucket that decompresses ``Content-Encoding: gzip`` request payloads,
 pass ``wire_compat=False`` to ``provide_snowflake_service``) to target the raw Embucket port directly (``[[1]]``).
 
 The container is started with ``snowflake_user`` and ``snowflake_password`` as its login (``AUTH_DEMO_USER`` /
-``AUTH_DEMO_PASSWORD``) and an in-memory volume that holds ``snowflake_database`` and its ``public`` schema. Data
-does not survive a container restart.
+``AUTH_DEMO_PASSWORD``) and an in-memory volume seeded with ``embucket`` (or ``snowflake_database`` in single-process
+and ``server`` isolation modes). Data does not survive a container restart.
 
 Isolation
 ---------
 
-With the default ``xdist_snowflake_isolation_level`` (``database``) all pytest-xdist workers share one container, and
-each worker gets its own schema ``public_<worker>``, created before the service is yielded; unqualified table names in
-``query()`` resolve to that schema. With ``server`` each worker starts its own container named
-``snowflake_<worker>`` and uses ``public``.
+With the default ``xdist_snowflake_isolation_level`` (``"database"``) all pytest-xdist workers share one container, and
+each worker receives its own database ``<db>_<worker>`` (default ``embucket_<worker>``) and schema ``public_<worker>``
+(or the explicit ``SNOWFLAKE_SCHEMA`` override if set). Concurrent workers serialize ``CREATE DATABASE IF NOT EXISTS``
+and ``CREATE SCHEMA IF NOT EXISTS`` bootstrap statements via a per-container file lock before the service is yielded;
+unqualified table names in ``query()`` resolve to the worker's database and schema. With ``"server"`` each worker
+starts its own container named ``snowflake_<worker>`` and uses the unsuffixed ``snowflake_database`` and
+``snowflake_schema``.
 
 Available Fixtures
 ------------------
 
 * ``snowflake_image``: Container image (default ``embucket/embucket:0.2.2``, env ``SNOWFLAKE_IMAGE``).
 * ``snowflake_user``, ``snowflake_password`` (default ``embucket`` / ``embucket``), ``snowflake_account``
-* ``snowflake_database``, ``snowflake_schema``, ``snowflake_warehouse``, ``snowflake_role``
+* ``snowflake_database``: Database name (default ``embucket``, env ``SNOWFLAKE_DATABASE``; ``<db>_<worker>`` under xdist ``"database"`` isolation).
+* ``snowflake_schema``: Schema name (default ``public``, honors ``SNOWFLAKE_SCHEMA``; ``public_<worker>`` under xdist ``"database"`` isolation when unset).
+* ``snowflake_warehouse``, ``snowflake_role``
 * ``snowflake_wire_compat``: Enable the REST v1 compatibility loopback proxy (default ``True``, env ``SNOWFLAKE_WIRE_COMPAT``).
-* ``xdist_snowflake_isolation_level``: ``"database"`` (worker-scoped schema) or ``"server"``
+* ``xdist_snowflake_isolation_level``: ``"database"`` (worker-scoped database and schema) or ``"server"``
 * ``snowflake_service``: :class:`~pytest_databases.docker.snowflake.SnowflakeService`
 
 Service API

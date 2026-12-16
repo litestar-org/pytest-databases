@@ -85,6 +85,7 @@ def test_public_contract_and_environment_overrides(monkeypatch: MonkeyPatch) -> 
 
     monkeypatch.delenv("REDPANDA_IMAGE", raising=False)
     monkeypatch.delenv("REDPANDA_PORT", raising=False)
+    assert redpanda.DEFAULT_REDPANDA_IMAGE == "docker.redpanda.com/redpandadata/redpanda:v26.3.2"
     assert unwrap_fixture(redpanda.redpanda_image)() == redpanda.DEFAULT_REDPANDA_IMAGE
     assert unwrap_fixture(redpanda.redpanda_port)() is None
     monkeypatch.setenv("REDPANDA_IMAGE", "example.test/redpanda:v1")

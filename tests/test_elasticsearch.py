@@ -56,9 +56,9 @@ def test_elasticsearch_memory_limit_forwarded_and_images(
     expected_transient: bool,
 ) -> None:
     """Verify provide_elasticsearch_service forwards memory_limit and isolates container names under xdist."""
-    assert unwrap_fixture(elasticsearch_7_image)() == "elasticsearch:7.17.19"
-    assert unwrap_fixture(elasticsearch_8_image)() == "elasticsearch:8.13.0"
-    assert unwrap_fixture(elasticsearch_9_image)() == "elasticsearch:9.5.5"
+    assert unwrap_fixture(elasticsearch_7_image)() == "elasticsearch:7.17.28"
+    assert unwrap_fixture(elasticsearch_8_image)() == "elasticsearch:8.19.26"
+    assert unwrap_fixture(elasticsearch_9_image)() == "elasticsearch:9.5.7"
 
     if worker is None:
         monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
@@ -75,7 +75,7 @@ def test_elasticsearch_memory_limit_forwarded_and_images(
 
     with provide_elasticsearch_service(
         docker_service=mock_docker,
-        image="elasticsearch:8.13.0",
+        image="elasticsearch:8.19.26",
         name="elasticsearch-8",
         memory_limit="2g",
         isolation_level=isolation_level,
@@ -84,7 +84,7 @@ def test_elasticsearch_memory_limit_forwarded_and_images(
 
     run_kwargs = mock_docker.run.call_args.kwargs
     assert run_kwargs["mem_limit"] == "2g"
-    assert run_kwargs["image"] == "elasticsearch:8.13.0"
+    assert run_kwargs["image"] == "elasticsearch:8.19.26"
     assert run_kwargs["name"] == expected_name
     assert run_kwargs["transient"] is expected_transient
     assert run_kwargs["check"] is _check_cluster_health
@@ -142,7 +142,7 @@ def test_elasticsearch_7(pytester: pytest.Pytester) -> None:
 
     def test(elasticsearch_7_service) -> None:
         info = get_es(elasticsearch_7_service, "/")
-        assert info["version"]["number"] == "7.17.19"
+        assert info["version"]["number"] == "7.17.28"
     """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases")
@@ -171,7 +171,7 @@ def test_elasticsearch_8(pytester: pytest.Pytester) -> None:
             f"{elasticsearch_8_service.scheme}://{elasticsearch_8_service.host}:{elasticsearch_8_service.port}/",
             timeout=5,
         )
-        assert info["version"]["number"] == "8.13.0"
+        assert info["version"]["number"] == "8.19.26"
         document = {"title": "pytest-databases", "kind": "smoke"}
         es_request(elasticsearch_service, "PUT", "/pytest_databases", body={"settings": {"number_of_replicas": 0}})
         es_request(elasticsearch_service, "PUT", "/pytest_databases/_doc/1", body=document)
@@ -194,7 +194,7 @@ def test_elasticsearch_9(pytester: pytest.Pytester) -> None:
 
     def test(elasticsearch_9_service) -> None:
         info = get_es(elasticsearch_9_service, "/")
-        assert info["version"]["number"] == "9.5.5"
+        assert info["version"]["number"] == "9.5.7"
     """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases")

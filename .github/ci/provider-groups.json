@@ -99,7 +99,7 @@
     "cloudflare": {
       "source_globs": ["src/pytest_databases/docker/cloudflare.py"],
       "test_paths": ["tests/test_cloudflare.py"],
-      "images": ["node:22-slim"],
+      "images": ["node:24-slim"],
       "docs_globs": ["docs/supported-databases/cloudflare.rst"]
     },
     "cockroachdb": {
@@ -159,9 +159,9 @@
       "source_globs": ["src/pytest_databases/docker/elastic_search.py"],
       "test_paths": ["tests/test_elasticsearch.py"],
       "images": [
-        "elasticsearch:7.17.19",
-        "elasticsearch:8.13.0",
-        "elasticsearch:9.5.5"
+        "elasticsearch:7.17.28",
+        "elasticsearch:8.19.26",
+        "elasticsearch:9.5.7"
       ],
       "docs_globs": ["docs/supported-databases/elasticsearch.rst"],
       "workers": 1
@@ -181,12 +181,13 @@
     },
     "floci": {
       "source_globs": ["src/pytest_databases/docker/floci.py"],
+      "trigger_globs": ["src/pytest_databases/docker/azure_blob.py"],
       "test_paths": ["tests/test_floci.py"],
       "images": [
-        "floci/floci-az:0.16.0",
-        "floci/floci-gcp:0.12.0",
-        "floci/floci-oci:0.6.0",
-        "floci/floci:2.4.0"
+        "floci/floci-az:0.19.0",
+        "floci/floci-gcp:0.15.0",
+        "floci/floci-oci:0.9.0",
+        "floci/floci:2.7.0"
       ],
       "docs_globs": ["docs/supported-databases/floci.rst"]
     },
@@ -320,14 +321,14 @@
       "source_globs": ["src/pytest_databases/docker/pubsub.py"],
       "test_paths": ["tests/test_pubsub.py"],
       "images": [
-        "gcr.io/google.com/cloudsdktool/google-cloud-cli:577.0.0-emulators"
+        "gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.0-emulators"
       ],
       "docs_globs": ["docs/supported-databases/pubsub.rst"]
     },
     "rabbitmq": {
       "source_globs": ["src/pytest_databases/docker/rabbitmq.py"],
       "test_paths": ["tests/test_rabbitmq.py"],
-      "images": ["rabbitmq:4.3-management"],
+      "images": ["rabbitmq:4.4-management"],
       "docs_globs": ["docs/supported-databases/rabbitmq.rst"]
     },
     "redis": {
@@ -344,7 +345,7 @@
     "redpanda": {
       "source_globs": ["src/pytest_databases/docker/redpanda.py"],
       "test_paths": ["tests/test_redpanda.py"],
-      "images": ["docker.redpanda.com/redpandadata/redpanda:v26.1.13"],
+      "images": ["docker.redpanda.com/redpandadata/redpanda:v26.3.2"],
       "docs_globs": ["docs/supported-databases/redpanda.rst"]
     },
     "rustfs": {

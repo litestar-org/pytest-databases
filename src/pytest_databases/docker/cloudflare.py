@@ -54,8 +54,8 @@ __all__ = (
     "xdist_cloudflare_isolation_level",
 )
 
-DEFAULT_CLOUDFLARE_IMAGE = "node:22-slim"
-DEFAULT_MINIFLARE_VERSION = "5.20261104.0-beta"
+DEFAULT_CLOUDFLARE_IMAGE = "node:24-slim"
+DEFAULT_MINIFLARE_VERSION = "5.20261210.0"
 CLOUDFLARE_PORT = 8787
 LOCAL_EXPLORER_PATH = "/cdn-cgi/local/explorer/api"
 R2_S3_PATH = "/cdn-cgi/local/r2/s3"

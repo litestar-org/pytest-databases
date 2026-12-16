@@ -41,9 +41,12 @@ Available Fixtures
 ------------------
 
 * ``azurite_in_memory``: Whether to use in-memory storage for Azurite (default: ``True``).
-* ``azure_blob_xdist_isolation_level``: Isolation mode under ``pytest-xdist`` (``"database"`` per-worker account or ``"server"`` per-worker container).
+* ``azure_blob_image``: Container image for Azurite (default: ``mcr.microsoft.com/azure-storage/azurite``, env: ``AZURE_BLOB_IMAGE``).
+* ``azure_blob_startup_timeout``: Startup timeout in seconds for the Azurite container (default: ``60``, env: ``AZURE_BLOB_STARTUP_TIMEOUT``).
+* ``xdist_azure_blob_isolation_level``: Isolation mode under ``pytest-xdist`` (``"database"`` per-worker account and default container, or ``"server"`` per-worker container; default: ``"database"``).
+* ``azure_blob_xdist_isolation_level``: Deprecated alias for ``xdist_azure_blob_isolation_level`` scheduled for removal in ``v1.0.0``.
 * ``azure_blob_service``: A fixture that provides an :class:`~pytest_databases.docker.azure_blob.AzureBlobService` instance.
-* ``azure_blob_default_container_name``: The default container name created on startup (default: ``"pytest-databases"``).
+* ``azure_blob_default_container_name``: The default container name created on startup (default: ``"pytest-databases"``, env: ``AZURE_BLOB_DEFAULT_CONTAINER_NAME``; suffixed as ``<base>-<worker>`` under ``pytest-xdist`` ``"database"`` isolation).
 * ``azure_blob_container_client``: Deprecated fixture that provides a synchronous ``ContainerClient``.
 * ``azure_blob_async_container_client``: Deprecated fixture that provides an asynchronous ``ContainerClient``.
 
