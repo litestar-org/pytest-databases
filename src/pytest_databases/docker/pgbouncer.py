@@ -33,7 +33,7 @@ __all__ = (
     "provide_pgbouncer_service",
 )
 
-DEFAULT_PGBOUNCER_IMAGE = "edoburu/pgbouncer:v1.26.0-p0"
+DEFAULT_PGBOUNCER_IMAGE = "edoburu/pgbouncer:v1.26.1-p1"
 _VALID_POOL_MODES: frozenset[str] = frozenset({"session", "transaction", "statement"})
 _PG_SSL_REQUEST = struct.pack("!II", 8, 80877103)
 _PGBOUNCER_INTERNAL_PORT = 5432

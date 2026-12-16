@@ -742,6 +742,9 @@ def test_embedded_postgres_shared_cluster_and_prepare_database(
         None,
         (),
         None,
+        30.0,
+        None,
+        None,
     )
     assert next(gen) is not None
     with pytest.raises(StopIteration):
@@ -760,6 +763,8 @@ def test_embedded_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> 
 
     pytest_plugins = ["pytest_databases.embedded.postgres"]
 
+    captured_kwargs = []
+
     @pytest.fixture(autouse=True, scope="session")
     def mock_embedded(tmp_path_factory):
         d = tmp_path_factory.mktemp("pg")
@@ -771,6 +776,7 @@ def test_embedded_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> 
 
         @contextmanager
         def _fake_provide(**kwargs):
+            captured_kwargs.append(kwargs)
             yield EmbeddedPostgresService(
                 host="127.0.0.1",
                 port=55432,
@@ -797,6 +803,9 @@ def test_embedded_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> 
         embedded_postgres_template_setup,
         embedded_postgres_template_fingerprint_sources,
         embedded_postgres_template_lock_dir,
+        embedded_postgres_startup_timeout,
+        embedded_postgres_conf,
+        embedded_postgres_locale,
         embedded_postgres_service,
     ):
         assert embedded_postgres_user == "postgres"
@@ -808,7 +817,13 @@ def test_embedded_postgres_all_fixtures_inprocess(pytester: pytest.Pytester) -> 
         assert embedded_postgres_template_setup is None
         assert embedded_postgres_template_fingerprint_sources == ()
         assert embedded_postgres_template_lock_dir is None
+        assert embedded_postgres_startup_timeout == 30.0
+        assert embedded_postgres_conf is None
+        assert embedded_postgres_locale is None
         assert embedded_postgres_service.port == 55432
+        assert captured_kwargs[0]["timeout"] == 30.0
+        assert captured_kwargs[0]["locale"] is None
+        assert captured_kwargs[0]["postgresql_conf"] is None
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
@@ -2024,3 +2039,311 @@ def test_prepare_database_retries_transient_template_contention(
     expected_shared_lock_path = str(shared_root / expected_ops_lock_name)
     assert acquired_locks == [expected_shared_lock_path, expected_shared_lock_path]
     assert drop_calls == ["pytest_databases_2"]
+
+
+def test_init_cluster_postgresql_conf_defaults_and_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify init_cluster writes defaults, merges overrides without duplicates, and formats special values."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres")
+    monkeypatch.setattr(
+        embedded_mod.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stderr=b"", stdout=b""),
+    )
+
+    default_dir = tmp_path / "default_cluster"
+    embedded_mod.init_cluster(bins, default_dir)
+    default_conf = (default_dir / "postgresql.conf").read_text(encoding="utf-8")
+    assert default_conf == (
+        "\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\nshared_buffers = 32MB\n"
+        "max_connections = 100\n"
+    )
+
+    override_dir = tmp_path / "override_cluster"
+    embedded_mod.init_cluster(
+        bins,
+        override_dir,
+        postgresql_conf={
+            "shared_buffers": "64MB",
+            "work_mem": "16MB",
+            "log_line_prefix": "%m 'test' ",
+        },
+    )
+    override_conf = (override_dir / "postgresql.conf").read_text(encoding="utf-8")
+    assert override_conf.count("shared_buffers =") == 1
+    assert "shared_buffers = 64MB\n" in override_conf
+    assert "shared_buffers = 32MB" not in override_conf
+    assert "work_mem = 16MB\n" in override_conf
+    assert "log_line_prefix = '%m ''test'' '\n" in override_conf
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected_line"),
+    [
+        pytest.param("listen_addresses", "127.0.0.1", "listen_addresses = '127.0.0.1'", id="ip-address"),
+        pytest.param("timezone", "UTC+0", "timezone = 'UTC+0'", id="plus-sign"),
+        pytest.param("lc_messages", "en-US", "lc_messages = 'en-US'", id="hyphen"),
+        pytest.param(
+            "archive_command", r"C:\pg\o'data", r"archive_command = 'C:\\pg\\o''data'", id="backslash-and-quote"
+        ),
+        pytest.param("custom.setting", "a, b", "custom.setting = 'a, b'", id="dotted-key-and-comma"),
+        pytest.param("application_name", "", "application_name = ''", id="empty-value"),
+        pytest.param("work_mem", "16MB", "work_mem = 16MB", id="plain-size"),
+    ],
+)
+def test_init_cluster_postgresql_conf_quoting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    value: str,
+    expected_line: str,
+) -> None:
+    """Verify init_cluster quotes special postgresql.conf values safely while leaving plain values unquoted."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres")
+    monkeypatch.setattr(
+        embedded_mod.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stderr=b"", stdout=b""),
+    )
+    data_dir = tmp_path / "cluster"
+
+    embedded_mod.init_cluster(bins, data_dir, postgresql_conf={key: value})
+
+    conf_lines = (data_dir / "postgresql.conf").read_text(encoding="utf-8").splitlines()
+    assert expected_line in conf_lines
+
+
+@pytest.mark.parametrize(
+    ("bad_conf", "expected_match"),
+    [
+        pytest.param({"bad key": "1"}, "Invalid postgresql.conf parameter name", id="space-in-key"),
+        pytest.param({"bad;key": "1"}, "Invalid postgresql.conf parameter name", id="semicolon-in-key"),
+        pytest.param({"": "1"}, "Invalid postgresql.conf parameter name", id="empty-key"),
+        pytest.param({"work_mem": "16MB\nfsync = on"}, "must not contain newlines", id="newline-in-value"),
+        pytest.param({"work_mem": "16MB\r"}, "must not contain newlines", id="cr-in-value"),
+    ],
+)
+def test_init_cluster_postgresql_conf_validation_fails_fast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_conf: dict[str, str],
+    expected_match: str,
+) -> None:
+    """Verify invalid postgresql.conf keys or newline values raise before creating data_dir or calling initdb."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres")
+    run_calls: list[list[str]] = []
+    monkeypatch.setattr(embedded_mod.subprocess, "run", lambda cmd, **_kw: run_calls.append(cmd))
+    data_dir = tmp_path / "missing_cluster"
+
+    with pytest.raises(ValueError, match=expected_match):
+        embedded_mod.init_cluster(bins, data_dir, postgresql_conf=bad_conf)
+
+    assert run_calls == []
+    assert not data_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_timeout", "should_raise"),
+    [
+        pytest.param(None, 30.0, False, id="unset"),
+        pytest.param("", 30.0, False, id="empty"),
+        pytest.param("   ", 30.0, False, id="whitespace"),
+        pytest.param("45.5", 45.5, False, id="valid-float"),
+        pytest.param("0", None, True, id="zero"),
+        pytest.param("-5", None, True, id="negative"),
+        pytest.param("nan", None, True, id="nan"),
+        pytest.param("inf", None, True, id="inf"),
+        pytest.param("not-a-number", None, True, id="non-numeric"),
+    ],
+)
+def test_embedded_postgres_startup_timeout_env_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    expected_timeout: float | None,
+    should_raise: bool,
+) -> None:
+    """Verify embedded_postgres_startup_timeout parses and validates EMBEDDED_POSTGRES_STARTUP_TIMEOUT."""
+    if env_value is None:
+        monkeypatch.delenv("EMBEDDED_POSTGRES_STARTUP_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDED_POSTGRES_STARTUP_TIMEOUT", env_value)
+
+    if should_raise:
+        with pytest.raises(ValueError, match="positive finite number"):
+            unwrap_fixture(embedded_mod.embedded_postgres_startup_timeout)()
+        return
+
+    assert unwrap_fixture(embedded_mod.embedded_postgres_startup_timeout)() == expected_timeout
+
+
+@pytest.mark.parametrize("invalid_timeout", [True, False, 0, -1.0, float("nan"), float("inf")])
+def test_validate_startup_timeout_rejects_invalid_values(invalid_timeout: Any) -> None:
+    """Verify _validate_startup_timeout rejects booleans, non-positive values, and non-finite floats."""
+    with pytest.raises(ValueError, match="positive finite number"):
+        embedded_mod._validate_startup_timeout(invalid_timeout)
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_locale"),
+    [
+        pytest.param(None, None, id="unset"),
+        pytest.param("", None, id="empty"),
+        pytest.param("   ", None, id="whitespace"),
+        pytest.param("en_US.UTF-8", "en_US.UTF-8", id="explicit"),
+    ],
+)
+def test_embedded_postgres_locale_and_conf_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    expected_locale: str | None,
+) -> None:
+    """Verify embedded_postgres_locale env parsing, embedded_postgres_conf default, and __all__ exports."""
+    if env_value is None:
+        monkeypatch.delenv("EMBEDDED_POSTGRES_LOCALE", raising=False)
+    else:
+        monkeypatch.setenv("EMBEDDED_POSTGRES_LOCALE", env_value)
+
+    assert unwrap_fixture(embedded_mod.embedded_postgres_locale)() == expected_locale
+    assert unwrap_fixture(embedded_mod.embedded_postgres_conf)() is None
+    assert pytest.approx(30.0) == embedded_mod.DEFAULT_EMBEDDED_POSTGRES_STARTUP_TIMEOUT
+    assert dict(embedded_mod.DEFAULT_EMBEDDED_POSTGRES_CONF)["shared_buffers"] == "32MB"
+    assert {
+        "DEFAULT_EMBEDDED_POSTGRES_CONF",
+        "DEFAULT_EMBEDDED_POSTGRES_STARTUP_TIMEOUT",
+        "embedded_postgres_conf",
+        "embedded_postgres_locale",
+        "embedded_postgres_startup_timeout",
+    }.issubset(embedded_mod.__all__)
+
+
+@pytest.mark.parametrize("mode", [pytest.param("private", id="private"), pytest.param("shared", id="shared")])
+def test_embedded_postgres_tuning_forwarding_private_and_shared(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Verify startup_timeout, locale, and postgresql_conf forward through private and _SharedCluster paths."""
+    bins = PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres", pg_ctl=None)
+    init_calls: list[dict[str, Any]] = []
+    start_calls: list[dict[str, Any]] = []
+    fake_proc = MagicMock(pid=4321)
+    fake_proc.poll.return_value = 0
+
+    def _fake_init(_bins: Any, _data_dir: Path, **kwargs: Any) -> None:
+        init_calls.append(kwargs)
+
+    def _fake_start(_bins: Any, _data_dir: Path, **kwargs: Any) -> tuple[Any, int]:
+        start_calls.append(kwargs)
+        return fake_proc, 55432
+
+    monkeypatch.setattr(embedded_mod, "init_cluster", _fake_init)
+    monkeypatch.setattr(embedded_mod, "start_cluster", _fake_start)
+    monkeypatch.setattr(embedded_mod, "stop_cluster", lambda *_a, **_kw: None)
+    monkeypatch.setattr(embedded_mod.os, "kill", lambda *_a, **_kw: None)
+    monkeypatch.setattr(embedded_mod, "run_simple_query", lambda *_a, **_kw: (0, b"1"))
+    monkeypatch.setattr(embedded_mod, "_prepare_database", lambda admin, **_kw: admin)
+
+    if mode == "private":
+        monkeypatch.setattr(embedded_mod, "get_xdist_worker_id", lambda: None)
+        monkeypatch.setattr(embedded_mod, "get_xdist_worker_num", lambda: None)
+    else:
+        monkeypatch.setattr(embedded_mod, "get_xdist_worker_id", lambda: "gw0")
+        monkeypatch.setattr(embedded_mod, "get_xdist_worker_num", lambda: 0)
+
+    basetemp = tmp_path / "xdist_root" / "gw0"
+    basetemp.mkdir(parents=True)
+    fake_tpf = MagicMock()
+    fake_tpf.getbasetemp.return_value = basetemp
+
+    with embedded_mod._yield_session_embedded_service(
+        fake_tpf,
+        binaries=bins,
+        user="postgres",
+        database="pytest_databases",
+        port=0,
+        isolation="template",
+        template_name="tmpl",
+        template_setup=None,
+        fingerprint_sources=(),
+        lock_dir=None,
+        startup_timeout=42.5,
+        locale="C.UTF-8",
+        postgresql_conf={"work_mem": "16MB"},
+    ):
+        pass
+
+    assert init_calls == [{"user": "postgres", "locale": "C.UTF-8", "postgresql_conf": {"work_mem": "16MB"}}]
+    assert start_calls[0]["startup_timeout"] == pytest.approx(42.5)
+
+
+@pytest.mark.parametrize(
+    ("override_embedded_conf", "expected_conf"),
+    [
+        pytest.param(False, {"work_mem": "16MB"}, id="fallback-to-postgres-gucs"),
+        pytest.param(True, {"work_mem": "64MB"}, id="embedded-conf-takes-precedence"),
+    ],
+)
+def test_postgres_any_service_forwards_postgres_gucs_to_embedded_conf(
+    pytester: pytest.Pytester,
+    override_embedded_conf: bool,
+    expected_conf: dict[str, str],
+) -> None:
+    """Verify postgres_any_service --postgres-backend=embedded falls back embedded_postgres_conf to postgres_gucs."""
+    embedded_override = (
+        '@pytest.fixture(scope="session")\n    def embedded_postgres_conf():\n        return {"work_mem": "64MB"}\n'
+        if override_embedded_conf
+        else ""
+    )
+    pytester.makepyfile(f"""
+    from contextlib import contextmanager
+    import pytest
+    import pytest_databases.embedded.postgres as ep_mod
+    from pytest_databases.embedded.postgres import EmbeddedPostgresService, PostgresBinaries
+
+    pytest_plugins = ["pytest_databases.docker.postgres"]
+
+    captured = []
+
+    @pytest.fixture(scope="session")
+    def postgres_gucs():
+        return {{"work_mem": "16MB"}}
+
+    {embedded_override}
+
+    @pytest.fixture(autouse=True, scope="session")
+    def mock_emb(tmp_path_factory):
+        d = tmp_path_factory.mktemp("emb_gucs")
+        bins = PostgresBinaries(initdb=d / "initdb", postgres=d / "postgres")
+        orig_res = ep_mod.resolve_postgres_binaries
+        orig_prov = ep_mod.provide_embedded_postgres_service
+        orig_prep = ep_mod._prepare_database
+
+        @contextmanager
+        def fake_prov(**kwargs):
+            captured.append(kwargs)
+            yield EmbeddedPostgresService(
+                host="127.0.0.1",
+                port=55433,
+                user=kwargs["user"],
+                database=kwargs["database"],
+                data_dir=d,
+                binaries=bins,
+            )
+
+        ep_mod.resolve_postgres_binaries = lambda *a, **kw: bins
+        ep_mod.provide_embedded_postgres_service = fake_prov
+        ep_mod._prepare_database = lambda admin, **kw: admin
+        yield
+        ep_mod.resolve_postgres_binaries = orig_res
+        ep_mod.provide_embedded_postgres_service = orig_prov
+        ep_mod._prepare_database = orig_prep
+
+    def test_gucs_forwarding(postgres_any_service):
+        assert isinstance(postgres_any_service, EmbeddedPostgresService)
+        assert len(captured) == 1
+        assert captured[0]["postgresql_conf"] == {expected_conf!r}
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
+    result.assert_outcomes(passed=1)

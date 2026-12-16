@@ -26,13 +26,17 @@ from pytest_databases.helpers import (
     PostgresTemplateSupport,
     compute_fingerprint,
     container_file_lock,
+    env_command,
     env_port,
+    env_positive_int,
+    env_str,
     exec_output_to_bytes,
     first_registered_fixture,
     get_xdist_worker_num,
     has_external_fixture_override,
     is_fixture_registered,
     make_connection_string,
+    normalize_command,
     read_init_scripts,
     run_container_init_once,
     run_container_init_scripts,
@@ -84,7 +88,13 @@ __all__ = (
     "alloydb_omni_service",
     "alloydb_omni_shm_size",
     "alloydb_omni_startup_timeout",
+    "alloydb_omni_template_fingerprint_sources",
+    "alloydb_omni_template_lock_dir",
+    "alloydb_omni_template_name",
+    "alloydb_omni_template_options",
+    "alloydb_omni_template_setup",
     "build_alloydb_omni_command",
+    "build_postgres_command",
     "clone_template_database",
     "create_worker_database",
     "drop_database_force",
@@ -102,10 +112,19 @@ __all__ = (
     "paradedb_18_connection",
     "paradedb_18_port",
     "paradedb_18_service",
+    "paradedb_19_connection",
+    "paradedb_19_port",
+    "paradedb_19_service",
     "paradedb_connection",
     "paradedb_image",
     "paradedb_port",
     "paradedb_service",
+    "paradedb_startup_timeout",
+    "paradedb_template_fingerprint_sources",
+    "paradedb_template_lock_dir",
+    "paradedb_template_name",
+    "paradedb_template_options",
+    "paradedb_template_setup",
     "pgvector_13_connection",
     "pgvector_13_port",
     "pgvector_13_service",
@@ -124,10 +143,19 @@ __all__ = (
     "pgvector_18_connection",
     "pgvector_18_port",
     "pgvector_18_service",
+    "pgvector_19_connection",
+    "pgvector_19_port",
+    "pgvector_19_service",
     "pgvector_connection",
     "pgvector_image",
     "pgvector_port",
     "pgvector_service",
+    "pgvector_startup_timeout",
+    "pgvector_template_fingerprint_sources",
+    "pgvector_template_lock_dir",
+    "pgvector_template_name",
+    "pgvector_template_options",
+    "pgvector_template_setup",
     "postgres_11_connection",
     "postgres_11_port",
     "postgres_11_service",
@@ -152,29 +180,37 @@ __all__ = (
     "postgres_18_connection",
     "postgres_18_port",
     "postgres_18_service",
+    "postgres_19_connection",
+    "postgres_19_port",
+    "postgres_19_service",
     "postgres_any_service",
     "postgres_command",
     "postgres_connection",
     "postgres_database",
+    "postgres_env",
     "postgres_external_host",
     "postgres_external_port",
     "postgres_external_service",
+    "postgres_gucs",
     "postgres_host",
     "postgres_image",
     "postgres_logical_port",
     "postgres_logical_service",
+    "postgres_mem_limit",
     "postgres_password",
     "postgres_port",
     "postgres_replication_primary_port",
     "postgres_replication_replica_port",
     "postgres_replication_service",
     "postgres_service",
+    "postgres_shm_size",
     "postgres_startup_timeout",
     "postgres_template_fingerprint_sources",
     "postgres_template_lock_dir",
     "postgres_template_name",
     "postgres_template_options",
     "postgres_template_setup",
+    "postgres_tmpfs",
     "postgres_user",
     "provide_default_postgres_session",
     "provide_external_postgres_service",
@@ -182,6 +218,9 @@ __all__ = (
     "provide_postgres_logical_service",
     "provide_postgres_replication_service",
     "provide_postgres_service",
+    "xdist_alloydb_omni_isolation_level",
+    "xdist_paradedb_isolation_level",
+    "xdist_pgvector_isolation_level",
     "xdist_postgres_isolation_level",
 )
 
@@ -226,6 +265,7 @@ ALLOYDB_OMNI_INIT_SQL: tuple[str, ...] = (
     ),
 )
 _NETWORK_ALIAS_UNSAFE = re.compile(r"[^a-z0-9-]+")
+_GUC_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 _POSTGRES_REPLICA_RESERVED_ENV: frozenset[str] = frozenset({
     "PGDATA",
     "PGPASSWORD",
@@ -440,6 +480,37 @@ class PostgresTemplateOptions:
     fingerprint_sources: Sequence[str | bytes | Path] = ()
 
 
+def build_postgres_command(
+    gucs: Mapping[str, str] | None = None,
+    *,
+    base_command: str | list[str] | None = None,
+) -> list[str] | str | None:
+    """Return a PostgreSQL postmaster command with validated ``-c key=value`` GUC flags appended.
+
+    Returns:
+        ``base_command`` unchanged when ``gucs`` is empty or ``None``, otherwise a command list
+        starting from ``base_command`` (or ``["postgres"]`` when unset or empty) with GUC flags.
+
+    Raises:
+        ValueError: If any GUC parameter name in ``gucs`` fails ``[A-Za-z_][A-Za-z0-9_.]*``.
+    """
+    if not gucs:
+        return base_command
+    normalized = normalize_command(base_command)
+    if normalized is None:
+        command: list[str] = ["postgres"]
+    elif isinstance(normalized, str):
+        command = shlex.split(normalized) or ["postgres"]
+    else:
+        command = normalized or ["postgres"]
+    for key, value in gucs.items():
+        if _GUC_KEY_PATTERN.fullmatch(key) is None:
+            msg = f"Invalid PostgreSQL GUC parameter name: {key!r}"
+            raise ValueError(msg)
+        command.extend(["-c", f"{key}={value}"])
+    return command
+
+
 def build_alloydb_omni_command(
     *,
     include_textsearch: bool = True,
@@ -584,6 +655,7 @@ def provide_postgres_service(
     *,
     database: str = "pytest_databases",
     command: str | list[str] | None = None,
+    gucs: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
@@ -624,6 +696,7 @@ def provide_postgres_service(
         template=template,
         database=database,
         command=command,
+        gucs=gucs,
         env=env,
         shm_size=shm_size,
         mem_limit=mem_limit,
@@ -639,7 +712,7 @@ def provide_postgres_service(
 @contextlib.contextmanager
 def provide_postgres_logical_service(
     docker_service: DockerService,
-    image: str = "postgres:18",
+    image: str = "postgres:19",
     name: str = "postgres-logical",
     host: str = "127.0.0.1",
     user: str = "postgres",
@@ -653,6 +726,7 @@ def provide_postgres_logical_service(
     database: str = "pytest_databases",
     max_replication_slots: int = 8,
     max_wal_senders: int = 8,
+    gucs: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
@@ -697,6 +771,7 @@ def provide_postgres_logical_service(
         template=template,
         database=database,
         command=logical_command,
+        gucs=gucs,
         env=env,
         shm_size=shm_size,
         mem_limit=mem_limit,
@@ -712,7 +787,7 @@ def provide_postgres_logical_service(
 @contextlib.contextmanager
 def provide_postgres_replication_service(
     docker_service: DockerService,
-    image: str = "postgres:18",
+    image: str = "postgres:19",
     name: str = "postgres-replication",
     host: str = "127.0.0.1",
     user: str = "postgres",
@@ -1043,6 +1118,11 @@ def provide_default_postgres_session(
         template=options.template,
         database=options.database,
         command=options.command,
+        env=options.env,
+        shm_size=options.shm_size,
+        mem_limit=options.mem_limit,
+        tmpfs=options.tmpfs,
+        gucs=options.gucs,
     ) as docker_pg_service:
         yield docker_pg_service
 
@@ -1060,6 +1140,113 @@ def _make_port_fixture(fixture_name: str, env_var: str, doc: str) -> Any:
     return pytest.fixture(autouse=False, scope="session")(_fixture)
 
 
+def _make_flavor_isolation_fixture(flavor: str, label: str) -> Any:
+    """Create a session-scoped xdist isolation fixture for ``flavor`` inheriting ``xdist_postgres_isolation_level``."""
+    fixture_name = f"xdist_{flavor}_isolation_level"
+
+    def _fixture(xdist_postgres_isolation_level: PostgresXdistIsolationLevel) -> PostgresXdistIsolationLevel:
+        return xdist_postgres_isolation_level
+
+    cast("Any", _fixture).__signature__ = inspect.Signature([
+        inspect.Parameter("xdist_postgres_isolation_level", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+    ])
+    _fixture.__name__ = fixture_name
+    _fixture.__qualname__ = fixture_name
+    _fixture.__doc__ = (
+        f"Return the pytest-xdist isolation level for {label} services (inherits ``xdist_postgres_isolation_level``)."
+    )
+    _fixture.__module__ = __name__
+    return pytest.fixture(autouse=False, scope="session")(_fixture)
+
+
+def _make_flavor_template_fixtures(flavor: str, label: str) -> tuple[Any, Any, Any, Any, Any]:
+    """Create session-scoped template override fixtures for ``flavor`` inheriting ``postgres_template_options``."""
+    name_fixture_name = f"{flavor}_template_name"
+    setup_fixture_name = f"{flavor}_template_setup"
+    lock_dir_fixture_name = f"{flavor}_template_lock_dir"
+    fingerprint_fixture_name = f"{flavor}_template_fingerprint_sources"
+    options_fixture_name = f"{flavor}_template_options"
+
+    def _template_name() -> str | None:
+        return None
+
+    cast("Any", _template_name).__signature__ = inspect.Signature()
+    _template_name.__name__ = name_fixture_name
+    _template_name.__qualname__ = name_fixture_name
+    _template_name.__doc__ = f"Return an optional template name prefix override for {label} services."
+    _template_name.__module__ = __name__
+
+    def _template_setup() -> Callable[[PostgresService], object] | str | Path | Sequence[str | Path] | None:
+        return None
+
+    cast("Any", _template_setup).__signature__ = inspect.Signature()
+    _template_setup.__name__ = setup_fixture_name
+    _template_setup.__qualname__ = setup_fixture_name
+    _template_setup.__doc__ = f"Return an optional template setup override for {label} services."
+    _template_setup.__module__ = __name__
+
+    def _template_lock_dir() -> Path | str | None:
+        return None
+
+    cast("Any", _template_lock_dir).__signature__ = inspect.Signature()
+    _template_lock_dir.__name__ = lock_dir_fixture_name
+    _template_lock_dir.__qualname__ = lock_dir_fixture_name
+    _template_lock_dir.__doc__ = f"Return an optional template lock directory override for {label} services."
+    _template_lock_dir.__module__ = __name__
+
+    def _template_fingerprint_sources() -> Sequence[str | bytes | Path] | None:
+        return None
+
+    cast("Any", _template_fingerprint_sources).__signature__ = inspect.Signature()
+    _template_fingerprint_sources.__name__ = fingerprint_fixture_name
+    _template_fingerprint_sources.__qualname__ = fingerprint_fixture_name
+    _template_fingerprint_sources.__doc__ = (
+        f"Return optional template fingerprint source overrides for {label} services."
+    )
+    _template_fingerprint_sources.__module__ = __name__
+
+    def _template_options(**kwargs: Any) -> PostgresTemplateOptions:
+        base: PostgresTemplateOptions = kwargs["postgres_template_options"]
+        name: str | None = kwargs[name_fixture_name]
+        setup: Callable[[PostgresService], object] | str | Path | Sequence[str | Path] | None = kwargs[
+            setup_fixture_name
+        ]
+        lock_dir: Path | str | None = kwargs[lock_dir_fixture_name]
+        fingerprint_sources: Sequence[str | bytes | Path] | None = kwargs[fingerprint_fixture_name]
+        return PostgresTemplateOptions(
+            name=base.name if name is None else name,
+            setup=base.setup if setup is None else setup,
+            lock_dir=base.lock_dir if lock_dir is None else lock_dir,
+            lock_timeout=base.lock_timeout,
+            fingerprint_sources=(base.fingerprint_sources if fingerprint_sources is None else fingerprint_sources),
+        )
+
+    param_names = [
+        "postgres_template_options",
+        name_fixture_name,
+        setup_fixture_name,
+        lock_dir_fixture_name,
+        fingerprint_fixture_name,
+    ]
+    cast("Any", _template_options).__signature__ = inspect.Signature([
+        inspect.Parameter(param, inspect.Parameter.POSITIONAL_OR_KEYWORD) for param in param_names
+    ])
+    _template_options.__name__ = options_fixture_name
+    _template_options.__qualname__ = options_fixture_name
+    _template_options.__doc__ = (
+        f"Combine ``{flavor}_template_*`` overrides with ``postgres_template_options`` for {label} services."
+    )
+    _template_options.__module__ = __name__
+
+    return (
+        pytest.fixture(autouse=False, scope="session")(_template_name),
+        pytest.fixture(autouse=False, scope="session")(_template_setup),
+        pytest.fixture(autouse=False, scope="session")(_template_lock_dir),
+        pytest.fixture(autouse=False, scope="session")(_template_fingerprint_sources),
+        pytest.fixture(autouse=False, scope="session")(_template_options),
+    )
+
+
 def _make_postgres_service_fixture(
     fixture_name: str,
     *,
@@ -1068,9 +1255,15 @@ def _make_postgres_service_fixture(
     doc: str,
     image: str | None = None,
     image_fixture: str | None = None,
+    isolation_fixture_name: str = "xdist_postgres_isolation_level",
+    template_options_fixture_name: str = "postgres_template_options",
     timeout_fixture_name: str | None = None,
     command_fixture_name: str | None = None,
-    shm_size_fixture_name: str | None = None,
+    shm_size_fixture_name: str | None = "postgres_shm_size",
+    mem_limit_fixture_name: str | None = "postgres_mem_limit",
+    tmpfs_fixture_name: str | None = "postgres_tmpfs",
+    env_fixture_name: str | None = "postgres_env",
+    gucs_fixture_name: str | None = "postgres_gucs",
     default_init_sql: str | Path | Sequence[str | Path] | None = None,
 ) -> Any:
     """Create a session-scoped PostgreSQL family service fixture."""
@@ -1080,20 +1273,28 @@ def _make_postgres_service_fixture(
         timeout = kwargs[timeout_fixture_name] if timeout_fixture_name is not None else DEFAULT_POSTGRES_STARTUP_TIMEOUT
         command = kwargs[command_fixture_name] if command_fixture_name is not None else None
         shm_size = kwargs[shm_size_fixture_name] if shm_size_fixture_name is not None else None
+        mem_limit = kwargs[mem_limit_fixture_name] if mem_limit_fixture_name is not None else None
+        tmpfs = kwargs[tmpfs_fixture_name] if tmpfs_fixture_name is not None else None
+        env = kwargs[env_fixture_name] if env_fixture_name is not None else None
+        gucs = kwargs[gucs_fixture_name] if gucs_fixture_name is not None else None
         with provide_postgres_service(
             kwargs["docker_service"],
             image=resolved_image,
             name=name,
-            xdist_postgres_isolate=kwargs["xdist_postgres_isolation_level"],
+            xdist_postgres_isolate=kwargs[isolation_fixture_name],
             host=kwargs["postgres_host"],
             user=kwargs["postgres_user"],
             password=kwargs["postgres_password"],
             host_port=kwargs[port_fixture],
             timeout=timeout,
-            template=kwargs["postgres_template_options"],
+            template=kwargs[template_options_fixture_name],
             database=kwargs["postgres_database"],
             command=command,
+            gucs=gucs,
+            env=env,
             shm_size=shm_size,
+            mem_limit=mem_limit,
+            tmpfs=tmpfs,
             init_sql=default_init_sql,
         ) as service:
             yield service
@@ -1102,21 +1303,28 @@ def _make_postgres_service_fixture(
     if image_fixture is not None:
         param_names.append(image_fixture)
     param_names.extend([
-        "xdist_postgres_isolation_level",
+        isolation_fixture_name,
         "postgres_host",
         "postgres_user",
         "postgres_password",
         "postgres_database",
         port_fixture,
-        "postgres_template_options",
+        template_options_fixture_name,
     ])
-    if timeout_fixture_name is not None:
-        param_names.append(timeout_fixture_name)
-    if command_fixture_name is not None:
-        param_names.append(command_fixture_name)
-    if shm_size_fixture_name is not None:
-        param_names.append(shm_size_fixture_name)
-    _fixture.__signature__ = inspect.Signature([  # type: ignore[attr-defined]
+    param_names.extend(
+        optional_fixture
+        for optional_fixture in (
+            timeout_fixture_name,
+            command_fixture_name,
+            shm_size_fixture_name,
+            mem_limit_fixture_name,
+            tmpfs_fixture_name,
+            env_fixture_name,
+            gucs_fixture_name,
+        )
+        if optional_fixture is not None
+    )
+    cast("Any", _fixture).__signature__ = inspect.Signature([
         inspect.Parameter(param, inspect.Parameter.POSITIONAL_OR_KEYWORD) for param in param_names
     ])
     _fixture.__name__ = fixture_name
@@ -1237,6 +1445,11 @@ postgres_18_port = _make_port_fixture(
     "POSTGRES_18_PORT",
     "Return an optional pinned host port for PostgreSQL 18.",
 )
+postgres_19_port = _make_port_fixture(
+    "postgres_19_port",
+    "POSTGRES_19_PORT",
+    "Return an optional pinned host port for PostgreSQL 19.",
+)
 
 
 @pytest.fixture(autouse=False, scope="session")
@@ -1276,12 +1489,42 @@ def postgres_external_service(
 @pytest.fixture(scope="session")
 def postgres_startup_timeout() -> int:
     """Return startup readiness timeout in seconds for PostgreSQL containers."""
-    return int(os.getenv("POSTGRES_STARTUP_TIMEOUT", str(DEFAULT_POSTGRES_STARTUP_TIMEOUT)))
+    return env_positive_int("POSTGRES_STARTUP_TIMEOUT", default=DEFAULT_POSTGRES_STARTUP_TIMEOUT)
 
 
 @pytest.fixture(autouse=False, scope="session")
 def postgres_command() -> list[str] | str | None:
     """Return an optional postmaster command override for PostgreSQL containers."""
+    return env_command("POSTGRES_COMMAND")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_shm_size() -> int | str | None:
+    """Return an optional shared-memory size override for PostgreSQL containers."""
+    return env_str("POSTGRES_SHM_SIZE")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_mem_limit() -> str | None:
+    """Return an optional memory limit override for PostgreSQL containers."""
+    return env_str("POSTGRES_MEM_LIMIT")
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_tmpfs() -> dict[str, str] | None:
+    """Return an optional tmpfs mount mapping for PostgreSQL containers."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_env() -> Mapping[str, str] | None:
+    """Return optional extra environment variables for PostgreSQL containers."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_gucs() -> Mapping[str, str] | None:
+    """Return optional PostgreSQL GUC parameters appended as ``-c key=value`` flags."""
     return None
 
 
@@ -1357,6 +1600,15 @@ postgres_18_service = _make_postgres_service_fixture(
     timeout_fixture_name="postgres_startup_timeout",
     command_fixture_name="postgres_command",
 )
+postgres_19_service = _make_postgres_service_fixture(
+    "postgres_19_service",
+    image="postgres:19",
+    name="postgres-19",
+    port_fixture="postgres_19_port",
+    doc="Provide a PostgreSQL 19 service.",
+    timeout_fixture_name="postgres_startup_timeout",
+    command_fixture_name="postgres_command",
+)
 
 postgres_11_connection = _make_postgres_connection_fixture(
     "postgres_11_connection",
@@ -1397,6 +1649,11 @@ postgres_18_connection = _make_postgres_connection_fixture(
     "postgres_18_connection",
     service_fixture="postgres_18_service",
     doc="Provide a deprecated psycopg connection to PostgreSQL 18.",
+)
+postgres_19_connection = _make_postgres_connection_fixture(
+    "postgres_19_connection",
+    service_fixture="postgres_19_service",
+    doc="Provide a deprecated psycopg connection to PostgreSQL 19.",
 )
 
 
@@ -1484,6 +1741,11 @@ def postgres_logical_service(
     postgres_logical_port: int | None,
     postgres_template_options: PostgresTemplateOptions,
     postgres_startup_timeout: int,
+    postgres_shm_size: int | str | None,
+    postgres_mem_limit: str | None,
+    postgres_tmpfs: dict[str, str] | None,
+    postgres_env: Mapping[str, str] | None,
+    postgres_gucs: Mapping[str, str] | None,
 ) -> Generator[PostgresService, None, None]:
     """Provide a PostgreSQL service configured with ``wal_level=logical`` for CDC and replication tests.
 
@@ -1502,6 +1764,11 @@ def postgres_logical_service(
         timeout=postgres_startup_timeout,
         template=postgres_template_options,
         database=postgres_database,
+        gucs=postgres_gucs,
+        env=postgres_env,
+        shm_size=postgres_shm_size,
+        mem_limit=postgres_mem_limit,
+        tmpfs=postgres_tmpfs,
     ) as service:
         yield service
 
@@ -1552,7 +1819,7 @@ postgres_connection = _make_postgres_connection_fixture(
 @pytest.fixture(autouse=False, scope="session")
 def pgvector_image() -> str:
     """Return the default pgvector container image tag."""
-    return "pgvector/pgvector:pg18"
+    return "pgvector/pgvector:pg19"
 
 
 pgvector_port = _make_port_fixture(
@@ -1590,6 +1857,27 @@ pgvector_18_port = _make_port_fixture(
     "PGVECTOR_18_PORT",
     "Return an optional pinned host port for pgvector PG18.",
 )
+pgvector_19_port = _make_port_fixture(
+    "pgvector_19_port",
+    "PGVECTOR_19_PORT",
+    "Return an optional pinned host port for pgvector PG19.",
+)
+
+xdist_pgvector_isolation_level = _make_flavor_isolation_fixture("pgvector", "pgvector")
+(
+    pgvector_template_name,
+    pgvector_template_setup,
+    pgvector_template_lock_dir,
+    pgvector_template_fingerprint_sources,
+    pgvector_template_options,
+) = _make_flavor_template_fixtures("pgvector", "pgvector")
+
+
+@pytest.fixture(scope="session")
+def pgvector_startup_timeout(postgres_startup_timeout: int) -> int:
+    """Return startup readiness timeout in seconds for pgvector containers."""
+    return env_positive_int("PGVECTOR_STARTUP_TIMEOUT", default=postgres_startup_timeout)
+
 
 pgvector_service = _make_postgres_service_fixture(
     "pgvector_service",
@@ -1597,7 +1885,10 @@ pgvector_service = _make_postgres_service_fixture(
     name="pgvector",
     port_fixture="pgvector_port",
     doc="Provide the default pgvector service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_13_service = _make_postgres_service_fixture(
@@ -1606,7 +1897,10 @@ pgvector_13_service = _make_postgres_service_fixture(
     name="pgvector-13",
     port_fixture="pgvector_13_port",
     doc="Provide a pgvector PG13 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_14_service = _make_postgres_service_fixture(
@@ -1615,7 +1909,10 @@ pgvector_14_service = _make_postgres_service_fixture(
     name="pgvector-14",
     port_fixture="pgvector_14_port",
     doc="Provide a pgvector PG14 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_15_service = _make_postgres_service_fixture(
@@ -1624,7 +1921,10 @@ pgvector_15_service = _make_postgres_service_fixture(
     name="pgvector-15",
     port_fixture="pgvector_15_port",
     doc="Provide a pgvector PG15 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_16_service = _make_postgres_service_fixture(
@@ -1633,7 +1933,10 @@ pgvector_16_service = _make_postgres_service_fixture(
     name="pgvector-16",
     port_fixture="pgvector_16_port",
     doc="Provide a pgvector PG16 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_17_service = _make_postgres_service_fixture(
@@ -1642,7 +1945,10 @@ pgvector_17_service = _make_postgres_service_fixture(
     name="pgvector-17",
     port_fixture="pgvector_17_port",
     doc="Provide a pgvector PG17 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_18_service = _make_postgres_service_fixture(
@@ -1651,7 +1957,22 @@ pgvector_18_service = _make_postgres_service_fixture(
     name="pgvector-18",
     port_fixture="pgvector_18_port",
     doc="Provide a pgvector PG18 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
+    default_init_sql=PGVECTOR_INIT_SQL,
+)
+pgvector_19_service = _make_postgres_service_fixture(
+    "pgvector_19_service",
+    image="pgvector/pgvector:pg19",
+    name="pgvector-19",
+    port_fixture="pgvector_19_port",
+    doc="Provide a pgvector PG19 service.",
+    isolation_fixture_name="xdist_pgvector_isolation_level",
+    template_options_fixture_name="pgvector_template_options",
+    timeout_fixture_name="pgvector_startup_timeout",
+    command_fixture_name="postgres_command",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 
@@ -1690,12 +2011,17 @@ pgvector_18_connection = _make_postgres_connection_fixture(
     service_fixture="pgvector_18_service",
     doc="Provide a deprecated psycopg connection to pgvector PG18.",
 )
+pgvector_19_connection = _make_postgres_connection_fixture(
+    "pgvector_19_connection",
+    service_fixture="pgvector_19_service",
+    doc="Provide a deprecated psycopg connection to pgvector PG19.",
+)
 
 
 @pytest.fixture(autouse=False, scope="session")
 def paradedb_image() -> str:
     """Return the default ParadeDB container image tag."""
-    return "paradedb/paradedb:latest-pg18"
+    return "paradedb/paradedb:latest-pg19"
 
 
 paradedb_port = _make_port_fixture(
@@ -1723,6 +2049,27 @@ paradedb_18_port = _make_port_fixture(
     "PARADEDB_18_PORT",
     "Return an optional pinned host port for ParadeDB PG18.",
 )
+paradedb_19_port = _make_port_fixture(
+    "paradedb_19_port",
+    "PARADEDB_19_PORT",
+    "Return an optional pinned host port for ParadeDB PG19.",
+)
+
+xdist_paradedb_isolation_level = _make_flavor_isolation_fixture("paradedb", "ParadeDB")
+(
+    paradedb_template_name,
+    paradedb_template_setup,
+    paradedb_template_lock_dir,
+    paradedb_template_fingerprint_sources,
+    paradedb_template_options,
+) = _make_flavor_template_fixtures("paradedb", "ParadeDB")
+
+
+@pytest.fixture(scope="session")
+def paradedb_startup_timeout(postgres_startup_timeout: int) -> int:
+    """Return startup readiness timeout in seconds for ParadeDB containers."""
+    return env_positive_int("PARADEDB_STARTUP_TIMEOUT", default=postgres_startup_timeout)
+
 
 paradedb_service = _make_postgres_service_fixture(
     "paradedb_service",
@@ -1730,7 +2077,10 @@ paradedb_service = _make_postgres_service_fixture(
     name="paradedb",
     port_fixture="paradedb_port",
     doc="Provide the default ParadeDB service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_paradedb_isolation_level",
+    template_options_fixture_name="paradedb_template_options",
+    timeout_fixture_name="paradedb_startup_timeout",
+    command_fixture_name="postgres_command",
 )
 paradedb_15_service = _make_postgres_service_fixture(
     "paradedb_15_service",
@@ -1738,7 +2088,10 @@ paradedb_15_service = _make_postgres_service_fixture(
     name="paradedb-15",
     port_fixture="paradedb_15_port",
     doc="Provide a ParadeDB PG15 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_paradedb_isolation_level",
+    template_options_fixture_name="paradedb_template_options",
+    timeout_fixture_name="paradedb_startup_timeout",
+    command_fixture_name="postgres_command",
 )
 paradedb_16_service = _make_postgres_service_fixture(
     "paradedb_16_service",
@@ -1746,7 +2099,10 @@ paradedb_16_service = _make_postgres_service_fixture(
     name="paradedb-16",
     port_fixture="paradedb_16_port",
     doc="Provide a ParadeDB PG16 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_paradedb_isolation_level",
+    template_options_fixture_name="paradedb_template_options",
+    timeout_fixture_name="paradedb_startup_timeout",
+    command_fixture_name="postgres_command",
 )
 paradedb_17_service = _make_postgres_service_fixture(
     "paradedb_17_service",
@@ -1754,7 +2110,10 @@ paradedb_17_service = _make_postgres_service_fixture(
     name="paradedb-17",
     port_fixture="paradedb_17_port",
     doc="Provide a ParadeDB PG17 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_paradedb_isolation_level",
+    template_options_fixture_name="paradedb_template_options",
+    timeout_fixture_name="paradedb_startup_timeout",
+    command_fixture_name="postgres_command",
 )
 paradedb_18_service = _make_postgres_service_fixture(
     "paradedb_18_service",
@@ -1762,7 +2121,21 @@ paradedb_18_service = _make_postgres_service_fixture(
     name="paradedb-18",
     port_fixture="paradedb_18_port",
     doc="Provide a ParadeDB PG18 service.",
-    timeout_fixture_name="postgres_startup_timeout",
+    isolation_fixture_name="xdist_paradedb_isolation_level",
+    template_options_fixture_name="paradedb_template_options",
+    timeout_fixture_name="paradedb_startup_timeout",
+    command_fixture_name="postgres_command",
+)
+paradedb_19_service = _make_postgres_service_fixture(
+    "paradedb_19_service",
+    image="paradedb/paradedb:latest-pg19",
+    name="paradedb-19",
+    port_fixture="paradedb_19_port",
+    doc="Provide a ParadeDB PG19 service.",
+    isolation_fixture_name="xdist_paradedb_isolation_level",
+    template_options_fixture_name="paradedb_template_options",
+    timeout_fixture_name="paradedb_startup_timeout",
+    command_fixture_name="postgres_command",
 )
 
 paradedb_connection = _make_postgres_connection_fixture(
@@ -1789,6 +2162,11 @@ paradedb_18_connection = _make_postgres_connection_fixture(
     "paradedb_18_connection",
     service_fixture="paradedb_18_service",
     doc="Provide a deprecated psycopg connection to ParadeDB PG18.",
+)
+paradedb_19_connection = _make_postgres_connection_fixture(
+    "paradedb_19_connection",
+    service_fixture="paradedb_19_service",
+    doc="Provide a deprecated psycopg connection to ParadeDB PG19.",
 )
 
 
@@ -1825,10 +2203,20 @@ alloydb_omni_18_port = _make_port_fixture(
 )
 
 
+xdist_alloydb_omni_isolation_level = _make_flavor_isolation_fixture("alloydb_omni", "AlloyDB Omni")
+(
+    alloydb_omni_template_name,
+    alloydb_omni_template_setup,
+    alloydb_omni_template_lock_dir,
+    alloydb_omni_template_fingerprint_sources,
+    alloydb_omni_template_options,
+) = _make_flavor_template_fixtures("alloydb_omni", "AlloyDB Omni")
+
+
 @pytest.fixture(scope="session")
 def alloydb_omni_startup_timeout() -> int:
     """Return startup readiness timeout in seconds for AlloyDB Omni containers."""
-    return int(os.getenv("ALLOYDB_OMNI_STARTUP_TIMEOUT", str(DEFAULT_ALLOYDB_OMNI_STARTUP_TIMEOUT)))
+    return env_positive_int("ALLOYDB_OMNI_STARTUP_TIMEOUT", default=DEFAULT_ALLOYDB_OMNI_STARTUP_TIMEOUT)
 
 
 @pytest.fixture(scope="session")
@@ -1863,6 +2251,8 @@ alloydb_omni_service = _make_postgres_service_fixture(
     name="alloydb-omni",
     port_fixture="alloydb_omni_port",
     doc="Provide the default AlloyDB Omni service.",
+    isolation_fixture_name="xdist_alloydb_omni_isolation_level",
+    template_options_fixture_name="alloydb_omni_template_options",
     timeout_fixture_name="alloydb_omni_startup_timeout",
     command_fixture_name="alloydb_omni_command",
     shm_size_fixture_name="alloydb_omni_shm_size",
@@ -1874,6 +2264,8 @@ alloydb_omni_15_service = _make_postgres_service_fixture(
     name="alloydb-omni-15",
     port_fixture="alloydb_omni_15_port",
     doc="Provide an AlloyDB Omni 15 service.",
+    isolation_fixture_name="xdist_alloydb_omni_isolation_level",
+    template_options_fixture_name="alloydb_omni_template_options",
     timeout_fixture_name="alloydb_omni_startup_timeout",
     command_fixture_name="alloydb_omni_legacy_command",
     shm_size_fixture_name="alloydb_omni_shm_size",
@@ -1885,6 +2277,8 @@ alloydb_omni_16_service = _make_postgres_service_fixture(
     name="alloydb-omni-16",
     port_fixture="alloydb_omni_16_port",
     doc="Provide an AlloyDB Omni 16 service.",
+    isolation_fixture_name="xdist_alloydb_omni_isolation_level",
+    template_options_fixture_name="alloydb_omni_template_options",
     timeout_fixture_name="alloydb_omni_startup_timeout",
     command_fixture_name="alloydb_omni_legacy_command",
     shm_size_fixture_name="alloydb_omni_shm_size",
@@ -1896,6 +2290,8 @@ alloydb_omni_17_service = _make_postgres_service_fixture(
     name="alloydb-omni-17",
     port_fixture="alloydb_omni_17_port",
     doc="Provide an AlloyDB Omni 17 service.",
+    isolation_fixture_name="xdist_alloydb_omni_isolation_level",
+    template_options_fixture_name="alloydb_omni_template_options",
     timeout_fixture_name="alloydb_omni_startup_timeout",
     command_fixture_name="_alloydb_omni_modern_command",
     shm_size_fixture_name="alloydb_omni_shm_size",
@@ -1907,6 +2303,8 @@ alloydb_omni_18_service = _make_postgres_service_fixture(
     name="alloydb-omni-18",
     port_fixture="alloydb_omni_18_port",
     doc="Provide an AlloyDB Omni 18 service.",
+    isolation_fixture_name="xdist_alloydb_omni_isolation_level",
+    template_options_fixture_name="alloydb_omni_template_options",
     timeout_fixture_name="alloydb_omni_startup_timeout",
     command_fixture_name="_alloydb_omni_modern_command",
     shm_size_fixture_name="alloydb_omni_shm_size",
@@ -1982,6 +2380,11 @@ class _DefaultPostgresSessionOptions:
     host_port: int | None
     image: str
     command: list[str] | str | None
+    env: Mapping[str, str] | None = None
+    shm_size: int | str | None = None
+    mem_limit: str | None = None
+    tmpfs: dict[str, str] | None = None
+    gucs: Mapping[str, str] | None = None
 
 
 def _is_legacy_alloydb_omni_image(image: str) -> bool:
@@ -2026,40 +2429,55 @@ def _resolve_optional_postgres_template(request: pytest.FixtureRequest) -> Postg
     )
 
 
+def _resolve_registered_fixture(
+    request: pytest.FixtureRequest,
+    fixture_name: str,
+    default_fn: Callable[[], Any] | None = None,
+) -> Any:
+    """Return ``fixture_name`` value when registered for ``request``, else call ``default_fn`` (or return ``None``)."""
+    matched = first_registered_fixture(request, (fixture_name,))
+    if matched is not None:
+        return request.getfixturevalue(matched)
+    return default_fn() if default_fn is not None else None
+
+
 def _resolve_default_postgres_session_options(request: pytest.FixtureRequest) -> _DefaultPostgresSessionOptions:
     """Resolve session fallback options from registered fixtures or ``POSTGRES_*`` environment defaults."""
-    matched = first_registered_fixture(request, ("postgres_external_host",))
-    external_host = (
-        request.getfixturevalue(matched)
-        if matched is not None
-        else (os.environ.get("POSTGRES_EXTERNAL_HOST", "").strip() or None)
+    external_host: str | None = _resolve_registered_fixture(
+        request,
+        "postgres_external_host",
+        lambda: env_str("POSTGRES_EXTERNAL_HOST"),
     )
-    matched = first_registered_fixture(request, ("xdist_postgres_isolation_level",))
-    isolate: PostgresXdistIsolationLevel = request.getfixturevalue(matched) if matched is not None else "database"
-    matched = first_registered_fixture(request, ("postgres_user",))
-    user = request.getfixturevalue(matched) if matched is not None else os.environ.get("POSTGRES_USER", "postgres")
-    matched = first_registered_fixture(request, ("postgres_password",))
-    password = request.getfixturevalue(matched) if matched is not None else "super-secret"
-    matched = first_registered_fixture(request, ("postgres_database",))
-    database = (
-        request.getfixturevalue(matched)
-        if matched is not None
-        else os.environ.get("POSTGRES_DATABASE", "pytest_databases")
+    isolate: PostgresXdistIsolationLevel = _resolve_registered_fixture(
+        request,
+        "xdist_postgres_isolation_level",
+        lambda: "database",
     )
-    matched = first_registered_fixture(request, ("postgres_startup_timeout",))
-    timeout = (
-        request.getfixturevalue(matched)
-        if matched is not None
-        else int(os.environ.get("POSTGRES_STARTUP_TIMEOUT", str(DEFAULT_POSTGRES_STARTUP_TIMEOUT)))
+    user: str = _resolve_registered_fixture(
+        request,
+        "postgres_user",
+        lambda: os.environ.get("POSTGRES_USER", "postgres"),
+    )
+    password: str = _resolve_registered_fixture(request, "postgres_password", lambda: "super-secret")
+    database: str = _resolve_registered_fixture(
+        request,
+        "postgres_database",
+        lambda: os.environ.get("POSTGRES_DATABASE", "pytest_databases"),
+    )
+    timeout: int = _resolve_registered_fixture(
+        request,
+        "postgres_startup_timeout",
+        lambda: env_positive_int("POSTGRES_STARTUP_TIMEOUT", default=DEFAULT_POSTGRES_STARTUP_TIMEOUT),
     )
     template = _resolve_optional_postgres_template(request)
     if external_host:
-        matched = first_registered_fixture(request, ("postgres_external_port",))
         return _DefaultPostgresSessionOptions(
             external_host=external_host,
-            external_port=request.getfixturevalue(matched)
-            if matched is not None
-            else env_port("POSTGRES_EXTERNAL_PORT"),
+            external_port=_resolve_registered_fixture(
+                request,
+                "postgres_external_port",
+                lambda: env_port("POSTGRES_EXTERNAL_PORT"),
+            ),
             isolate="database" if isolate == "server" else isolate,
             user=user,
             password=password,
@@ -2071,13 +2489,6 @@ def _resolve_default_postgres_session_options(request: pytest.FixtureRequest) ->
             image="",
             command=None,
         )
-    matched = first_registered_fixture(request, ("postgres_host",))
-    host = request.getfixturevalue(matched) if matched is not None else os.environ.get("POSTGRES_HOST", "127.0.0.1")
-    matched = first_registered_fixture(request, ("postgres_port",))
-    host_port = request.getfixturevalue(matched) if matched is not None else env_port("POSTGRES_PORT")
-    matched = first_registered_fixture(request, ("postgres_image",))
-    image = request.getfixturevalue(matched) if matched is not None else _default_postgres_image()
-    matched = first_registered_fixture(request, ("postgres_command",))
     return _DefaultPostgresSessionOptions(
         external_host=None,
         external_port=None,
@@ -2087,10 +2498,23 @@ def _resolve_default_postgres_session_options(request: pytest.FixtureRequest) ->
         database=database,
         timeout=timeout,
         template=template,
-        host=host,
-        host_port=host_port,
-        image=image,
-        command=request.getfixturevalue(matched) if matched is not None else None,
+        host=_resolve_registered_fixture(
+            request,
+            "postgres_host",
+            lambda: os.environ.get("POSTGRES_HOST", "127.0.0.1"),
+        ),
+        host_port=_resolve_registered_fixture(request, "postgres_port", lambda: env_port("POSTGRES_PORT")),
+        image=_resolve_registered_fixture(request, "postgres_image", _default_postgres_image),
+        command=_resolve_registered_fixture(
+            request,
+            "postgres_command",
+            lambda: env_command("POSTGRES_COMMAND"),
+        ),
+        env=_resolve_registered_fixture(request, "postgres_env"),
+        shm_size=_resolve_registered_fixture(request, "postgres_shm_size", lambda: env_str("POSTGRES_SHM_SIZE")),
+        mem_limit=_resolve_registered_fixture(request, "postgres_mem_limit", lambda: env_str("POSTGRES_MEM_LIMIT")),
+        tmpfs=_resolve_registered_fixture(request, "postgres_tmpfs"),
+        gucs=_resolve_registered_fixture(request, "postgres_gucs"),
     )
 
 
@@ -2102,7 +2526,7 @@ def _default_postgres_image() -> str:
     version = os.environ.get("POSTGRES_VERSION", "").strip()
     if version:
         return f"postgres:{version}"
-    return "postgres:18"
+    return "postgres:19"
 
 
 @contextlib.contextmanager
@@ -2121,6 +2545,7 @@ def _provide_postgres_container(
     *,
     database: str = "pytest_databases",
     command: str | list[str] | None = None,
+    gucs: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
     shm_size: int | str | None = None,
     mem_limit: str | None = None,
@@ -2137,6 +2562,7 @@ def _provide_postgres_container(
     Yields:
         Active :class:`PostgresService` instance.
     """
+    effective_command = build_postgres_command(gucs, base_command=command)
     resolved_name, db_name, container_env, effective_user, effective_password = _prepare_postgres_container_config(
         name=name, database=database, user=user, password=password, isolate=xdist_postgres_isolate, extra_env=env
     )
@@ -2154,7 +2580,7 @@ def _provide_postgres_container(
         container_host=host,
         container_port=5432,
         name=resolved_name,
-        command=command,
+        command=effective_command,
         env=container_env,
         timeout=timeout,
         pause=pause,

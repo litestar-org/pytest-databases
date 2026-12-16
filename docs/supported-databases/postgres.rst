@@ -6,7 +6,9 @@ Integration with `PostgreSQL <https://www.postgresql.org/>`_ using the `PostgreS
 Installation
 ------------
 
-The PostgreSQL service fixtures validate readiness and create per-worker databases using the ``psql`` CLI bundled inside the container image, then confirm the published host port accepts TCP connections, so no Python client driver is required to start the service:
+The PostgreSQL service fixtures precheck that the published host port accepts TCP connections via
+:func:`~pytest_databases.helpers.tcp_port_open` before validating readiness and creating per-worker databases with the
+``psql`` CLI bundled inside the container image, so no Python client driver is required to start the service:
 
 .. code-block:: bash
 
@@ -38,6 +40,12 @@ Usage Example
             assert cloned_db == "test_clone_db"
         finally:
             postgres_service.drop_database_force(cloned_db)
+
+:meth:`~pytest_databases.docker.postgres.PostgresService.exec_sql`
+(``exec_sql(sql, *, database=None, tuples_only=False, timeout=30.0)``) and
+:func:`~pytest_databases.docker.postgres.exec_psql`
+(``exec_psql(..., timeout=30.0)``) enforce ``PGCONNECT_TIMEOUT`` and ``statement_timeout`` inside the container
+(pass ``timeout=None`` to disable both).
 
 Portable Suites Across Docker and Embedded Backends
 ---------------------------------------------------
@@ -132,6 +140,36 @@ The same helpers are available on :class:`~pytest_databases.docker.postgres.Post
 matched literally, ``*_staging`` databases are kept). It also drops databases that other workers are still using, so
 call it only at the end of a session.
 
+Under ``"template"`` isolation, cross-worker template cloning and ``pytest-xdist`` teardown cleanup of each worker's
+cloned database are serialized per cluster and template under a file lock (retrying transient template contention), so
+concurrent workers do not race on ``CREATE DATABASE ... TEMPLATE`` or teardown drops.
+
+Each PostgreSQL flavor also exposes dedicated isolation and template override fixtures that inherit the generic
+``postgres_*`` values whenever unset (``None``):
+
+* ``xdist_pgvector_isolation_level``, ``xdist_paradedb_isolation_level``, and ``xdist_alloydb_omni_isolation_level``
+  default to ``xdist_postgres_isolation_level``.
+* ``pgvector_template_{name,setup,lock_dir,fingerprint_sources,options}``,
+  ``paradedb_template_{name,setup,lock_dir,fingerprint_sources,options}``, and
+  ``alloydb_omni_template_{name,setup,lock_dir,fingerprint_sources,options}`` fall back field-by-field to
+  ``postgres_template_options`` when ``None``; returning an explicit empty value such as ``()`` overrides rather than
+  falling back.
+
+.. code-block:: python
+
+    import pytest
+    from pytest_databases.types import PostgresXdistIsolationLevel
+
+
+    @pytest.fixture(scope="session")
+    def xdist_pgvector_isolation_level() -> PostgresXdistIsolationLevel:
+        return "template"
+
+
+    @pytest.fixture(scope="session")
+    def pgvector_template_setup() -> list[str]:
+        return ["CREATE TABLE embeddings (id serial PRIMARY KEY, vec vector(3))"]
+
 Streaming Read Replicas
 -----------------------
 
@@ -203,8 +241,9 @@ protocol (supporting ``trust``, cleartext, MD5, and ``SCRAM-SHA-256`` authentica
 Set ``POSTGRES_EXTERNAL_HOST`` (and optionally ``POSTGRES_EXTERNAL_PORT``, ``POSTGRES_USER``, and
 ``POSTGRES_DATABASE``) or call :func:`~pytest_databases.docker.postgres.provide_external_postgres_service` directly in
 a custom fixture. Custom container fixtures calling :func:`~pytest_databases.docker.postgres.provide_postgres_service`
-can also forward server ``command`` arguments (for example preloading ``pg_stat_statements``), extra ``env``
-variables, ``shm_size``, ``mem_limit``, ``volumes``, ``database``, ``timeout``, and ``init_sql``.
+can also forward server ``command`` arguments (or compose GUC flags via
+:func:`~pytest_databases.docker.postgres.build_postgres_command`), extra ``env`` variables, ``shm_size``,
+``mem_limit``, ``tmpfs``, ``gucs``, ``volumes``, ``database``, ``timeout``, and ``init_sql``.
 
 Available Fixtures
 ------------------
@@ -213,9 +252,15 @@ Available Fixtures
 * ``postgres_user``: The PostgreSQL superuser name (defaults to ``"postgres"``, env ``POSTGRES_USER``).
 * ``postgres_password``: The PostgreSQL superuser password (defaults to ``"super-secret"``).
 * ``postgres_database``: Base database name created for family services (defaults to ``"pytest_databases"``, env ``POSTGRES_DATABASE``; ``<postgres_database>_<worker>`` under ``pytest-xdist`` ``"database"`` or ``"template"`` isolation).
-* ``postgres_image``: The Docker image to use for PostgreSQL (defaults to ``"postgres:18"``).
+* ``postgres_image``: The Docker image to use for PostgreSQL (defaults to ``"postgres:19"``).
 * ``postgres_port``: Optional host-side port pin (default ``None``, override via ``POSTGRES_PORT`` env).
 * ``postgres_startup_timeout``: Startup readiness timeout in seconds for containerized PostgreSQL services (default ``60``, env ``POSTGRES_STARTUP_TIMEOUT``).
+* ``postgres_command``: Optional postmaster command or argument list passed to PostgreSQL containers (default ``None``, env ``POSTGRES_COMMAND``).
+* ``postgres_gucs``: Optional mapping of PostgreSQL GUC parameters validated and appended as ``-c key=value`` flags via :func:`~pytest_databases.docker.postgres.build_postgres_command` (default ``None``).
+* ``postgres_shm_size``: Optional container ``/dev/shm`` size such as ``"256m"`` (default ``None``, env ``POSTGRES_SHM_SIZE``).
+* ``postgres_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``POSTGRES_MEM_LIMIT``).
+* ``postgres_tmpfs``: Optional container tmpfs mount mapping (default ``None``). Note that ``postgres:19`` stores its data directory under ``PGDATA=/var/lib/postgresql/19/docker`` (whereas versions through ``18`` use ``/var/lib/postgresql/data``) when targeting ``PGDATA`` with a custom ``postgres_tmpfs`` mount; default ``postgres_19_service`` boots without a conflicting volume mount.
+* ``postgres_env``: Optional extra environment variables merged into the container environment (default ``None``).
 * ``postgres_any_service``: Cross-backend session fixture returning a :class:`~pytest_databases.PostgresServiceProtocol` (``PostgresService``, ``ExternalPostgresService``, or lazily imported ``EmbeddedPostgresService`` controlled by ``--postgres-backend`` / ``postgres_backend`` / ``PYTEST_DATABASES_POSTGRES_BACKEND``).
 * ``postgres_external_host``: Optional hostname or IP of a pre-started PostgreSQL endpoint (default ``None``, env ``POSTGRES_EXTERNAL_HOST``).
 * ``postgres_external_port``: Optional TCP port for ``postgres_external_service`` (default ``None``, falling back to ``5432``; env ``POSTGRES_EXTERNAL_PORT``).
@@ -243,32 +288,39 @@ the same session without colliding:
 * ``postgres_16_service``, ``postgres_16_connection``, ``postgres_16_port`` (env: ``POSTGRES_16_PORT``)
 * ``postgres_17_service``, ``postgres_17_connection``, ``postgres_17_port`` (env: ``POSTGRES_17_PORT``)
 * ``postgres_18_service``, ``postgres_18_connection``, ``postgres_18_port`` (env: ``POSTGRES_18_PORT``)
+* ``postgres_19_service``, ``postgres_19_connection``, ``postgres_19_port`` (env: ``POSTGRES_19_PORT``)
 
 pgvector
 ^^^^^^^^
 
-All ``pgvector_service`` and ``pgvector_13_service`` through ``pgvector_18_service`` fixtures automatically execute
+All ``pgvector_service`` and ``pgvector_13_service`` through ``pgvector_19_service`` fixtures automatically execute
 ``CREATE EXTENSION IF NOT EXISTS vector;`` during database (or staging template) provisioning so vector types and
 operators are ready immediately.
 
-* ``pgvector_image``, ``pgvector_service``, ``pgvector_connection``, ``pgvector_port`` (env: ``PGVECTOR_PORT``) — default image ``pgvector/pgvector:pg18``
+* ``pgvector_image``, ``pgvector_service``, ``pgvector_connection``, ``pgvector_port`` (env: ``PGVECTOR_PORT``) — default image ``pgvector/pgvector:pg19``
+* ``pgvector_startup_timeout`` (defaults to ``postgres_startup_timeout``, env: ``PGVECTOR_STARTUP_TIMEOUT``)
+* ``xdist_pgvector_isolation_level``, ``pgvector_template_name``, ``pgvector_template_setup``, ``pgvector_template_lock_dir``, ``pgvector_template_fingerprint_sources``, ``pgvector_template_options``
 * ``pgvector_13_service``, ``pgvector_13_connection``, ``pgvector_13_port`` (env: ``PGVECTOR_13_PORT``)
 * ``pgvector_14_service``, ``pgvector_14_connection``, ``pgvector_14_port`` (env: ``PGVECTOR_14_PORT``)
 * ``pgvector_15_service``, ``pgvector_15_connection``, ``pgvector_15_port`` (env: ``PGVECTOR_15_PORT``)
 * ``pgvector_16_service``, ``pgvector_16_connection``, ``pgvector_16_port`` (env: ``PGVECTOR_16_PORT``)
 * ``pgvector_17_service``, ``pgvector_17_connection``, ``pgvector_17_port`` (env: ``PGVECTOR_17_PORT``)
 * ``pgvector_18_service``, ``pgvector_18_connection``, ``pgvector_18_port`` (env: ``PGVECTOR_18_PORT``)
+* ``pgvector_19_service``, ``pgvector_19_connection``, ``pgvector_19_port`` (env: ``PGVECTOR_19_PORT``)
 
 ParadeDB
 ^^^^^^^^
 
 ParadeDB extends PostgreSQL with BM25 full-text search and analytics extensions.
 
-* ``paradedb_image``, ``paradedb_service``, ``paradedb_connection``, ``paradedb_port`` (env: ``PARADEDB_PORT``) — default image ``paradedb/paradedb:latest-pg18``
+* ``paradedb_image``, ``paradedb_service``, ``paradedb_connection``, ``paradedb_port`` (env: ``PARADEDB_PORT``) — default image ``paradedb/paradedb:latest-pg19``
+* ``paradedb_startup_timeout`` (defaults to ``postgres_startup_timeout``, env: ``PARADEDB_STARTUP_TIMEOUT``)
+* ``xdist_paradedb_isolation_level``, ``paradedb_template_name``, ``paradedb_template_setup``, ``paradedb_template_lock_dir``, ``paradedb_template_fingerprint_sources``, ``paradedb_template_options``
 * ``paradedb_15_service``, ``paradedb_15_connection``, ``paradedb_15_port`` (env: ``PARADEDB_15_PORT``)
 * ``paradedb_16_service``, ``paradedb_16_connection``, ``paradedb_16_port`` (env: ``PARADEDB_16_PORT``)
 * ``paradedb_17_service``, ``paradedb_17_connection``, ``paradedb_17_port`` (env: ``PARADEDB_17_PORT``)
 * ``paradedb_18_service``, ``paradedb_18_connection``, ``paradedb_18_port`` (env: ``PARADEDB_18_PORT``)
+* ``paradedb_19_service``, ``paradedb_19_connection``, ``paradedb_19_port`` (env: ``PARADEDB_19_PORT``)
 
 AlloyDB Omni
 ^^^^^^^^^^^^
@@ -281,7 +333,11 @@ and ``18``, automatically adapting when ``alloydb_omni_image`` resolves to a ``:
 ``alloydb_omni_legacy_command`` for ``15`` and ``16``; override via ``ALLOYDB_OMNI_COMMAND`` or
 ``ALLOYDB_OMNI_LEGACY_COMMAND``), and default extension DDL so ``google_columnar_engine``, ``pg_stat_statements``,
 ``vector``, ``alloydb_scann``, ``google_ml_integration``, and ``alloydb_ai_nl`` are enabled out of the box across
-versions ``15``–``18``, with ``pg_textsearch`` BM25 indexes enabled additionally on versions ``17`` and ``18``. Local
+versions ``15``–``18``, with ``pg_textsearch`` BM25 indexes enabled additionally on versions ``17`` and ``18``.
+Overriding the ``alloydb_omni_command`` fixture applies to ``alloydb_omni_service``, ``alloydb_omni_17_service``, and
+``alloydb_omni_18_service`` without leaking ``alloydb_omni_image`` overrides into ``17`` or ``18``. AlloyDB Omni
+services keep ``alloydb_omni_shm_size`` (``"512m"``) by default while honoring ``postgres_mem_limit``,
+``postgres_tmpfs``, ``postgres_env``, and ``postgres_gucs``. Local
 extension DDL and GUC inspection require no cloud credentials, while remote Vertex AI or Gemini model invocations stay
 in user SQL.
 
@@ -299,6 +355,7 @@ in user SQL.
         assert output.strip() == b"on"
 
 * ``alloydb_omni_shm_size``, ``alloydb_omni_startup_timeout``, ``alloydb_omni_command``, ``alloydb_omni_legacy_command``
+* ``xdist_alloydb_omni_isolation_level``, ``alloydb_omni_template_name``, ``alloydb_omni_template_setup``, ``alloydb_omni_template_lock_dir``, ``alloydb_omni_template_fingerprint_sources``, ``alloydb_omni_template_options``
 
 * ``alloydb_omni_image``, ``alloydb_omni_service``, ``alloydb_omni_connection``, ``alloydb_omni_port`` (env: ``ALLOYDB_OMNI_PORT``) — default image ``gcr.io/alloydb-omni/alloydbomni:18``
 * ``alloydb_omni_15_service``, ``alloydb_omni_15_connection``, ``alloydb_omni_15_port`` (env: ``ALLOYDB_OMNI_15_PORT``)
@@ -315,7 +372,8 @@ PostgreSQL services can be configured using environment variables:
 * ``POSTGRES_USER``: Superuser name configured in PostgreSQL containers and ``postgres_external_service`` (default: ``"postgres"``)
 * ``POSTGRES_DATABASE``: Base database name created for PostgreSQL family services and ``postgres_external_service`` (default: ``"pytest_databases"``)
 * ``POSTGRES_EXTERNAL_HOST`` and ``POSTGRES_EXTERNAL_PORT``: Hostname/IP and optional TCP port (default ``5432``) used by ``postgres_external_service`` to attach to an existing server
-* ``POSTGRES_STARTUP_TIMEOUT`` / ``ALLOYDB_OMNI_STARTUP_TIMEOUT``: Readiness timeouts in seconds for PostgreSQL (``60``) and AlloyDB Omni (``90``)
+* ``POSTGRES_STARTUP_TIMEOUT`` / ``PGVECTOR_STARTUP_TIMEOUT`` / ``PARADEDB_STARTUP_TIMEOUT`` / ``ALLOYDB_OMNI_STARTUP_TIMEOUT``: Readiness timeouts in seconds for PostgreSQL (``60``), pgvector and ParadeDB (defaulting to ``POSTGRES_STARTUP_TIMEOUT``), and AlloyDB Omni (``90``)
+* ``POSTGRES_COMMAND`` / ``POSTGRES_SHM_SIZE`` / ``POSTGRES_MEM_LIMIT``: Optional postmaster command override, container ``/dev/shm`` size, and memory limit for Docker PostgreSQL services
 * ``ALLOYDB_OMNI_SHM_SIZE`` / ``ALLOYDB_OMNI_COMMAND`` / ``ALLOYDB_OMNI_LEGACY_COMMAND``: Shared memory size (``"512m"``) and postmaster command overrides for AlloyDB Omni
 * ``PYTEST_DATABASES_POSTGRES_BACKEND``: Default backend selector for ``postgres_any_service`` (``"docker"`` or ``"embedded"``)
 * ``POSTGRES_PORT`` / ``POSTGRES_NN_PORT`` / ``PGVECTOR_PORT`` / ``PGVECTOR_NN_PORT`` / ``PARADEDB_PORT`` / ``PARADEDB_NN_PORT`` / ``ALLOYDB_OMNI_PORT`` / ``ALLOYDB_OMNI_NN_PORT``: Pin a specific host-side port for the matching service fixture. When unset, the container runtime allocates a free ephemeral port.
