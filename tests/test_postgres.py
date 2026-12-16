@@ -6,12 +6,13 @@ import inspect
 import socket
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 import pytest
 from docker.errors import APIError, NotFound
 
+from pytest_databases import helpers as helpers_mod
 from pytest_databases.docker import postgres as postgres_mod
 from pytest_databases.docker.postgres import (
     ALLOYDB_OMNI_INIT_SQL,
@@ -114,12 +115,14 @@ def test_template_database_helpers_unit() -> None:
 
     cloned = service.clone_template_database("worker_clone_1")
     assert cloned == "worker_clone_1"
-    assert len(calls) == 2
-    assert 'CREATE DATABASE "worker_clone_1" TEMPLATE "pytest_databases";' in calls[1][0]
+    assert len(calls) == 3
+    assert "SELECT count(*) FROM pg_stat_activity" in calls[1][0][-1]
+    assert 'CREATE DATABASE "worker_clone_1" TEMPLATE "pytest_databases";' in calls[2][0]
 
     service.drop_database_force("worker_clone_1")
-    assert len(calls) == 4
-    assert 'DROP DATABASE IF EXISTS "worker_clone_1";' in calls[3][0]
+    assert len(calls) == 6
+    assert "SELECT count(*) FROM pg_stat_activity" in calls[4][0][-1]
+    assert 'DROP DATABASE IF EXISTS "worker_clone_1";' in calls[5][0]
 
 
 def test_template_database_invalid_identifier_raises() -> None:
@@ -651,6 +654,9 @@ def test_family_services_forward_template_options(fixture_name: str) -> None:
     elif fixture_name.startswith("alloydb_omni"):
         expected_template = "alloydb_omni_template_options"
         expected_isolation = "xdist_alloydb_omni_isolation_level"
+    elif fixture_name == "postgres_logical_service":
+        expected_template = "postgres_logical_template_options"
+        expected_isolation = "xdist_postgres_logical_isolation_level"
     else:
         expected_template = "postgres_template_options"
         expected_isolation = "xdist_postgres_isolation_level"
@@ -1942,6 +1948,7 @@ def test_provide_postgres_replication_service_unit_wiring(
         },
         shm_size="128m",
         mem_limit="512m",
+        tmpfs={"/var/lib/postgresql/data": "size=64m"},
         init_sql="CREATE TABLE extra (id int);",
     ) as repl_svc:
         assert repl_svc.network == f"pytest_databases_{expected_net}_owner"
@@ -2014,6 +2021,13 @@ def test_provide_postgres_replication_service_unit_wiring(
         "POSTGRES_PRIMARY_PORT": "5432",
         "POSTGRES_REPL_USER": "replicator",
     }
+    assert primary_run["shm_size"] == "128m"
+    assert replica_run["shm_size"] == "128m"
+    assert primary_run["mem_limit"] == "512m"
+    assert replica_run["mem_limit"] == "512m"
+    assert primary_run["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert replica_run["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert primary_run["env"]["PGAPPNAME"] == "keep-me"
 
     primary_sql = [cmd[-1] for cmd, _env in harness.primary_container.calls if cmd[0] == "psql"]
     assert any('CREATE ROLE "replicator" WITH REPLICATION LOGIN PASSWORD' in sql for sql in primary_sql)
@@ -2028,7 +2042,7 @@ def test_provide_postgres_replication_service_unit_wiring(
             'if ! grep -Fqx -- "$2" "$1"; then printf "%s\\n" "$2" >> "$1"; fi',
             "pg-hba-update",
             "/var/lib/postgresql/data/pg_hba.conf",
-            "host replication replicator all md5",
+            "host replication replicator all scram-sha-256",
         ]
     ]
     replica_sql = [cmd[-1] for cmd, _env in harness.replica_container.calls if cmd[0] == "psql"]
@@ -2064,6 +2078,10 @@ def test_postgres_replication_service_fixture_forwards_options(monkeypatch: pyte
         postgres_replication_replica_port=45433,
         postgres_template_options=tpl,
         postgres_startup_timeout=75,
+        postgres_shm_size="256m",
+        postgres_mem_limit="1g",
+        postgres_tmpfs={"/var/lib/postgresql/data": "size=64m"},
+        postgres_env={"PGAPPNAME": "repl-test"},
     )
     next(gen)
     with pytest.raises(StopIteration):
@@ -2074,6 +2092,10 @@ def test_postgres_replication_service_fixture_forwards_options(monkeypatch: pyte
     assert captured[0]["replica_host_port"] == 45433
     assert captured[0]["template"] is tpl
     assert captured[0]["timeout"] == 75
+    assert captured[0]["shm_size"] == "256m"
+    assert captured[0]["mem_limit"] == "1g"
+    assert captured[0]["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert captured[0]["env"] == {"PGAPPNAME": "repl-test"}
 
 
 def test_postgres_replication_service_wait_for_sync(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2590,6 +2612,7 @@ def alloydb_omni_image():
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 import pytest
+from pytest_databases import helpers as helpers_mod
 from pytest_databases.docker import postgres as postgres_mod
 from pytest_databases.docker.postgres import PostgresService
 
@@ -2616,7 +2639,10 @@ def patch_provide():
             password="super-secret",
         )
 
-    with patch.object(postgres_mod, "provide_postgres_service", fake_provide):
+    with (
+        patch.object(postgres_mod, "provide_postgres_service", fake_provide),
+        patch.object(postgres_mod, "provide_postgres_logical_service", fake_provide),
+    ):
         yield
 
 {overrides_src}
@@ -2632,7 +2658,7 @@ def test_command_wiring({fixture_name}):
     result.assert_outcomes(passed=1)
 
 
-@pytest.mark.parametrize("flavor", ["pgvector", "paradedb", "alloydb_omni"])
+@pytest.mark.parametrize("flavor", ["pgvector", "paradedb", "alloydb_omni", "postgres_logical"])
 @pytest.mark.parametrize("mode", ["inherit", "override", "clear_empty"])
 def test_flavor_template_and_isolation_inheritance_and_override(
     pytester: pytest.Pytester,
@@ -2678,6 +2704,7 @@ def {flavor}_template_fingerprint_sources():
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 import pytest
+from pytest_databases import helpers as helpers_mod
 from pytest_databases.docker import postgres as postgres_mod
 from pytest_databases.docker.postgres import PostgresService
 
@@ -2704,7 +2731,10 @@ def patch_provide():
             password="super-secret",
         )
 
-    with patch.object(postgres_mod, "provide_postgres_service", fake_provide):
+    with (
+        patch.object(postgres_mod, "provide_postgres_service", fake_provide),
+        patch.object(postgres_mod, "provide_postgres_logical_service", fake_provide),
+    ):
         yield
 
 @pytest.fixture(scope="session")
@@ -2981,13 +3011,13 @@ def test_logical_and_default_session_forward_tuning_options(monkeypatch: pytest.
     gen = logical_fn(
         docker_service=MagicMock(),
         postgres_image="postgres:18",
-        xdist_postgres_isolation_level="database",
+        xdist_postgres_logical_isolation_level="database",
         postgres_host="127.0.0.1",
         postgres_user="postgres",
         postgres_password="pw",
         postgres_database="pytest_databases",
         postgres_logical_port=None,
-        postgres_template_options=PostgresTemplateOptions(),
+        postgres_logical_template_options=PostgresTemplateOptions(),
         postgres_startup_timeout=60,
         postgres_shm_size="128m",
         postgres_mem_limit="512m",
@@ -2999,6 +3029,8 @@ def test_logical_and_default_session_forward_tuning_options(monkeypatch: pytest.
     with pytest.raises(StopIteration):
         next(gen)
     assert len(captured_logical) == 1
+    assert captured_logical[0]["xdist_postgres_isolate"] == "database"
+    assert captured_logical[0]["template"] == PostgresTemplateOptions()
     assert captured_logical[0]["shm_size"] == "128m"
     assert captured_logical[0]["mem_limit"] == "512m"
     assert captured_logical[0]["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
@@ -3034,3 +3066,198 @@ def test_logical_and_default_session_forward_tuning_options(monkeypatch: pytest.
     assert captured_default[0]["tmpfs"] == {"/var/run/postgresql": "size=16m"}
     assert captured_default[0]["env"] == {"TZ": "UTC"}
     assert captured_default[0]["gucs"] == {"fsync": "off"}
+
+
+@pytest.mark.parametrize("use_setup_fn", [pytest.param(False, id="sql-only"), pytest.param(True, id="with-setup-fn")])
+def test_build_template_locks_connections_before_terminating_backends(use_setup_fn: bool) -> None:
+    """Verify ``_build_template`` disables new connections on staging before terminating backends."""
+    calls: list[tuple[str, str, bool]] = []
+
+    def _run_sql(database: str, sql: str, *, tuples_only: bool = False) -> tuple[int, bytes]:
+        calls.append((database, sql, tuples_only))
+        if sql.startswith("SELECT count(*)"):
+            return 0, b"0\n"
+        return 0, b""
+
+    setup_fn = (lambda db: calls.append((db, "SETUP_FN", False))) if use_setup_fn else None
+    helpers_mod._build_template(
+        _run_sql,
+        staging="tpl_staging",
+        name="tpl",
+        setup_sql=("CREATE TABLE items (id int);",),
+        setup_fn=setup_fn,
+    )
+
+    executed = [sql for _db, sql, _tuples in calls]
+    lock_sql = 'ALTER DATABASE "tpl_staging" WITH is_template = true allow_connections = false;'
+    terminate_sql = (
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'tpl_staging' "
+        "AND pid <> pg_backend_pid();"
+    )
+    rename_sql = 'ALTER DATABASE "tpl_staging" RENAME TO "tpl";'
+    assert executed.index(lock_sql) < executed.index(terminate_sql)
+    assert executed.index(terminate_sql) < executed.index(rename_sql)
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected_polls", "expected_sleeps"),
+    [
+        pytest.param([(0, b"0\n")], 1, 0, id="immediate-zero"),
+        pytest.param([(0, b"2\n"), (0, b"1\n"), (0, b"0\n")], 3, 2, id="drains-after-two-polls"),
+        pytest.param([(1, b"error")], 1, 0, id="nonzero-exit-breaks-early"),
+        pytest.param([(0, b"")], 1, 0, id="empty-output-breaks-early"),
+        pytest.param([(0, b"mocked\n")], 1, 0, id="non-digit-output-breaks-early"),
+        pytest.param([(0, "\u00b2\n".encode())], 1, 0, id="non-ascii-digit-breaks-early"),
+        pytest.param([(0, b"1\n")] * 25, 20, 19, id="max-20-polls-cap"),
+    ],
+)
+def test_terminate_backends_polling(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[tuple[int, bytes]],
+    expected_polls: int,
+    expected_sleeps: int,
+) -> None:
+    """Verify ``_terminate_backends`` polls active backend counts up to 20 times and exits early on mocks/errors."""
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(helpers_mod.time, "sleep", sleep_calls.append)
+
+    poll_calls: list[tuple[str, str, bool]] = []
+    terminate_calls: list[tuple[str, str, bool]] = []
+    remaining = list(responses)
+    expected_count_sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = 'app_db' AND pid <> pg_backend_pid();"
+
+    def _run_sql(database: str, sql: str, *, tuples_only: bool = False) -> tuple[int, bytes]:
+        if sql.startswith("SELECT pg_terminate_backend"):
+            terminate_calls.append((database, sql, tuples_only))
+            return 0, b""
+        poll_calls.append((database, sql, tuples_only))
+        return remaining.pop(0)
+
+    helpers_mod._terminate_backends(_run_sql, "app_db")
+
+    assert len(terminate_calls) == 1
+    assert len(poll_calls) == expected_polls
+    assert all(db == "postgres" and sql == expected_count_sql and tuples is True for db, sql, tuples in poll_calls)
+    assert sleep_calls == [0.05] * expected_sleeps
+
+
+@pytest.mark.parametrize("tuples_only", [pytest.param(False, id="default"), pytest.param(True, id="tuples-only")])
+def test_postgres_service_run_sql_disables_timeout(tuples_only: bool) -> None:
+    """Verify ``PostgresService._run_sql`` invokes ``exec_sql`` with ``timeout=None``."""
+    recorded_envs: list[dict[str, str]] = []
+    container = MagicMock()
+
+    def _exec_run(cmd: list[str], *, environment: dict[str, str]) -> Any:
+        del cmd
+        recorded_envs.append(environment)
+        return SimpleNamespace(exit_code=0, output=b"1\n")
+
+    container.exec_run.side_effect = _exec_run
+    service = PostgresService(
+        host="127.0.0.1",
+        port=5432,
+        container=container,
+        database="postgres",
+        user="postgres",
+        password="pw",
+    )
+
+    assert service._run_sql("app_db", "SELECT 1", tuples_only=tuples_only) == (0, b"1\n")
+    assert recorded_envs == [{"PGPASSWORD": "pw"}]
+
+    assert service.exec_sql("SELECT 1", tuples_only=tuples_only) == (0, b"1\n")
+    assert "PGCONNECT_TIMEOUT" in recorded_envs[1]
+    assert "PGOPTIONS" in recorded_envs[1]
+
+
+@pytest.mark.parametrize("replication_user", ["replicator", "custom_repl"])
+def test_ensure_postgres_hba_rule_uses_scram_sha_256(replication_user: str) -> None:
+    """Verify replication ``pg_hba.conf`` rules require ``scram-sha-256`` instead of ``md5``."""
+    container = _FakeReplicationContainer("primary-ctr")
+    postgres_mod._ensure_postgres_hba_rule(
+        cast("Any", container),
+        admin_user="postgres",
+        admin_password="pw",
+        replication_user=replication_user,
+    )
+    sh_calls = [cmd for cmd, _env in container.calls if cmd[0] == "sh"]
+    assert len(sh_calls) == 1
+    assert sh_calls[0][-1] == f"host replication {replication_user} all scram-sha-256"
+    assert "md5" not in sh_calls[0][-1]
+
+
+@pytest.mark.parametrize(
+    "isolate",
+    [pytest.param("database", id="database-isolation"), pytest.param("template", id="template-isolation")],
+)
+def test_provide_postgres_replication_service_lock_dir_and_tuning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    isolate: PostgresXdistIsolationLevel,
+) -> None:
+    """Verify ``provide_postgres_replication_service`` passes ``docker_service.temp_dir`` and tuning options."""
+    monkeypatch.setattr(postgres_mod, "tcp_port_open", lambda *_a, **_kw: True)
+    harness = _make_fake_replication_harness(tmp_path)
+    captured_lock_dirs: list[Path | str | None] = []
+    original_init = postgres_mod._initialize_postgres_container_database
+
+    def _spy_init(*args: Any, **kwargs: Any) -> PostgresService:
+        captured_lock_dirs.append(kwargs.get("lock_dir"))
+        return original_init(*args, **kwargs)
+
+    monkeypatch.setattr(postgres_mod, "_initialize_postgres_container_database", _spy_init)
+    tpl = PostgresTemplateOptions(name="repl_tpl", setup="CREATE TABLE t (id int);")
+
+    with provide_postgres_replication_service(
+        harness.docker_service,
+        xdist_postgres_isolate=isolate,
+        template=tpl,
+        env={"POSTGRES_USER": "custom_u", "POSTGRES_PASSWORD": "custom_pw", "PGAPPNAME": "repl-app"},
+        shm_size="256m",
+        mem_limit="1g",
+        tmpfs={"/var/lib/postgresql/data": "size=64m"},
+        init_sql="CREATE TABLE extra (id int);",
+    ):
+        pass
+
+    assert captured_lock_dirs == [tmp_path]
+    assert list(tmp_path.iterdir())
+    primary_run, replica_run = harness.run_calls
+    assert primary_run["shm_size"] == "256m"
+    assert replica_run["shm_size"] == "256m"
+    assert primary_run["mem_limit"] == "1g"
+    assert replica_run["mem_limit"] == "1g"
+    assert primary_run["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert replica_run["tmpfs"] == {"/var/lib/postgresql/data": "size=64m"}
+    assert primary_run["env"]["POSTGRES_USER"] == "custom_u"
+    assert primary_run["env"]["POSTGRES_PASSWORD"] == "custom_pw"
+    assert primary_run["env"]["PGAPPNAME"] == "repl-app"
+    assert replica_run["env"]["PGAPPNAME"] == "repl-app"
+
+
+def test_postgres_logical_flavor_exports_and_defaults(tmp_path: Path) -> None:
+    """Verify ``postgres_logical`` isolation and template fixtures are exported and return expected defaults."""
+    expected_names = (
+        "xdist_postgres_logical_isolation_level",
+        "postgres_logical_template_name",
+        "postgres_logical_template_setup",
+        "postgres_logical_template_lock_dir",
+        "postgres_logical_template_fingerprint_sources",
+        "postgres_logical_template_options",
+    )
+    assert isinstance(postgres_mod.__all__, tuple)
+    assert all(name in postgres_mod.__all__ for name in expected_names)
+    assert unwrap_fixture(postgres_mod.xdist_postgres_logical_isolation_level)("template") == "template"
+    assert unwrap_fixture(postgres_mod.postgres_logical_template_name)() is None
+    assert unwrap_fixture(postgres_mod.postgres_logical_template_setup)() is None
+    assert unwrap_fixture(postgres_mod.postgres_logical_template_lock_dir)() is None
+    assert unwrap_fixture(postgres_mod.postgres_logical_template_fingerprint_sources)() is None
+    base_opts = PostgresTemplateOptions(name="base_tpl", setup="SELECT 1;", lock_dir=tmp_path / "locks")
+    merged = unwrap_fixture(postgres_mod.postgres_logical_template_options)(
+        postgres_template_options=base_opts,
+        postgres_logical_template_name=None,
+        postgres_logical_template_setup=None,
+        postgres_logical_template_lock_dir=None,
+        postgres_logical_template_fingerprint_sources=None,
+    )
+    assert merged == base_opts

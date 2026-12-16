@@ -1486,11 +1486,11 @@ def _build_template(
         _require_success(run_sql(staging, sql), f"Template setup SQL failed on {staging!r}")
     if setup_fn is not None:
         setup_fn(staging)
-    _terminate_backends(run_sql, staging)
     _require_success(
         run_sql("postgres", f'ALTER DATABASE "{staging}" WITH is_template = true allow_connections = false;'),
         f"Failed to mark {staging!r} as a template",
     )
+    _terminate_backends(run_sql, staging)
     drop_database(run_sql, name)
     _require_success(
         run_sql("postgres", f'ALTER DATABASE "{staging}" RENAME TO "{name}";'),
@@ -1629,9 +1629,17 @@ def _last_output_line(output: bytes) -> bytes:
 
 
 def _terminate_backends(run_sql: SQLRunner, database: str) -> None:
-    """Terminate every other session connected to ``database``."""
+    """Terminate every other session connected to ``database`` and wait for backends to exit."""
     run_sql(
         "postgres",
         f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{database}' "
         "AND pid <> pg_backend_pid();",
     )
+    count_sql = f"SELECT count(*) FROM pg_stat_activity WHERE datname = '{database}' AND pid <> pg_backend_pid();"
+    for attempt in range(20):
+        exit_code, output = run_sql("postgres", count_sql, tuples_only=True)
+        last = _last_output_line(output)
+        if exit_code != 0 or last == b"0" or not last.isdigit():
+            break
+        if attempt < 19:
+            time.sleep(0.05)

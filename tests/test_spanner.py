@@ -899,6 +899,7 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
                 assert value is not None
         assert docker_service.captured_kwargs["host_port"] is None
         assert docker_service.captured_kwargs["timeout"] == 60
+        assert docker_service.captured_kwargs["pause"] == pytest.approx(0.5)
         assert docker_service.captured_kwargs["tmpfs"] is None
         assert docker_service.captured_kwargs["mem_limit"] is None
         assert docker_service.captured_kwargs["env"] is None
@@ -951,6 +952,7 @@ def test_spanner_multiplexed_session_log_filter_and_tcp_check(monkeypatch: pytes
     mock_docker.resolve_port.return_value = 9020
     with provide_spanner_service(mock_docker, "emulator:latest", "p", "i", "d"):
         pass
+    assert mock_docker.run.call_args.kwargs["pause"] == pytest.approx(0.5)
     check = mock_docker.run.call_args.kwargs["check"]
     monkeypatch.setattr(
         "pytest_databases.docker.spanner.tcp_port_open", lambda host, port: (host, port) == ("127.0.0.1", 9010)

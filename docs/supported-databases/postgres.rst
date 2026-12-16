@@ -157,13 +157,16 @@ parallel workers do not race.
 Each PostgreSQL flavor also has its own isolation and template override fixtures. When
 unset (``None``), they inherit the generic ``postgres_*`` values:
 
-* ``xdist_pgvector_isolation_level``, ``xdist_paradedb_isolation_level``, and
-  ``xdist_alloydb_omni_isolation_level`` default to ``xdist_postgres_isolation_level``.
+* ``xdist_pgvector_isolation_level``, ``xdist_paradedb_isolation_level``,
+  ``xdist_alloydb_omni_isolation_level``, and
+  ``xdist_postgres_logical_isolation_level`` default to
+  ``xdist_postgres_isolation_level``.
 * ``pgvector_template_{name,setup,lock_dir,fingerprint_sources,options}``,
-  ``paradedb_template_{name,setup,lock_dir,fingerprint_sources,options}``, and
-  ``alloydb_omni_template_{name,setup,lock_dir,fingerprint_sources,options}`` fall back
-  per field to ``postgres_template_options``. An explicit empty value such as ``()``
-  overrides instead of falling back.
+  ``paradedb_template_{name,setup,lock_dir,fingerprint_sources,options}``,
+  ``alloydb_omni_template_{name,setup,lock_dir,fingerprint_sources,options}``, and
+  ``postgres_logical_template_{name,setup,lock_dir,fingerprint_sources,options}`` fall
+  back per field to ``postgres_template_options``. An explicit empty value such as
+  ``()`` overrides instead of falling back.
 
 .. code-block:: python
 
@@ -251,6 +254,10 @@ Standalone fixtures calling
 For logical replication and change data capture, use ``postgres_logical_service`` or
 :func:`~pytest_databases.docker.postgres.provide_postgres_logical_service`. It starts
 PostgreSQL with ``wal_level=logical`` and verifies ``SHOW wal_level`` during readiness.
+Use ``xdist_postgres_logical_isolation_level`` and
+``postgres_logical_template_{name,setup,lock_dir,fingerprint_sources,options}`` to
+override isolation or template settings for logical replication without changing other
+PostgreSQL services.
 
 Attaching to an External PostgreSQL Server
 ------------------------------------------
@@ -302,9 +309,10 @@ Available Fixtures
 * ``postgres_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresService` (with ``dsn``, ``connection_config``, and ``exec_sql()``).
 * ``postgres_logical_port``: Optional pinned host port for ``postgres_logical_service`` (default ``None``, env ``POSTGRES_LOGICAL_PORT``).
 * ``postgres_logical_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresService` configured with ``wal_level=logical``.
+* ``xdist_postgres_logical_isolation_level``, ``postgres_logical_template_name``, ``postgres_logical_template_setup``, ``postgres_logical_template_lock_dir``, ``postgres_logical_template_fingerprint_sources``, ``postgres_logical_template_options``: Isolation and template overrides for ``postgres_logical_service`` (each defaults to the matching ``postgres_*`` fixture).
 * ``postgres_replication_primary_port``: Optional pinned host port for the replication primary (default ``None``, env ``POSTGRES_REPLICATION_PRIMARY_PORT``).
 * ``postgres_replication_replica_port``: Optional pinned host port for the replication replica (default ``None``, env ``POSTGRES_REPLICATION_REPLICA_PORT``).
-* ``postgres_replication_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresReplicationService` primary and streaming replica pair.
+* ``postgres_replication_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresReplicationService` primary and streaming replica pair (honors ``postgres_shm_size``, ``postgres_mem_limit``, ``postgres_tmpfs``, and ``postgres_env``).
 * ``postgres_connection``: Deprecated fixture yielding a ``psycopg.Connection`` (removal in ``v1.0.0``).
 
 Version-specific fixtures are also available. Each has its own ``*_port`` fixture and

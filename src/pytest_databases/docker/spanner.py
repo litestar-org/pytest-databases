@@ -394,6 +394,7 @@ def provide_spanner_service(
             wait_for_log="gRPC server listening at",
             check=_is_spanner_ready,
             timeout=timeout,
+            pause=0.5,
             host_port=host_port,
             tmpfs=tmpfs,
             mem_limit=mem_limit,

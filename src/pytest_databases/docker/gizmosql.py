@@ -37,6 +37,7 @@ __all__ = (
     "GizmoSQLService",
     "exec_gizmosql",
     "gizmosql_connection",
+    "gizmosql_duckdb_port",
     "gizmosql_duckdb_service",
     "gizmosql_env",
     "gizmosql_image",
@@ -45,6 +46,7 @@ __all__ = (
     "gizmosql_platform",
     "gizmosql_port",
     "gizmosql_service",
+    "gizmosql_sqlite_port",
     "gizmosql_sqlite_service",
     "gizmosql_startup_timeout",
     "gizmosql_tmpfs",
@@ -290,6 +292,19 @@ def gizmosql_port() -> int | None:
 
 
 @pytest.fixture(scope="session")
+def gizmosql_duckdb_port(gizmosql_port: int | None) -> int | None:
+    """Return an optional pinned host TCP port for DuckDB GizmoSQL (``GIZMOSQL_DUCKDB_PORT`` or ``gizmosql_port``)."""
+    duckdb_port = env_port("GIZMOSQL_DUCKDB_PORT")
+    return duckdb_port if duckdb_port is not None else gizmosql_port
+
+
+@pytest.fixture(scope="session")
+def gizmosql_sqlite_port() -> int | None:
+    """Return an optional pinned host TCP port for SQLite GizmoSQL (``GIZMOSQL_SQLITE_PORT``)."""
+    return env_port("GIZMOSQL_SQLITE_PORT")
+
+
+@pytest.fixture(scope="session")
 def gizmosql_startup_timeout() -> int:
     """Return the GizmoSQL container startup timeout in seconds (``GIZMOSQL_STARTUP_TIMEOUT``)."""
     return env_positive_int("GIZMOSQL_STARTUP_TIMEOUT", DEFAULT_GIZMOSQL_STARTUP_TIMEOUT)
@@ -326,7 +341,7 @@ def gizmosql_duckdb_service(
     gizmosql_image: str,
     gizmosql_username: str,
     gizmosql_password: str,
-    gizmosql_port: int | None,
+    gizmosql_duckdb_port: int | None,
     gizmosql_startup_timeout: int,
     gizmosql_tmpfs: dict[str, str] | None,
     gizmosql_mem_limit: str | None,
@@ -345,7 +360,7 @@ def gizmosql_duckdb_service(
         username=gizmosql_username,
         password=gizmosql_password,
         backend="duckdb",
-        host_port=gizmosql_port,
+        host_port=gizmosql_duckdb_port,
         timeout=gizmosql_startup_timeout,
         tmpfs=gizmosql_tmpfs,
         mem_limit=gizmosql_mem_limit,
@@ -362,7 +377,7 @@ def gizmosql_sqlite_service(
     gizmosql_image: str,
     gizmosql_username: str,
     gizmosql_password: str,
-    gizmosql_port: int | None,
+    gizmosql_sqlite_port: int | None,
     gizmosql_startup_timeout: int,
     gizmosql_tmpfs: dict[str, str] | None,
     gizmosql_mem_limit: str | None,
@@ -381,7 +396,7 @@ def gizmosql_sqlite_service(
         username=gizmosql_username,
         password=gizmosql_password,
         backend="sqlite",
-        host_port=gizmosql_port,
+        host_port=gizmosql_sqlite_port,
         timeout=gizmosql_startup_timeout,
         tmpfs=gizmosql_tmpfs,
         mem_limit=gizmosql_mem_limit,

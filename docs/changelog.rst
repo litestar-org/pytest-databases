@@ -29,9 +29,9 @@ Added
   Default images moved to PostgreSQL 19 for PostgreSQL, pgvector, and ParadeDB; AlloyDB Omni remains at 18
   (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_).
 * Flavor-specific PostgreSQL isolation and template overrides (``xdist_pgvector_isolation_level``,
-  ``xdist_paradedb_isolation_level``, ``xdist_alloydb_omni_isolation_level``, plus matching ``*_template_name``,
-  ``*_template_setup``, ``*_template_lock_dir``, ``*_template_fingerprint_sources``, and ``*_template_options``
-  fixtures). Also added container tuning fixtures for Docker and embedded PostgreSQL
+  ``xdist_paradedb_isolation_level``, ``xdist_alloydb_omni_isolation_level``, ``xdist_postgres_logical_isolation_level``,
+  plus matching ``*_template_name``, ``*_template_setup``, ``*_template_lock_dir``, ``*_template_fingerprint_sources``,
+  and ``*_template_options`` fixtures). Also added container tuning fixtures for Docker and embedded PostgreSQL
   (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_,
   `gh-215 <https://github.com/litestar-org/pytest-databases/issues/215>`_).
 * ``mysql_2610_service`` (``mysql:26.10``) and ``mariadb_131_service`` (``mariadb:13.1``) versioned fixtures.
@@ -52,12 +52,19 @@ Added
   `gh-222 <https://github.com/litestar-org/pytest-databases/issues/222>`_,
   `gh-224 <https://github.com/litestar-org/pytest-databases/issues/224>`_).
 * Opt-in port, platform, startup timeout, ``init_sql``, and container tuning fixtures for MySQL, MariaDB, SQL Server,
-  Oracle, Db2, CockroachDB, Sybase, MongoDB, YugabyteDB, Spanner, BigQuery, Pub/Sub, Azure Blob, Snowflake, GizmoSQL,
-  Floci, LocalStack, and RustFS
+  Oracle, Db2, CockroachDB, Sybase, MongoDB, YugabyteDB, Spanner, BigQuery, Pub/Sub, Azure Blob, Snowflake, GizmoSQL
+  (``gizmosql_duckdb_port`` and ``gizmosql_sqlite_port``), Floci (``floci_aws_port``, ``floci_az_port``,
+  ``floci_gcp_port``, ``floci_oci_port``), LocalStack, and RustFS
   (`gh-225 <https://github.com/litestar-org/pytest-databases/issues/225>`_).
 
 Changed
 ~~~~~~~
+
+* Moved default PostgreSQL 19 ``PGDATA`` to ``/var/lib/postgresql/19/docker`` (update ``postgres_tmpfs`` mount paths
+  accordingly) and updated ``DEFAULT_BIGQUERY_DATASET`` from ``"test-dataset"`` to ``"test_dataset"``
+  (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_,
+  `#233 <https://github.com/litestar-org/pytest-databases/pull/233>`_,
+  `gh-221 <https://github.com/litestar-org/pytest-databases/issues/221>`_).
 
 * Updated default images for PgBouncer (``edoburu/pgbouncer:v1.26.1-p1``), IBM Db2
   (``icr.io/db2_community/db2:12.1.6.0``), Floci (``2.7.0``, ``0.19.0``, ``0.15.0``, ``0.9.0``), Google Cloud Pub/Sub
@@ -74,6 +81,14 @@ Changed
   workflow and updated dev dependencies and pre-commit hooks
   (`#226 <https://github.com/litestar-org/pytest-databases/pull/226>`_).
 
+Deprecated
+~~~~~~~~~~
+
+* Deprecated ``azure_blob_xdist_isolation_level`` in favor of ``xdist_azure_blob_isolation_level``
+  (removal in ``v1.0.0``)
+  (`#233 <https://github.com/litestar-org/pytest-databases/pull/233>`_,
+  `gh-219 <https://github.com/litestar-org/pytest-databases/issues/219>`_).
+
 Fixed
 ~~~~~
 
@@ -83,8 +98,8 @@ Fixed
   (`#228 <https://github.com/litestar-org/pytest-databases/pull/228>`_,
   `gh-212 <https://github.com/litestar-org/pytest-databases/issues/212>`_).
 * Updated embedded PostgreSQL with UTF-8 locale fallback, file-locked ``_SharedCluster`` leases, cluster-scoped
-  template locks, and lazy deduplicated ``postgres_any_service``. Added Docker ``exec_sql`` timeouts, template teardown
-  locks, TCP readiness prechecks, and AlloyDB Omni 17 and 18 ``alloydb_omni_command`` override wiring
+  template locks, and shared ``provide_postgres_any_service`` delegation. Added Docker ``exec_sql`` timeouts,
+  template teardown locks, TCP readiness prechecks, and AlloyDB Omni 17 and 18 ``alloydb_omni_command`` override wiring
   (`#230 <https://github.com/litestar-org/pytest-databases/pull/230>`_,
   `gh-213 <https://github.com/litestar-org/pytest-databases/issues/213>`_,
   `gh-214 <https://github.com/litestar-org/pytest-databases/issues/214>`_).
@@ -483,7 +498,7 @@ Changed
   ``xdist_bigquery_isolation_level`` to ``"database"`` for per-worker ``test-dataset_<worker>`` datasets on a shared
   container (gh-190).
 * Default ``db2_ipc_mode`` changed to ``"host"`` across Docker and Podman (set ``DB2_IPC_MODE=""`` or override
-  ``db2_ipc_mode`` to ``None`` to opt into private container IPC namespaces) to prevent ``SQL1042C`` SysV semaphore
+  ``db2_ipc_mode`` to ``None`` to opt into private container IPC namespaces) to prevent ``SQL1042C`` SysV IPC
   exhaustion (gh-186).
 * Under ``pytest-xdist`` with the default ``database`` isolation, Oracle services start one shared container per
   version and give each worker its own user, so ``OracleService.user`` is ``app_<worker>`` instead of ``app``. Set

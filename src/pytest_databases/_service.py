@@ -119,7 +119,6 @@ class ContainerService(AbstractContextManager):
         self._owned_temp_dir = owned_temp_dir
         self._session_lease: filelock.BaseFileLock | None = None
         self._session_lease_path: Path | None = None
-        self._executed_after_start: set[tuple[str, str, str]] = set()
 
     def __enter__(self) -> Self:
         _COMPLETED_SESSION_RUNS.discard((self._owner_id, self._run_id))
@@ -706,6 +705,12 @@ class ContainerService(AbstractContextManager):
             self._owned_temp_dir.cleanup()
             self._owned_temp_dir = None
 
+    def _lock_dir(self) -> Path:
+        """Return the directory for per-service lifecycle and post-start locks."""
+        if self._session is not None:
+            return _session_lock_dir(self._owner_id)
+        return self._tmp_path
+
     def _start_or_reuse_container(
         self,
         image: str,
@@ -730,8 +735,9 @@ class ContainerService(AbstractContextManager):
             found and reloaded.
         """
         safe_service = re.sub(r"[^a-zA-Z0-9_.-]+", "_", service_name)
-        self._tmp_path.mkdir(parents=True, exist_ok=True)
-        with filelock.FileLock(self._tmp_path / f"{safe_service}.lock"):
+        lock_dir = self._lock_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with filelock.FileLock(lock_dir / f"{safe_service}.lock"):
             container = self._get_container(service_name)
             _ensure_image(self._client, image, platform)
             reused = container is not None
@@ -775,11 +781,12 @@ class ContainerService(AbstractContextManager):
         """Kill and remove a transient container immediately unless containers are kept."""
         if container is None or not transient or self._should_keep_containers():
             return
-        try:
-            container.kill()
-        except APIError as exc:
-            if exc.status_code not in {404, 409}:
-                raise
+        if getattr(container, "status", None) not in _NON_RUNNING_ORPHAN_STATUSES:
+            try:
+                container.kill()
+            except APIError as exc:
+                if exc.status_code not in {404, 409}:
+                    raise
         try:
             container.remove(force=True)
         except APIError as exc:
@@ -800,27 +807,18 @@ class ContainerService(AbstractContextManager):
         container_token = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw_token)
         cmd_text = command if isinstance(command, str) else "\x00".join(command)
         cmd_digest = hashlib.sha256(cmd_text.encode("utf-8")).hexdigest()[:12]
-        key = (service_name, container_token, cmd_digest)
-
-        if self._is_xdist:
-            safe_service = re.sub(r"[^a-zA-Z0-9_.-]+", "_", service_name)
-            marker_stem = f"{safe_service}_{container_token}_{cmd_digest}.after_start"
-            lock_path = self._tmp_path / f"{marker_stem}.lock"
-            done_path = self._tmp_path / f"{marker_stem}.done"
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            with filelock.FileLock(lock_path):
-                if not transient and done_path.exists():
-                    return
-                self._invoke_exec_after_start(container, service_name, command)
-                if not transient:
-                    done_path.write_text("1", encoding="utf-8")
-            return
-
-        if not transient and key in self._executed_after_start:
-            return
-        self._invoke_exec_after_start(container, service_name, command)
-        if not transient:
-            self._executed_after_start.add(key)
+        safe_service = re.sub(r"[^a-zA-Z0-9_.-]+", "_", service_name)
+        marker_stem = f"{safe_service}_{container_token}_{cmd_digest}.after_start"
+        lock_dir = self._lock_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / f"{marker_stem}.lock"
+        done_path = lock_dir / f"{marker_stem}.done"
+        with filelock.FileLock(lock_path):
+            if not transient and done_path.exists():
+                return
+            self._invoke_exec_after_start(container, service_name, command)
+            if not transient:
+                done_path.write_text("1", encoding="utf-8")
 
     def _get_container(self, name: str) -> Container | None:
         logical_name = name.removeprefix("pytest_databases_")

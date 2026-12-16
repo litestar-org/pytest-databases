@@ -349,6 +349,8 @@ class _SharedCluster:
         if self._released:
             return
         self._released = True
+        if self._lease_lock is None and self._process is None:
+            return
         with filelock.FileLock(str(self._lock_file), timeout=60.0):
             if self._lease_lock is not None and self._lease_file is not None:
                 if self._lease_lock.is_locked:
@@ -758,17 +760,32 @@ def provide_default_embedded_postgres_session(
 
     matched = first_registered_fixture(request, ("embedded_postgres_bin_dir",))
     binaries = resolve_postgres_binaries(request.getfixturevalue(matched) if matched is not None else None)
-    matched = first_registered_fixture(request, ("embedded_postgres_user", "postgres_user"))
-    user: str = request.getfixturevalue(matched) if matched is not None else "postgres"
-    matched = first_registered_fixture(request, ("embedded_postgres_database", "postgres_database"))
-    database: str = request.getfixturevalue(matched) if matched is not None else "pytest_databases"
+    if has_external_fixture_override(request, "embedded_postgres_user"):
+        user: str = request.getfixturevalue("embedded_postgres_user")
+    elif has_external_fixture_override(request, "postgres_user"):
+        user = request.getfixturevalue("postgres_user")
+    else:
+        matched = first_registered_fixture(request, ("embedded_postgres_user", "postgres_user"))
+        user = request.getfixturevalue(matched) if matched is not None else "postgres"
+    if has_external_fixture_override(request, "embedded_postgres_database"):
+        database: str = request.getfixturevalue("embedded_postgres_database")
+    elif has_external_fixture_override(request, "postgres_database"):
+        database = request.getfixturevalue("postgres_database")
+    else:
+        matched = first_registered_fixture(request, ("embedded_postgres_database", "postgres_database"))
+        database = request.getfixturevalue(matched) if matched is not None else "pytest_databases"
     matched = first_registered_fixture(request, ("embedded_postgres_port",))
     port: int = request.getfixturevalue(matched) if matched is not None else 0
-    matched = first_registered_fixture(
-        request,
-        ("xdist_embedded_postgres_isolation_level", "xdist_postgres_isolation_level"),
-    )
-    isolation: PostgresXdistIsolationLevel = request.getfixturevalue(matched) if matched is not None else "template"
+    if has_external_fixture_override(request, "xdist_embedded_postgres_isolation_level"):
+        isolation: PostgresXdistIsolationLevel = request.getfixturevalue("xdist_embedded_postgres_isolation_level")
+    elif has_external_fixture_override(request, "xdist_postgres_isolation_level"):
+        isolation = request.getfixturevalue("xdist_postgres_isolation_level")
+    else:
+        matched = first_registered_fixture(
+            request,
+            ("xdist_embedded_postgres_isolation_level", "xdist_postgres_isolation_level"),
+        )
+        isolation = request.getfixturevalue(matched) if matched is not None else "template"
     if has_external_fixture_override(request, "embedded_postgres_startup_timeout"):
         startup_timeout: float = request.getfixturevalue("embedded_postgres_startup_timeout")
     else:
