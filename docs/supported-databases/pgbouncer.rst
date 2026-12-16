@@ -2,8 +2,8 @@ PgBouncer
 =========
 
 Container fixtures for `PgBouncer <https://www.pgbouncer.org/>`_ fronting a running
-:class:`~pytest_databases.docker.postgres.PostgresService`. The default image is
-``edoburu/pgbouncer:v1.26.1-p1``.
+:class:`~pytest_databases.docker.postgres.PostgresService` over an isolated session network
+via ``ContainerService.ensure_network()``. The default image is ``edoburu/pgbouncer:v1.26.1-p1``.
 
 Readiness uses a stdlib PostgreSQL ``SSLRequest`` probe over TCP. No PostgreSQL driver
 is needed in the base package.

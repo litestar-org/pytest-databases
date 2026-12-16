@@ -30,6 +30,7 @@ from pytest_databases.docker.spanner import (
     bootstrap_spanner_emulator,
     configure_spanner_emulator_client_guards,
     provide_spanner_service,
+    pytest_configure,
     pytest_unconfigure,
     restore_spanner_closed_stream_guards,
     spanner_connection,
@@ -870,6 +871,7 @@ def test_spanner_all_fixtures_inprocess(pytester: pytest.Pytester) -> None:
             "bootstrap_spanner_emulator",
             "configure_spanner_emulator_client_guards",
             "provide_spanner_service",
+            "pytest_configure",
             "pytest_unconfigure",
             "restore_spanner_closed_stream_guards",
         }
@@ -991,3 +993,26 @@ def test_fixture(spanner_connection):
     assert len(recorded) == 1, recorded
     assert "'spanner_connection'" in recorded[0]
     assert "v1.0.0" in recorded[0]
+
+
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [
+        (None, "true"),
+        ("false", "false"),
+    ],
+)
+def test_pytest_configure_sets_metrics_env(
+    monkeypatch: pytest.MonkeyPatch,
+    initial: str | None,
+    expected: str,
+) -> None:
+    """Verify ``pytest_configure`` sets ``SPANNER_DISABLE_BUILTIN_METRICS`` early when unset."""
+    if initial is None:
+        monkeypatch.delenv("SPANNER_DISABLE_BUILTIN_METRICS", raising=False)
+    else:
+        monkeypatch.setenv("SPANNER_DISABLE_BUILTIN_METRICS", initial)
+
+    pytest_configure(MagicMock())
+
+    assert os.environ.get("SPANNER_DISABLE_BUILTIN_METRICS") == expected

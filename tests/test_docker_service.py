@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any
@@ -1984,3 +1985,115 @@ def test_run_container_rejects_whitespace_kwarg_network_and_network_mode_conflic
         service.run_container("postgres:latest", service_name="conflict_kw", **kw_conflict)
 
     mock_client.containers.run.assert_not_called()
+
+
+def test_resolve_service_host_env_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify ``PYTEST_DATABASES_HOST`` overrides default host resolution including ``unix://`` endpoints."""
+    runtime = pytest_databases.ContainerRuntimeConfig(
+        kind=pytest_databases.RuntimeType.DOCKER,
+        endpoint="unix:///var/run/docker.sock",
+        source="env",
+    )
+    service = ContainerService(client=MagicMock(), tmp_path=tmp_path, runtime_config=runtime)
+
+    monkeypatch.delenv(pytest_databases.CONTAINER_HOST_OVERRIDE_ENV, raising=False)
+    assert service.resolve_service_host() == "127.0.0.1"
+
+    monkeypatch.setenv(pytest_databases.CONTAINER_HOST_OVERRIDE_ENV, "  host.docker.internal  ")
+    assert service.resolve_service_host() == "host.docker.internal"
+    assert service.resolve_service_host("10.0.0.2") == "10.0.0.2"
+
+    monkeypatch.setenv(pytest_databases.CONTAINER_HOST_OVERRIDE_ENV, "   ")
+    assert service.resolve_service_host() == "127.0.0.1"
+
+
+def test_session_id_cli_and_ini_precedence(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``--session-id`` CLI overrides ``session_id`` ini, which overrides ``PYTEST_DATABASES_NAMESPACE``."""
+    monkeypatch.setenv("PYTEST_DATABASES_NAMESPACE", "env_ns")
+    pytester.makeini("""
+    [pytest]
+    session_id = ini_ns
+    """)
+    pytester.makepyfile("""
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from pytest_databases import ContainerService, derive_session_owner_id
+
+    def test_owner_id(request, tmp_path: Path) -> None:
+        svc = ContainerService(client=MagicMock(), tmp_path=tmp_path, session=request.session)
+        expected_ns = request.config.getoption("expected_ns")
+        assert svc.owner_id == derive_session_owner_id(request.session.config.rootpath, namespace=expected_ns)
+    """)
+    pytester.makeconftest("""
+    def pytest_addoption(parser):
+        parser.addoption("--expected-ns", action="store", default="")
+    """)
+    ini_result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--expected-ns=ini_ns")
+    ini_result.assert_outcomes(passed=1)
+
+    cli_result = pytester.runpytest(
+        "-p",
+        "no:sugar",
+        "-p",
+        "pytest_databases",
+        "--session-id=cli_ns",
+        "--expected-ns=cli_ns",
+    )
+    cli_result.assert_outcomes(passed=1)
+
+
+def test_standalone_container_service_cross_process_lock(tmp_path: Path) -> None:
+    """Verify two standalone ``ContainerService`` instances sharing ``temp_dir`` serialize startup across processes."""
+    lock_dir = tmp_path / "standalone_locks"
+    lock_dir.mkdir()
+    lock_file = lock_dir / "standalone_svc.lock"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, time, filelock; "
+                "lock = filelock.FileLock(sys.argv[1]); "
+                "lock.acquire(); "
+                "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
+                "time.sleep(0.6); "
+                "lock.release()"
+            ),
+            str(lock_file),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "LOCKED"
+        mock_client = MagicMock()
+        mock_client.containers.list.return_value = []
+        started_container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "55432"}]})
+        mock_client.containers.run.return_value = started_container
+        service = ContainerService(client=mock_client, tmp_path=lock_dir, session=None)
+        started_at: list[float] = []
+
+        t0 = time.monotonic()
+        container, reused = service._start_or_reuse_container(
+            "postgres:19",
+            None,
+            "standalone_svc",
+            container_port=5432,
+            host_port=None,
+            extra_ports=None,
+            env=None,
+            ulimits=None,
+            mem_limit=None,
+            platform=None,
+            extra_run_kwargs={},
+        )
+        elapsed = time.monotonic() - t0
+        started_at.append(elapsed)
+        assert container is started_container
+        assert reused is False
+        assert started_at[0] >= 0.4
+    finally:
+        child.wait(timeout=10)
+        assert child.returncode == 0

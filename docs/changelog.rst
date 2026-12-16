@@ -28,10 +28,19 @@ Added
 * PostgreSQL 19 family fixtures (``postgres_19_service``, ``pgvector_19_service``, and ``paradedb_19_service``).
   Default images moved to PostgreSQL 19 for PostgreSQL, pgvector, and ParadeDB; AlloyDB Omni remains at 18
   (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_).
+* Clientless SeaweedFS (``pytest_databases.docker.seaweedfs``) and Garage (``pytest_databases.docker.garage``)
+  S3-compatible object storage providers, including ``SeaweedFSService`` / ``seaweedfs_service``
+  (``chrislusf/seaweedfs:latest``) and ``GarageService`` / ``garage_service`` (``dxflrs/garage:v2.6.0``)
+  (`gh-106 <https://github.com/litestar-org/pytest-databases/issues/106>`_).
+* ``PYTEST_DATABASES_HOST`` (``CONTAINER_HOST_OVERRIDE_ENV``) for Docker-in-Docker container host resolution, plus
+  ``--session-id`` CLI and ``session_id`` ini session namespace isolation options
+  (`gh-86 <https://github.com/litestar-org/pytest-databases/issues/86>`_,
+  `gh-161 <https://github.com/litestar-org/pytest-databases/issues/161>`_).
 * Flavor-specific PostgreSQL isolation and template overrides (``xdist_pgvector_isolation_level``,
   ``xdist_paradedb_isolation_level``, ``xdist_alloydb_omni_isolation_level``, ``xdist_postgres_logical_isolation_level``,
-  plus matching ``*_template_name``, ``*_template_setup``, ``*_template_lock_dir``, ``*_template_fingerprint_sources``,
-  and ``*_template_options`` fixtures). Also added container tuning fixtures for Docker and embedded PostgreSQL
+  plus matching ``*_template_*``, ``*_command``, and ``*_shm_size`` fixtures), ``postgres_init_sql``,
+  ``embedded_postgres_init_sql``, ``embedded_postgres_initdb_args``, and container tuning fixtures for Docker and
+  embedded PostgreSQL
   (`#231 <https://github.com/litestar-org/pytest-databases/pull/231>`_,
   `gh-215 <https://github.com/litestar-org/pytest-databases/issues/215>`_).
 * ``mysql_2610_service`` (``mysql:26.10``) and ``mariadb_131_service`` (``mariadb:13.1``) versioned fixtures.
@@ -77,8 +86,8 @@ Changed
   ``pytest_databases.helpers``. Unified archive validation in ``pytest_databases.types`` with no public API changes
   (`#227 <https://github.com/litestar-org/pytest-databases/pull/227>`_).
 * Updated CI with a compatibility canary, section-aware ``pyproject.toml`` and ``uv.lock`` diffs, a standalone
-  ``embedded_postgres`` lane, outer ``pytest-xdist`` workers, and scoped extras. Added the manual ``ci-full.yml``
-  workflow and updated dev dependencies and pre-commit hooks
+  ``embedded_postgres`` lane, outer ``pytest-xdist`` workers, ``mysql:8.4`` LTS coverage, and scoped extras. Added
+  the weekly scheduled and manual ``ci-full.yml`` workflow and updated dev dependencies and pre-commit hooks
   (`#226 <https://github.com/litestar-org/pytest-databases/pull/226>`_).
 
 Deprecated
@@ -98,8 +107,9 @@ Fixed
   (`#228 <https://github.com/litestar-org/pytest-databases/pull/228>`_,
   `gh-212 <https://github.com/litestar-org/pytest-databases/issues/212>`_).
 * Updated embedded PostgreSQL with UTF-8 locale fallback, file-locked ``_SharedCluster`` leases, cluster-scoped
-  template locks, and shared ``provide_postgres_any_service`` delegation. Added Docker ``exec_sql`` timeouts,
-  template teardown locks, TCP readiness prechecks, and AlloyDB Omni 17 and 18 ``alloydb_omni_command`` override wiring
+  template locks, and single-registration ``postgres_any_service`` delegation in ``pytest_databases._service``. Added
+  Docker ``exec_sql`` timeouts, template teardown locks, TCP readiness prechecks, and AlloyDB Omni 17 and 18
+  ``alloydb_omni_command`` override wiring
   (`#230 <https://github.com/litestar-org/pytest-databases/pull/230>`_,
   `gh-213 <https://github.com/litestar-org/pytest-databases/issues/213>`_,
   `gh-214 <https://github.com/litestar-org/pytest-databases/issues/214>`_).
@@ -107,10 +117,15 @@ Fixed
   Oracle user locks, process config, and ``init_sql`` markers
   (`#234 <https://github.com/litestar-org/pytest-databases/pull/234>`_,
   `gh-216 <https://github.com/litestar-org/pytest-databases/issues/216>`_).
-* Guarded Spanner shutdown logging against re-entrant stderr errors and isolated Azure Blob containers per xdist
-  worker. Added per-worker Snowflake database isolation with locked bootstrap, switched BigQuery default datasets to
-  ``test_dataset`` with ``0.5s`` polling, and kept xdist worker suffixes on Floci and RustFS env overrides
+* Guarded Spanner shutdown logging against re-entrant stderr errors, defaulted ``SPANNER_DISABLE_BUILTIN_METRICS``
+  early in ``pytest_configure``, and isolated Azurite default blob containers per xdist worker without baking
+  ``AZURITE_ACCOUNTS`` so ``--keep-containers`` scales across worker counts. Added per-worker Snowflake database
+  isolation with locked bootstrap, switched BigQuery default datasets to ``test_dataset`` with ``0.5s`` polling,
+  kept xdist worker suffixes on Floci and RustFS env overrides, migrated ``provide_pgbouncer_service`` to
+  ``ensure_network()``, and refetched vanishing Dolt handles across setup retries
   (`#233 <https://github.com/litestar-org/pytest-databases/pull/233>`_,
+  `gh-140 <https://github.com/litestar-org/pytest-databases/issues/140>`_,
+  `gh-194 <https://github.com/litestar-org/pytest-databases/issues/194>`_,
   `gh-218 <https://github.com/litestar-org/pytest-databases/issues/218>`_,
   `gh-219 <https://github.com/litestar-org/pytest-databases/issues/219>`_,
   `gh-220 <https://github.com/litestar-org/pytest-databases/issues/220>`_,

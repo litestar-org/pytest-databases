@@ -49,10 +49,12 @@ def test_live_manifest_validates_against_repository_inventory() -> None:
     manifest = load_manifest()
     validate_manifest(manifest, project_root=PROJECT_ROOT)
     assert manifest["supported_python_versions"] == ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    assert len(manifest["providers"]) == 38
-    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 76
+    assert len(manifest["providers"]) == 40
+    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 81
+    assert manifest["providers"]["garage"]["images"] == ["dxflrs/garage:v2.6.0"]
     assert manifest["providers"]["maildotnull"]["images"] == ["maildotnull/maildotnull:0.1.18"]
     assert manifest["providers"]["minio"]["images"] == ["cgr.dev/chainguard/minio:latest"]
+    assert manifest["providers"]["seaweedfs"]["images"] == ["chrislusf/seaweedfs:latest"]
     assert manifest["providers"]["spanner"]["images"] == ["gcr.io/cloud-spanner-emulator/emulator:latest"]
     assert manifest["providers"]["bigquery"]["images"] == ["ghcr.io/goccy/bigquery-emulator:0.8.1"]
     assert manifest["providers"]["duckdb"]["extras"] == ["duckdb"]
@@ -65,8 +67,8 @@ def test_live_manifest_validates_against_repository_inventory() -> None:
         "mariadb:13.0",
         "mariadb:13.1",
     ]
-    assert manifest["providers"]["pgbouncer"]["images"] == []
-    assert manifest["providers"]["pgbouncer"]["image_required"] is False
+    assert manifest["providers"]["pgbouncer"]["images"] == ["edoburu/pgbouncer:v1.26.1-p1", "postgres:19"]
+    assert manifest["providers"]["pgbouncer"]["image_required"] is True
 
 
 def test_validate_manifest_rejects_invalid_schema_and_unsafe_paths() -> None:

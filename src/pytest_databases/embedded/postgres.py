@@ -64,6 +64,8 @@ __all__ = (
     "embedded_postgres_bin_dir",
     "embedded_postgres_conf",
     "embedded_postgres_database",
+    "embedded_postgres_init_sql",
+    "embedded_postgres_initdb_args",
     "embedded_postgres_locale",
     "embedded_postgres_port",
     "embedded_postgres_service",
@@ -74,7 +76,6 @@ __all__ = (
     "embedded_postgres_template_setup",
     "embedded_postgres_user",
     "init_cluster",
-    "postgres_any_service",
     "provide_default_embedded_postgres_session",
     "provide_embedded_postgres_service",
     "provide_postgres_any_service",
@@ -236,6 +237,7 @@ class _SharedCluster:
         startup_timeout: float = DEFAULT_EMBEDDED_POSTGRES_STARTUP_TIMEOUT,
         locale: str | None = None,
         postgresql_conf: Mapping[str, str] | None = None,
+        initdb_args: Sequence[str] | None = None,
     ) -> None:
         self._shared_dir = shared_dir
         self._worker_id = worker_id
@@ -245,6 +247,7 @@ class _SharedCluster:
         self._startup_timeout = _validate_startup_timeout(startup_timeout)
         self._locale = locale
         self._postgresql_conf = postgresql_conf
+        self._initdb_args = initdb_args
         self._lock_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.lock"
         self._state_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.json"
         self._lease_file: Path | None = None
@@ -310,6 +313,7 @@ class _SharedCluster:
             user=self._user,
             locale=self._locale,
             postgresql_conf=self._postgresql_conf,
+            initdb_args=self._initdb_args,
         )
         process, port = start_cluster(
             self._binaries,
@@ -512,20 +516,28 @@ def init_cluster(
     user: str = "postgres",
     locale: str | None = None,
     postgresql_conf: Mapping[str, str] | None = None,
+    initdb_args: Sequence[str] | None = None,
 ) -> None:
     """Run ``initdb`` with trust authentication, explicit UTF-8 locale fallback, and ``postgresql.conf`` tuning.
 
     An existing cluster (``PG_VERSION`` present) is left alone. When ``locale`` is omitted, ``initdb`` tries
     ``C.UTF-8``, then ``en_US.UTF-8``, then ``--no-locale`` on locale-related failures. Explicit ``locale`` values
-    are passed verbatim without fallback. ``postgresql_conf`` entries are merged on top of
-    :data:`DEFAULT_EMBEDDED_POSTGRES_CONF` and appended to ``postgresql.conf``.
+    are passed verbatim without fallback. Extra ``initdb_args`` are appended to the ``initdb`` command.
+    ``postgresql_conf`` entries are merged on top of :data:`DEFAULT_EMBEDDED_POSTGRES_CONF` and appended to
+    ``postgresql.conf``.
 
     Raises:
+        TypeError: If ``initdb_args`` is a single ``str`` or ``bytes`` value.
         ValueError: If ``locale`` is empty/whitespace-only or ``postgresql_conf`` has invalid keys or newline values.
         RuntimeError: If ``initdb`` fails.
     """
     if (data_dir / "PG_VERSION").exists():
         return
+
+    if isinstance(initdb_args, (str, bytes)):
+        msg = "initdb_args must be a sequence of CLI argument strings, not a single str or bytes."
+        raise TypeError(msg)
+    extra_initdb_args = [str(arg) for arg in initdb_args] if initdb_args is not None else []
 
     candidates: tuple[str | None, ...]
     if locale is not None:
@@ -553,6 +565,7 @@ def init_cluster(
                 "--no-sync",
                 "--encoding=UTF8",
                 locale_flag,
+                *extra_initdb_args,
             ],
             capture_output=True,
             check=False,
@@ -685,6 +698,7 @@ def provide_embedded_postgres_service(
     init_sql: str | Path | Sequence[str | Path] | None = None,
     locale: str | None = None,
     postgresql_conf: Mapping[str, str] | None = None,
+    initdb_args: Sequence[str] | None = None,
 ) -> Generator[EmbeddedPostgresService, None, None]:
     """Start a private embedded PostgreSQL cluster for the duration of the context.
 
@@ -702,6 +716,7 @@ def provide_embedded_postgres_service(
         init_sql: Optional SQL statement, ``.sql`` path, or sequence executed directly against ``database``.
         locale: Optional explicit ``initdb`` locale.
         postgresql_conf: Optional ``postgresql.conf`` GUC overrides merged onto :data:`DEFAULT_EMBEDDED_POSTGRES_CONF`.
+        initdb_args: Optional extra CLI flags appended to ``initdb``.
 
     Yields:
         The running service.
@@ -715,7 +730,14 @@ def provide_embedded_postgres_service(
         temporary_dir = Path(tempfile.mkdtemp(prefix="pytest_databases_pg_"))
         target_dir = temporary_dir
     try:
-        init_cluster(resolved, target_dir, user=user, locale=locale, postgresql_conf=postgresql_conf)
+        init_cluster(
+            resolved,
+            target_dir,
+            user=user,
+            locale=locale,
+            postgresql_conf=postgresql_conf,
+            initdb_args=initdb_args,
+        )
         process, allocated_port = start_cluster(
             resolved, target_dir, host=host, port=port, user=user, startup_timeout=resolved_timeout
         )
@@ -744,6 +766,21 @@ def provide_embedded_postgres_service(
             shutil.rmtree(temporary_dir, ignore_errors=True)
 
 
+def _resolve_session_override(
+    request: pytest.FixtureRequest,
+    candidates: tuple[str, ...],
+    default: Any = None,
+) -> Any:
+    """Resolve the highest-priority registered fixture in ``candidates``, preferring user overrides."""
+    for name in candidates:
+        if has_external_fixture_override(request, name):
+            return request.getfixturevalue(name)
+    matched = first_registered_fixture(request, candidates)
+    if matched is not None:
+        return request.getfixturevalue(matched)
+    return default() if callable(default) else default
+
+
 @contextmanager
 def provide_default_embedded_postgres_session(
     request: pytest.FixtureRequest,
@@ -760,61 +797,27 @@ def provide_default_embedded_postgres_session(
 
     matched = first_registered_fixture(request, ("embedded_postgres_bin_dir",))
     binaries = resolve_postgres_binaries(request.getfixturevalue(matched) if matched is not None else None)
-    if has_external_fixture_override(request, "embedded_postgres_user"):
-        user: str = request.getfixturevalue("embedded_postgres_user")
-    elif has_external_fixture_override(request, "postgres_user"):
-        user = request.getfixturevalue("postgres_user")
-    else:
-        matched = first_registered_fixture(request, ("embedded_postgres_user", "postgres_user"))
-        user = request.getfixturevalue(matched) if matched is not None else "postgres"
-    if has_external_fixture_override(request, "embedded_postgres_database"):
-        database: str = request.getfixturevalue("embedded_postgres_database")
-    elif has_external_fixture_override(request, "postgres_database"):
-        database = request.getfixturevalue("postgres_database")
-    else:
-        matched = first_registered_fixture(request, ("embedded_postgres_database", "postgres_database"))
-        database = request.getfixturevalue(matched) if matched is not None else "pytest_databases"
-    matched = first_registered_fixture(request, ("embedded_postgres_port",))
-    port: int = request.getfixturevalue(matched) if matched is not None else 0
-    if has_external_fixture_override(request, "xdist_embedded_postgres_isolation_level"):
-        isolation: PostgresXdistIsolationLevel = request.getfixturevalue("xdist_embedded_postgres_isolation_level")
-    elif has_external_fixture_override(request, "xdist_postgres_isolation_level"):
-        isolation = request.getfixturevalue("xdist_postgres_isolation_level")
-    else:
-        matched = first_registered_fixture(
-            request,
-            ("xdist_embedded_postgres_isolation_level", "xdist_postgres_isolation_level"),
-        )
-        isolation = request.getfixturevalue(matched) if matched is not None else "template"
-    if has_external_fixture_override(request, "embedded_postgres_startup_timeout"):
-        startup_timeout: float = request.getfixturevalue("embedded_postgres_startup_timeout")
-    else:
-        matched = first_registered_fixture(request, ("embedded_postgres_startup_timeout",))
-        startup_timeout = (
-            request.getfixturevalue(matched) if matched is not None else _default_embedded_startup_timeout()
-        )
-    if has_external_fixture_override(request, "embedded_postgres_conf"):
-        postgresql_conf: Mapping[str, str] | None = request.getfixturevalue("embedded_postgres_conf")
-    elif has_external_fixture_override(request, "postgres_gucs"):
-        postgresql_conf = request.getfixturevalue("postgres_gucs")
-    else:
-        matched = first_registered_fixture(request, ("embedded_postgres_conf", "postgres_gucs"))
-        postgresql_conf = request.getfixturevalue(matched) if matched is not None else None
-    if has_external_fixture_override(request, "embedded_postgres_locale"):
-        locale: str | None = request.getfixturevalue("embedded_postgres_locale")
-    else:
-        matched = first_registered_fixture(request, ("embedded_postgres_locale",))
-        locale = request.getfixturevalue(matched) if matched is not None else _default_embedded_locale()
+    matched_port = first_registered_fixture(request, ("embedded_postgres_port",))
+    port: int = request.getfixturevalue(matched_port) if matched_port is not None else 0
     raw_name, template_setup, fingerprint_sources, lock_dir = resolve_postgres_template_fields(
         request,
         prefer_embedded=True,
+    )
+    isolation: PostgresXdistIsolationLevel = _resolve_session_override(
+        request,
+        ("xdist_embedded_postgres_isolation_level", "xdist_postgres_isolation_level"),
+        "template",
     )
     worker_id = get_xdist_worker_id()
     with _yield_session_embedded_service(
         tmp_path_factory,
         binaries=binaries,
-        user=user,
-        database=database,
+        user=_resolve_session_override(request, ("embedded_postgres_user", "postgres_user"), "postgres"),
+        database=_resolve_session_override(
+            request,
+            ("embedded_postgres_database", "postgres_database"),
+            "pytest_databases",
+        ),
         port=port,
         isolation=isolation,
         template_name=raw_name or DEFAULT_TEMPLATE_NAME,
@@ -824,9 +827,15 @@ def provide_default_embedded_postgres_session(
         private_data_dir=(
             tmp_path_factory.mktemp("embedded_postgres") if (worker_id is None or isolation == "server") else None
         ),
-        startup_timeout=startup_timeout,
-        locale=locale,
-        postgresql_conf=postgresql_conf,
+        startup_timeout=_resolve_session_override(
+            request,
+            ("embedded_postgres_startup_timeout",),
+            _default_embedded_startup_timeout,
+        ),
+        locale=_resolve_session_override(request, ("embedded_postgres_locale",), _default_embedded_locale),
+        postgresql_conf=_resolve_session_override(request, ("embedded_postgres_conf", "postgres_gucs")),
+        init_sql=_resolve_session_override(request, ("embedded_postgres_init_sql", "postgres_init_sql")),
+        initdb_args=_resolve_session_override(request, ("embedded_postgres_initdb_args",)),
     ) as service:
         yield service
 
@@ -906,6 +915,18 @@ def embedded_postgres_locale() -> str | None:
 
 
 @pytest.fixture(scope="session")
+def embedded_postgres_init_sql() -> str | Path | Sequence[str | Path] | None:
+    """Return optional SQL statements or ``.sql`` paths run against the provisioned database."""
+    return None
+
+
+@pytest.fixture(scope="session")
+def embedded_postgres_initdb_args() -> Sequence[str] | None:
+    """Return optional extra CLI flags passed to ``initdb`` when initializing a cluster."""
+    return None
+
+
+@pytest.fixture(scope="session")
 def embedded_postgres_service(
     tmp_path_factory: pytest.TempPathFactory,
     embedded_postgres_user: str,
@@ -924,6 +945,8 @@ def embedded_postgres_service(
     embedded_postgres_startup_timeout: float,
     embedded_postgres_conf: Mapping[str, str] | None,
     embedded_postgres_locale: str | None,
+    embedded_postgres_init_sql: str | Path | Sequence[str | Path] | None,
+    embedded_postgres_initdb_args: Sequence[str] | None,
 ) -> Generator[EmbeddedPostgresService, None, None]:
     """Provide an embedded PostgreSQL service.
 
@@ -949,6 +972,8 @@ def embedded_postgres_service(
         startup_timeout=embedded_postgres_startup_timeout,
         locale=embedded_postgres_locale,
         postgresql_conf=embedded_postgres_conf,
+        init_sql=embedded_postgres_init_sql,
+        initdb_args=embedded_postgres_initdb_args,
     ) as service:
         yield service
 
@@ -970,20 +995,6 @@ def provide_postgres_any_service(
         return
     docker_pg_module = importlib.import_module("pytest_databases.docker.postgres")
     with docker_pg_module.provide_default_postgres_session(request) as service:
-        yield service
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_any_service(
-    request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Generator[PostgresServiceProtocol, None, None]:
-    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
-
-    Yields:
-        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
-    """
-    with provide_postgres_any_service(request, tmp_path_factory) as service:
         yield service
 
 
@@ -1017,6 +1028,8 @@ def _yield_session_embedded_service(
     startup_timeout: float = DEFAULT_EMBEDDED_POSTGRES_STARTUP_TIMEOUT,
     locale: str | None = None,
     postgresql_conf: Mapping[str, str] | None = None,
+    init_sql: str | Path | Sequence[str | Path] | None = None,
+    initdb_args: Sequence[str] | None = None,
 ) -> Generator[EmbeddedPostgresService, None, None]:
     """Yield a private or xdist-shared embedded cluster pointed at the prepared worker database."""
     resolved_timeout = _validate_startup_timeout(startup_timeout)
@@ -1033,6 +1046,7 @@ def _yield_session_embedded_service(
             timeout=resolved_timeout,
             locale=locale,
             postgresql_conf=postgresql_conf,
+            initdb_args=initdb_args,
         ) as admin:
             yield _prepare_database(
                 admin,
@@ -1042,6 +1056,7 @@ def _yield_session_embedded_service(
                 template_setup=template_setup,
                 fingerprint_sources=fingerprint_sources,
                 lock_dir=lock_dir,
+                init_sql=init_sql,
             )
         return
     shared_dir = tmp_path_factory.getbasetemp().parent
@@ -1055,6 +1070,7 @@ def _yield_session_embedded_service(
         startup_timeout=resolved_timeout,
         locale=locale,
         postgresql_conf=postgresql_conf,
+        initdb_args=initdb_args,
     ) as admin:
         try:
             yield _prepare_database(
@@ -1065,6 +1081,7 @@ def _yield_session_embedded_service(
                 template_setup=template_setup,
                 fingerprint_sources=fingerprint_sources,
                 lock_dir=effective_lock_dir,
+                init_sql=init_sql,
             )
         finally:
             if isolation in {"template", "database"}:

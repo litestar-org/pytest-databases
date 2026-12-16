@@ -37,6 +37,8 @@ def _mock_dolt_docker(exec_side_effect: list[object]) -> tuple[MagicMock, MagicM
     mock_docker = MagicMock()
     mock_container = MagicMock()
     mock_container.exec_run.side_effect = exec_side_effect
+    mock_docker.container_name.side_effect = lambda svc_name: f"pytest_databases_{svc_name}_test"
+    mock_docker.client.containers.get.return_value = mock_container
     mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
         host="127.0.0.1",
         port=33306,
@@ -59,15 +61,26 @@ def test_dolt_setup_passes_platform_and_retries_conflicts(monkeypatch: pytest.Mo
     assert mock_container.exec_run.call_count == 2
 
 
-def test_dolt_setup_fails_fast_when_container_disappears(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify a container removed after startup raises immediately instead of retrying a dead handle."""
+def test_dolt_setup_retries_not_found_and_refetches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify transient ``NotFound`` / ``404`` refetches the container by name and raises ``RuntimeError`` after 5 misses."""
     monkeypatch.setattr("pytest_databases.docker.dolt.time.sleep", lambda _seconds: None)
-    mock_docker, mock_container = _mock_dolt_docker([NotFound("gone")])
+    mock_docker, stale_container = _mock_dolt_docker([NotFound("stale")])
+    fresh_container = MagicMock()
+    fresh_container.exec_run.return_value = MagicMock(exit_code=0, output=b"")
+    mock_docker.client.containers.get.return_value = fresh_container
 
-    with pytest.raises(RuntimeError, match="disappeared after startup"):
-        _start_dolt(mock_docker)
+    _start_dolt(mock_docker)
 
-    assert mock_container.exec_run.call_count == 1
+    mock_docker.client.containers.get.assert_called_once_with("pytest_databases_dolt_test")
+    assert stale_container.exec_run.call_count == 1
+    assert fresh_container.exec_run.call_count == 1
+
+    dead_docker, dead_container = _mock_dolt_docker([NotFound("gone")])
+    dead_docker.client.containers.get.side_effect = NotFound("gone")
+    with pytest.raises(RuntimeError, match="Dolt setup SQL failed after 5 attempts"):
+        _start_dolt(dead_docker)
+    assert dead_container.exec_run.call_count == 1
+    assert dead_docker.client.containers.get.call_count == 4
 
 
 @pytest.mark.parametrize(
@@ -183,6 +196,7 @@ def test_provide_dolt_service_xdist_and_retry_exhaustion(
     mock_docker = MagicMock()
     mock_container = MagicMock()
     mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_docker.client.containers.get.return_value = mock_container
     svc_container = ServiceContainer(host="127.0.0.1", port=33306, container=mock_container)
     mock_docker.run.return_value.__enter__.return_value = svc_container
 

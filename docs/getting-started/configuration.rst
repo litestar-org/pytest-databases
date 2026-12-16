@@ -18,6 +18,8 @@ Containers run on Docker or Podman. In ``auto`` mode, Docker is preferred when b
 * ``PYTEST_DATABASES_CONTAINER_RUNTIME_ENDPOINT``, ``DOCKER_HOST``, or ``CONTAINER_HOST`` (checked in that order):
   explicit daemon endpoint, such as ``unix:///run/user/1000/podman/podman.sock``. ``CONTAINER_HOST`` marks the endpoint
   as Podman.
+* ``PYTEST_DATABASES_HOST``: reachable hostname or IP override returned when resolving container ports (useful in
+  Docker-in-Docker setups connecting via ``unix://`` sockets to a sibling service host).
 
 Without an explicit endpoint, ``pytest-databases`` checks the current Docker context, the default Docker socket, Podman
 connection files, and the rootless and rootful Podman sockets.
@@ -66,8 +68,8 @@ Each active session holds an OS file lease under its owner ID. If two ``pytest``
 checkout at once, shared containers stay up until the last session exits. When a process crashes or gets ``SIGKILL``,
 the kernel releases its lease and the next run cleans up.
 
-* ``PYTEST_DATABASES_NAMESPACE``: suffix appended to the owner ID. Set it to run two sessions from the same checkout
-  without sharing containers.
+* ``--session-id`` / ``session_id`` (ini) / ``PYTEST_DATABASES_NAMESPACE``: suffix appended to the owner ID (checked in
+  that order). Set it to run multiple sessions from the same checkout without sharing containers.
 * ``--keep-containers`` or ``PYTEST_DATABASES_KEEP_CONTAINERS`` (``1``, ``true``, ``yes``, ``on``, ...): leave
   containers running after the session. The next session with the same owner ID reuses them.
 

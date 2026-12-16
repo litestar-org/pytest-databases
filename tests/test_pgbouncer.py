@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from docker.errors import APIError
 
 from pytest_databases.docker import pgbouncer as pgbouncer_mod
 from pytest_databases.docker.pgbouncer import (
@@ -119,9 +120,8 @@ def test_pgbouncer_service_connection_properties() -> None:
 
 
 def test_provide_pgbouncer_service_unit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify ``provide_pgbouncer_service`` wires upstream internal IP, env, readiness check, and validation."""
+    """Verify ``provide_pgbouncer_service`` wires session network DNS alias, env, readiness check, and validation."""
     upstream_container = MagicMock()
-    upstream_container.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.2"}}}}
     upstream = PostgresService(
         container=upstream_container,
         host="127.0.0.1",
@@ -137,6 +137,11 @@ def test_provide_pgbouncer_service_unit(monkeypatch: pytest.MonkeyPatch) -> None
     run_ctx.__enter__.return_value = fake_service
     run_ctx.__exit__.return_value = False
     docker_service = MagicMock()
+    docker_service.ensure_network.return_value = "pytest_databases_pgbouncer-statement_abc"
+    docker_service.client.networks.get.return_value.connect.side_effect = APIError(
+        "already connected",
+        response=MagicMock(status_code=403),
+    )
     docker_service.run.return_value = run_ctx
 
     probed: list[tuple[str, int]] = []
@@ -165,12 +170,18 @@ def test_provide_pgbouncer_service_unit(monkeypatch: pytest.MonkeyPatch) -> None
         assert check(fake_service) is True
 
     assert probed == [("127.0.0.1", 26432)]
+    docker_service.ensure_network.assert_called_once_with("pgbouncer-statement")
+    docker_service.client.networks.get.return_value.connect.assert_called_once_with(
+        upstream_container,
+        aliases=["pgbouncer-upstream-statement"],
+    )
     run_kwargs = docker_service.run.call_args.kwargs
     assert run_kwargs["image"] == DEFAULT_PGBOUNCER_IMAGE
     assert run_kwargs["container_port"] == 5432
     assert run_kwargs["name"] == "pgbouncer-statement"
     assert run_kwargs["host_port"] == 26432
-    assert run_kwargs["env"]["DB_HOST"] == "172.17.0.2"
+    assert run_kwargs["network"] == "pytest_databases_pgbouncer-statement_abc"
+    assert run_kwargs["env"]["DB_HOST"] == "pgbouncer-upstream-statement"
     assert run_kwargs["env"]["DB_PORT"] == "5432"
     assert run_kwargs["env"]["POOL_MODE"] == "statement"
     assert run_kwargs["env"]["MAX_CLIENT_CONN"] == "128"
@@ -180,6 +191,60 @@ def test_provide_pgbouncer_service_unit(monkeypatch: pytest.MonkeyPatch) -> None
         provide_pgbouncer_service(docker_service, upstream, pool_mode="invalid"),
     ):
         pass
+
+
+def test_provide_pgbouncer_service_internal_ip_fallback() -> None:
+    """Verify ``provide_pgbouncer_service`` falls back to ``internal_ip`` when ``ensure_network`` is unavailable."""
+    upstream_container = MagicMock()
+    upstream_container.attrs = {"NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.2"}}}}
+    upstream = PostgresService(
+        container=upstream_container,
+        host="127.0.0.1",
+        port=15432,
+        database="appdb",
+        user="pguser",
+        password="pgpassword",
+    )
+    fake_service = SimpleNamespace(container=MagicMock(), host="127.0.0.1", port=26432)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    stub_docker = SimpleNamespace(run=MagicMock(return_value=run_ctx))
+
+    with provide_pgbouncer_service(stub_docker, upstream, pool_mode="transaction"):  # type: ignore[arg-type]
+        pass
+
+    run_kwargs = stub_docker.run.call_args.kwargs
+    assert run_kwargs["network"] is None
+    assert run_kwargs["env"]["DB_HOST"] == "172.17.0.2"
+
+
+def test_service_fixture(pytester: pytest.Pytester) -> None:
+    """Verify ``pgbouncer_service`` fronts ``postgres_service`` and answers queries over TCP."""
+    pytester.makepyfile("""
+    from pytest_databases.docker.pgbouncer import PgBouncerService, is_pgbouncer_ready
+    from pytest_databases.embedded._pgwire import run_simple_query
+
+    pytest_plugins = [
+        "pytest_databases.docker.postgres",
+        "pytest_databases.docker.pgbouncer",
+    ]
+
+    def test_pgbouncer_live(pgbouncer_service: PgBouncerService) -> None:
+        assert is_pgbouncer_ready(pgbouncer_service.host, pgbouncer_service.port, timeout=2.0) is True
+        exit_code, output = run_simple_query(
+            pgbouncer_service.host,
+            pgbouncer_service.port,
+            user=pgbouncer_service.user,
+            password=pgbouncer_service.password,
+            database=pgbouncer_service.database,
+            sql="SELECT 1",
+        )
+        assert exit_code == 0
+        assert output == b"1"
+    """)
+    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
+    result.assert_outcomes(passed=1)
 
 
 def test_pgbouncer_fixture_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:

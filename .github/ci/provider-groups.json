@@ -56,6 +56,7 @@
     "tests/test_elasticsearch.py::test_plugin_imports_without_elasticsearch_clients",
     "tests/test_embedded_duckdb.py::test_plugin_imports_without_duckdb",
     "tests/test_floci.py::test_plugin_imports_without_cloud_sdks",
+    "tests/test_garage.py::test_plugin_imports_without_s3_clients",
     "tests/test_gizmosql.py::test_plugin_imports_without_adbc_driver_flightsql",
     "tests/test_hardcharger.py::test_plugin_imports_without_adbc_driver_hardcharger",
     "tests/test_localstack.py::test_plugin_imports_without_aws_clients",
@@ -75,6 +76,7 @@
     "tests/test_redis.py::test_plugin_imports_without_redis",
     "tests/test_redpanda.py::test_plugin_imports_without_kafka_clients",
     "tests/test_rustfs.py::test_plugin_imports_without_rustfs",
+    "tests/test_seaweedfs.py::test_plugin_imports_without_s3_clients",
     "tests/test_snowflake.py::test_plugin_imports_without_snowflake_clients",
     "tests/test_spanner.py::test_plugin_imports_without_google_cloud_spanner",
     "tests/test_sqlanywhere.py::test_plugin_imports_without_sqlanydb",
@@ -191,6 +193,12 @@
       ],
       "docs_globs": ["docs/supported-databases/floci.rst"]
     },
+    "garage": {
+      "source_globs": ["src/pytest_databases/docker/garage.py"],
+      "test_paths": ["tests/test_garage.py"],
+      "images": ["dxflrs/garage:v2.6.0"],
+      "docs_globs": ["docs/supported-databases/garage.rst"]
+    },
     "gizmosql": {
       "source_globs": ["src/pytest_databases/docker/gizmosql.py"],
       "test_paths": ["tests/test_gizmosql.py"],
@@ -263,6 +271,7 @@
         "mysql:5.6",
         "mysql:5.7",
         "mysql:8",
+        "mysql:8.4",
         "mysql:9.7",
         "mysql:26.10"
       ],
@@ -282,8 +291,8 @@
     "pgbouncer": {
       "source_globs": ["src/pytest_databases/docker/pgbouncer.py"],
       "test_paths": ["tests/test_pgbouncer.py"],
-      "images": [],
-      "image_required": false,
+      "images": ["edoburu/pgbouncer:v1.26.1-p1", "postgres:19"],
+      "image_required": true,
       "docs_globs": ["docs/supported-databases/pgbouncer.rst"]
     },
     "postgres": {
@@ -355,6 +364,12 @@
       "test_paths": ["tests/test_rustfs.py"],
       "images": ["rustfs/rustfs:latest"],
       "docs_globs": ["docs/supported-databases/rustfs.rst"]
+    },
+    "seaweedfs": {
+      "source_globs": ["src/pytest_databases/docker/seaweedfs.py"],
+      "test_paths": ["tests/test_seaweedfs.py"],
+      "images": ["chrislusf/seaweedfs:latest"],
+      "docs_globs": ["docs/supported-databases/seaweedfs.rst"]
     },
     "snowflake": {
       "source_globs": ["src/pytest_databases/docker/snowflake.py"],
