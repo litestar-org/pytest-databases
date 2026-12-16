@@ -43,6 +43,7 @@ Available Fixtures
 
 * ``cockroachdb_image``: The Docker image to use for CockroachDB.
 * ``cockroachdb_service``: A fixture that provides a :class:`~pytest_databases.docker.cockroachdb.CockroachDBService` instance.
+* ``cockroachdb_startup_timeout``: Maximum seconds to wait for container readiness (default ``60`` via ``DEFAULT_COCKROACHDB_STARTUP_TIMEOUT``, env ``COCKROACHDB_STARTUP_TIMEOUT``).
 
 Service API
 -----------

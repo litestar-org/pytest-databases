@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import filelock
 import pytest
+from docker.errors import DockerException
 
 from pytest_databases._service import ContainerService
 from pytest_databases.docker import db2
@@ -121,7 +122,8 @@ def test_db2_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
 
     isolation_level = unwrap_fixture(db2.xdist_db2_isolation_level)()
     assert isolation_level == "database"
-    assert unwrap_fixture(db2.db2_image)() == DEFAULT_DB2_IMAGE
+    assert DEFAULT_DB2_IMAGE == "icr.io/db2_community/db2:12.1.6.0"
+    assert unwrap_fixture(db2.db2_image)() == "icr.io/db2_community/db2:12.1.6.0"
     assert unwrap_fixture(db2.db2_dbname)(isolation_level) == "pytestdb"
     assert unwrap_fixture(db2.db2_username)() == "db2inst1"
     assert unwrap_fixture(db2.db2_password)() == "pytest_db2_pwd"
@@ -872,6 +874,155 @@ def test_db2_check_allows_transient_57019_during_startup(
     container_service = MagicMock()
     container_service.temp_dir = tmp_path
     container_service.run.side_effect = _fake_run
+    with db2.provide_db2_service(
+        container_service=container_service,
+        db2_image=DEFAULT_DB2_IMAGE,
+        db2_dbname="pytestdb",
+        db2_username="db2inst1",
+        db2_password="pw",
+        db2_startup_timeout=300,
+        xdist_db2_isolation_level="database",
+        activate_database=False,
+    ):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("worker_num", "isolation_level", "db2_dbname", "expected_name", "expected_initial_db", "expect_worker_create"),
+    [
+        (0, "database", "ptdb_0", "db2", "ptdb_0", False),
+        (1, "database", "ptdb_1", "db2", "ptdb_0", True),
+        (None, "database", "pytestdb", "db2", "pytestdb", False),
+        (2, "server", "customdb", "db2_2", "customdb", False),
+    ],
+    ids=[
+        "xdist_gw0_database_mode_seeds_ptdb_0",
+        "xdist_gw1_database_mode_probes_ptdb_0_creates_ptdb_1",
+        "single_process_uses_db2_dbname",
+        "xdist_server_mode_uses_db2_dbname",
+    ],
+)
+def test_db2_xdist_database_mode_seeds_ptdb_0_directly(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    worker_num: int | None,
+    isolation_level: XdistIsolationLevel,
+    db2_dbname: str,
+    expected_name: str,
+    expected_initial_db: str,
+    expect_worker_create: bool,
+) -> None:
+    """Verify xdist database mode seeds DBNAME=ptdb_0 directly while preserving single-process and server modes."""
+    monkeypatch.setattr(db2, "get_xdist_worker_num", lambda: worker_num)
+    monkeypatch.setattr(db2, "tcp_port_open", lambda *_args, **_kwargs: True)
+
+    executed_scripts: list[str] = []
+    mock_container = MagicMock()
+    mock_container.id = "db2xdistcid01"
+
+    def _exec_run(cmd: list[str]) -> MagicMock:
+        executed_scripts.append(cmd[4])
+        return MagicMock(exit_code=0, output=b"1\n")
+
+    mock_container.exec_run.side_effect = _exec_run
+    captured_kwargs: dict[str, object] = {}
+
+    @contextmanager
+    def _fake_run(**kwargs: object) -> Generator[ServiceContainer, None, None]:
+        captured_kwargs.update(kwargs)
+        svc = ServiceContainer(container=mock_container, host="127.0.0.1", port=50000)
+        check_fn = kwargs["check"]
+        assert callable(check_fn)
+        assert check_fn(svc) is True
+        yield svc
+
+    container_service = MagicMock()
+    container_service.temp_dir = tmp_path
+    container_service.run.side_effect = _fake_run
+
+    with db2.provide_db2_service(
+        container_service=container_service,
+        db2_image=DEFAULT_DB2_IMAGE,
+        db2_dbname=db2_dbname,
+        db2_username="db2inst1",
+        db2_password="pw",
+        db2_startup_timeout=300,
+        xdist_db2_isolation_level=isolation_level,
+        activate_database=False,
+    ) as svc:
+        assert svc.db_name == db2_dbname
+
+    captured_env = captured_kwargs["env"]
+    assert isinstance(captured_env, dict)
+    assert captured_env["DBNAME"] == expected_initial_db
+    assert captured_kwargs["name"] == expected_name
+    assert any(
+        f"db2 connect to {shlex.quote(expected_initial_db)}" in script and "SELECT 1 FROM SYSIBM.SYSDUMMY1" in script
+        for script in executed_scripts
+    )
+    create_scripts = [script for script in executed_scripts if "db2 create database" in script]
+    if expect_worker_create:
+        assert len(create_scripts) == 1
+        assert f"db2 create database {shlex.quote(db2_dbname)}" in create_scripts[0]
+    else:
+        assert create_scripts == []
+
+
+@pytest.mark.parametrize(
+    ("log_exception", "clp_output", "expected_exception"),
+    [
+        (DockerException("daemon unavailable"), b"SQL1042C  An unexpected system error occurred.\n", RuntimeError),
+        (OSError("broken pipe"), b"SQL1042C  An unexpected system error occurred.\n", RuntimeError),
+        (
+            DockerException("daemon unavailable"),
+            b"SQL1032N  No start database manager command was issued. SQLSTATE=57019\n",
+            None,
+        ),
+        (OSError("broken pipe"), b"SQL1032N  No start database manager command was issued. SQLSTATE=57019\n", None),
+        (TypeError("unexpected bug"), b"SQL1042C  An unexpected system error occurred.\n", TypeError),
+    ],
+    ids=[
+        "docker_exception_suppressed_on_fatal_clp",
+        "os_error_suppressed_on_fatal_clp",
+        "docker_exception_suppressed_on_transient_57019",
+        "os_error_suppressed_on_transient_57019",
+        "type_error_not_suppressed",
+    ],
+)
+def test_db2_fatal_log_check_suppresses_docker_and_os_errors_only(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    log_exception: Exception,
+    clp_output: bytes,
+    expected_exception: type[Exception] | None,
+) -> None:
+    """Verify container.logs suppresses only DockerException and OSError while fatal CLP markers still raise."""
+    monkeypatch.setattr(db2, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(db2, "tcp_port_open", lambda *_args, **_kwargs: True)
+
+    mock_container = MagicMock()
+    mock_container.id = "db2logcid01"
+    mock_container.logs.side_effect = log_exception
+    mock_container.exec_run.return_value = MagicMock(exit_code=4, output=clp_output)
+
+    @contextmanager
+    def _fake_run(**kwargs: object) -> Generator[ServiceContainer, None, None]:
+        check_fn = kwargs["check"]
+        assert callable(check_fn)
+        svc = ServiceContainer(container=mock_container, host="127.0.0.1", port=50000)
+        if expected_exception is None:
+            assert check_fn(svc) is False
+        else:
+            with pytest.raises(expected_exception) as exc_info:
+                check_fn(svc)
+            if expected_exception is RuntimeError:
+                assert "SQL1042C" in str(exc_info.value)
+        yield svc
+
+    container_service = MagicMock()
+    container_service.temp_dir = tmp_path
+    container_service.run.side_effect = _fake_run
+
     with db2.provide_db2_service(
         container_service=container_service,
         db2_image=DEFAULT_DB2_IMAGE,

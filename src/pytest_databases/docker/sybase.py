@@ -8,13 +8,13 @@ import os
 import posixpath
 import re
 import shlex
-import tempfile
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from docker.errors import DockerException
 
 from pytest_databases.helpers import (
     TRUE_VALUES,
@@ -112,6 +112,7 @@ class SybaseService(ServiceContainer):
     user: str
     password: str
     database: str
+    _lock_dir: Path | str | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @property
     def connection_config(self) -> dict[str, str | int | bool]:
@@ -161,6 +162,7 @@ class SybaseService(ServiceContainer):
             db_name,
             user=self.user,
             password=self.password,
+            lock_dir=self._lock_dir,
         )
 
     def write_freetds_conf(
@@ -305,6 +307,7 @@ def create_worker_database(
     user: str = SYBASE_USER,
     password: str = SYBASE_PASSWORD,
     size: str = SYBASE_WORKER_DATABASE_SIZE,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Create a database and its own device inside the Sybase ASE container if they do not already exist.
 
@@ -317,6 +320,7 @@ def create_worker_database(
         user: Login username.
         password: User password.
         size: Size of the device and the database, for example ``48M``.
+        lock_dir: Optional directory for cross-worker database creation lock files.
 
     Raises:
         RuntimeError: If the device or database cannot be created.
@@ -326,7 +330,7 @@ def create_worker_database(
     with container_file_lock(
         container,
         "pytest-databases-sybase-{container_id_short}.lock",
-        lock_dir=tempfile.gettempdir(),
+        lock_dir=lock_dir,
     ):
         exit_code, output = exec_isql(
             container,
@@ -369,6 +373,7 @@ def configure_sybase_monitoring(
     user: str = SYBASE_USER,
     password: str = SYBASE_PASSWORD,
     grant_to: str | None = None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Enable SAP ASE Monitoring and Diagnostic Adapter (``mon*`` MDA tables) via ``sp_configure``.
 
@@ -381,6 +386,7 @@ def configure_sybase_monitoring(
         user: Administrative login executing ``sp_configure`` (defaults to ``"sa"``).
         password: Password for ``user``.
         grant_to: Optional non-``sa`` login to grant ``mon_role``.
+        lock_dir: Optional directory for cross-worker lock and completion marker files.
 
     Raises:
         ValueError: If ``grant_to`` is not a valid Sybase identifier.
@@ -407,7 +413,7 @@ def configure_sybase_monitoring(
             msg = f"Failed to enable Sybase MDA monitoring (exit {code}): {detail}"
             raise RuntimeError(msg)
 
-    run_container_init_once(container, "sybase:mda", mda_digest, _enable_mda)
+    run_container_init_once(container, "sybase:mda", mda_digest, _enable_mda, lock_dir=lock_dir)
 
     if grant_to is not None and grant_to.lower() != "sa":
         valid_login = validate_sybase_database_name(grant_to)
@@ -425,6 +431,7 @@ def configure_sybase_monitoring(
             f"sybase:mon_role:{valid_login.lower()}",
             simple_string_hash(grant_sql),
             _grant_role,
+            lock_dir=lock_dir,
         )
 
 
@@ -505,6 +512,7 @@ def provide_sybase_service(
             password=sybase_password,
             enable_monitoring=enable_monitoring,
             init_sql=init_sql,
+            lock_dir=container_service.temp_dir,
         )
         yield SybaseService(
             container=service.container,
@@ -513,6 +521,7 @@ def provide_sybase_service(
             user=sybase_user,
             password=sybase_password,
             database=initial_db,
+            _lock_dir=container_service.temp_dir,
         )
 
 
@@ -630,12 +639,13 @@ def _finalize_sybase_database(
     password: str,
     enable_monitoring: bool,
     init_sql: str | Path | Sequence[str | Path] | None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Create worker database when needed, enable MDA monitoring if requested, and run ``init_sql``."""
     if initial_db != SYBASE_DATABASE:
-        create_worker_database(container, initial_db, user=user, password=password)
+        create_worker_database(container, initial_db, user=user, password=password, lock_dir=lock_dir)
     if enable_monitoring:
-        configure_sybase_monitoring(container, user=user, password=password, grant_to=user)
+        configure_sybase_monitoring(container, user=user, password=password, grant_to=user, lock_dir=lock_dir)
     run_container_init_scripts(
         container,
         f"sybase:{initial_db}",
@@ -643,6 +653,7 @@ def _finalize_sybase_database(
         lambda statement: exec_isql(container, statement, database=initial_db, user=user, password=password),
         error_prefix=f"Sybase init_sql failed on database {initial_db!r}",
         separator="\ngo\n",
+        lock_dir=lock_dir,
     )
 
 
@@ -694,18 +705,18 @@ def _sybase_startup_timeout_error(exc: ValueError, container: Container | None, 
         stage: Last readiness check stage reached (``port``, ``log``, or ``isql``).
 
     Returns:
-        A ``ValueError`` with diagnostic details appended.
+        An exception of ``type(exc)`` with diagnostic details appended.
     """
     if container is None:
         return exc
     details = [str(exc), f"Last Sybase readiness stage: {stage}"]
-    with suppress(Exception):
+    with suppress(DockerException, OSError):
         container_logs = exec_output_to_bytes(container.logs(tail=40)).decode("utf-8", errors="replace").strip()
         if container_logs:
             details.append(f"Container logs (tail 40):\n{container_logs}")
-    with suppress(Exception):
+    with suppress(DockerException, OSError):
         diag = container.exec_run(["sh", "-c", f"ps -ef; tail -n 60 {_SYBASE_ERROR_LOG} 2>/dev/null || true"])
         diag_text = exec_output_to_bytes(diag.output).decode("utf-8", errors="replace").strip()
         if diag_text:
             details.append(f"Container diagnostics:\n{diag_text}")
-    return ValueError("\n".join(details))
+    return type(exc)("\n".join(details))

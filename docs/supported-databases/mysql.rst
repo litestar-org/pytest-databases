@@ -127,6 +127,7 @@ The following version-specific fixtures are also available:
 * ``mysql_84_service``: MySQL 8.4 LTS
 * ``mysql_96_service``: MySQL 9.6 Innovation
 * ``mysql_97_service``: MySQL 9.7 Innovation
+* ``mysql_2610_service``: MySQL 26.10 Innovation
 
 Service API
 -----------

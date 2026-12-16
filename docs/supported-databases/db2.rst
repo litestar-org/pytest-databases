@@ -2,7 +2,7 @@ IBM Db2
 =======
 
 Integration with `IBM Db2 Community Edition <https://www.ibm.com/products/db2-database>`_
-using the official ``icr.io/db2_community/db2:12.1.5.0`` container image. The
+using the official ``icr.io/db2_community/db2:12.1.6.0`` container image. The
 fixture is clientless and uses the in-container ``db2`` CLI for readiness
 probing and worker database provisioning without requiring ``ibm-db`` to be
 installed in the base environment.
@@ -20,7 +20,7 @@ open host-side connections.
 Docker Image & Runtime Capabilities
 -----------------------------------
 
-The default image is ``icr.io/db2_community/db2:12.1.5.0`` on container port
+The default image is ``icr.io/db2_community/db2:12.1.6.0`` on container port
 ``50000``. Db2 adjusts kernel IPC parameters and allocates large SysV IPC
 semaphores during startup, so ``db2_service`` starts the container with
 ``privileged=True`` (as in IBM's documented ``docker run``) and defaults
@@ -63,7 +63,11 @@ connections. Custom fixtures calling
 
    Db2 database names are restricted to a maximum of 8 characters. Both
    ``db2_dbname`` (default ``pytestdb``) and xdist worker database names
-   (``ptdb_0``, ``ptdb_1``, ...) enforce this 8-character limit.
+   (``ptdb_0``, ``ptdb_1``, ...) enforce this 8-character limit. Under
+   ``pytest-xdist`` ``"database"`` isolation, the shared container initializes
+   ``DBNAME=ptdb_0`` directly at startup so worker ``0`` connects without a
+   second ``CREATE DATABASE``, while additional workers (``gw1``, ``gw2``, ...)
+   create ``ptdb_<n>`` under the cross-worker lock.
 
 Usage Example
 -------------
@@ -84,7 +88,7 @@ Usage Example
 Available Fixtures
 ------------------
 
-* ``db2_image``: Container image (default: ``icr.io/db2_community/db2:12.1.5.0``, env ``DB2_IMAGE``).
+* ``db2_image``: Container image (default: ``icr.io/db2_community/db2:12.1.6.0``, env ``DB2_IMAGE``).
 * ``db2_dbname``: 8-character-compliant database name (default: ``pytestdb``, env ``DB2_DBNAME``).
 * ``db2_username``: Instance owner username (default: ``db2inst1``, env ``DB2_USER``).
 * ``db2_password``: Instance owner password (default: ``pytest_db2_pwd``, env ``DB2_PASSWORD``).
@@ -96,8 +100,11 @@ Available Fixtures
   (default: ``True``, env ``DB2_ACTIVATE_DATABASE``).
 * ``db2_ipc_mode``: Container IPC mode (default: ``"host"``, env ``DB2_IPC_MODE``; set ``DB2_IPC_MODE=""`` or override to ``None`` to disable).
 * ``db2_volumes``: Optional volume mount mapping or sequence forwarded to ``provide_db2_service`` (default: ``None``).
-* ``xdist_db2_isolation_level``: ``"database"`` (per-worker ``ptdb_<n>`` database)
-  or ``"server"`` (one transient ``db2_<n>`` container per xdist worker).
+* ``xdist_db2_isolation_level``: ``"database"`` (shared container initialized
+  with ``DBNAME=ptdb_0`` at startup so worker ``0`` connects directly without a
+  second ``CREATE DATABASE``, while workers ``gw1``, ``gw2``, ... create
+  ``ptdb_<n>`` under the cross-worker lock) or ``"server"`` (one transient
+  ``db2_<n>`` container per xdist worker).
 * ``db2_service``: :class:`~pytest_databases.docker.db2.Db2Service` instance.
 
 Service API

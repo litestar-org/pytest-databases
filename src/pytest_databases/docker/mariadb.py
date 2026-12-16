@@ -43,6 +43,7 @@ __all__ = (
     "mariadb_122_service",
     "mariadb_123_service",
     "mariadb_130_service",
+    "mariadb_131_service",
     "mariadb_database",
     "mariadb_image",
     "mariadb_password",
@@ -219,8 +220,10 @@ def provide_mariadb_service(
     )
 
     def check(_service: ServiceContainer) -> bool:
+        if not tcp_port_open(_service.host, _service.port):
+            return False
         code, _ = exec_mariadb(_service.container, "SELECT 1", user="root", password=effective_root_password)
-        return code == 0 and tcp_port_open(_service.host, _service.port)
+        return code == 0
 
     with docker_service.run(
         image=image,
@@ -406,6 +409,12 @@ mariadb_130_service = _make_mariadb_service_fixture(
     "mariadb:13.0",
     "mariadb-13.0",
     "Provide a running MariaDB 13.0 container service.",
+)
+mariadb_131_service = _make_mariadb_service_fixture(
+    "mariadb_131_service",
+    image="mariadb:13.1",
+    name="mariadb-13.1",
+    doc="Session-scoped MariaDB 13.1 Rolling service fixture.",
 )
 
 

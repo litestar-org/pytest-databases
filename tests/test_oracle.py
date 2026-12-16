@@ -7,6 +7,7 @@ import datetime as dt
 import importlib
 import io
 import tarfile
+import tempfile
 import zipfile
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -425,6 +426,70 @@ def test_parse_and_rewrite_tnsnames() -> None:
     assert rewritten_entries["myatp_high"]["port"] == "31522"
     assert rewritten_entries["myatp_tp"]["host"] == "127.0.0.1"
     assert rewritten_entries["myatp_tp"]["port"] == "31521"
+
+
+@pytest.mark.parametrize(
+    ("tns_template", "port", "tls_port", "expected_tcp_port", "expected_tls_port"),
+    [
+        (
+            (
+                "myatp_high = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)(PORT = 1522)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_high.adb.oraclecloud.com)))\n"
+                "myatp_tp = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCP)(PORT = 1521)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_tp.adb.oraclecloud.com)))\n"
+                "myatp_ords = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)(PORT = 8443)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_ords.adb.oraclecloud.com)))\n"
+            ),
+            1522,
+            31522,
+            "1522",
+            "31522",
+        ),
+        (
+            (
+                "myatp_high = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)(PORT = 1522)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_high.adb.oraclecloud.com)))\n"
+                "myatp_tp = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCP)(PORT = 1521)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_tp.adb.oraclecloud.com)))\n"
+                "myatp_ords = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)(PORT = 8443)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_ords.adb.oraclecloud.com)))\n"
+            ),
+            31521,
+            1521,
+            "31521",
+            "1521",
+        ),
+        (
+            (
+                "myatp_high = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)(PORT = 1522)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_high.adb.oraclecloud.com)))\n"
+                "myatp_tp = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCP)(PORT = 1521)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_tp.adb.oraclecloud.com)))\n"
+                "myatp_ords = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)(PORT = 8443)(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_ords.adb.oraclecloud.com)))\n"
+            ),
+            1522,
+            None,
+            "1522",
+            "1522",
+        ),
+        (
+            (
+                "myatp_high = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)( port = 1522 )(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_high.adb.oraclecloud.com)))\n"
+                "myatp_tp = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCP)( port = 1521 )(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_tp.adb.oraclecloud.com)))\n"
+                "myatp_ords = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCPS)( port = 8443 )(HOST = adb-free.local))(CONNECT_DATA = (SERVICE_NAME = myatp_ords.adb.oraclecloud.com)))\n"
+            ),
+            1522,
+            31522,
+            "1522",
+            "31522",
+        ),
+    ],
+)
+def test_rewrite_tnsnames_single_pass_port_swap(
+    tns_template: str,
+    port: int,
+    tls_port: int | None,
+    expected_tcp_port: str,
+    expected_tls_port: str,
+) -> None:
+    """Verify rewrite_tnsnames swaps 1521 and 1522 in one pass without double-substitution or altering other ports."""
+    rewritten = rewrite_tnsnames(tns_template, host="127.0.0.1", port=port, tls_port=tls_port)
+    entries = parse_tnsnames(rewritten)
+    assert entries["myatp_tp"]["port"] == expected_tcp_port
+    assert entries["myatp_high"]["port"] == expected_tls_port
+    assert entries["myatp_ords"]["port"] == "8443"
 
 
 def test_extract_adb_wallet_unpacks_and_rewrites_tnsnames_and_sqlnet(tmp_path: Path) -> None:
@@ -1393,7 +1458,7 @@ def test_exec_oracle_sql_and_service_options(
 ) -> None:
     """Verify exec_oracle_sql TNS + CDB$ROOT modes, OracleService.exec_sql, and resource/init_sql options."""
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(oracle.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     mock_container = MagicMock()
     mock_container.id = "oracid9876543210"
@@ -1758,6 +1823,87 @@ def test_oracle_adb_mtls_alias_resolution(
     assert service.mtls_alias == expected_alias
 
 
+def test_oracle_adb_mtls_connection_config(tmp_path: Path) -> None:
+    """Verify OracleADBService.mtls_connection_config returns resolved wallet connection kwargs."""
+    wallet_dir = tmp_path / "wallet"
+    wallet_dir.mkdir()
+    (wallet_dir / "tnsnames.ora").write_text(SAMPLE_TNSNAMES, encoding="utf-8")
+
+    service = OracleADBService(
+        container=MagicMock(),
+        host="127.0.0.1",
+        port=41521,
+        tls_port=41522,
+        ords_port=48443,
+        mongo_port=47017,
+        wallet_dir=wallet_dir,
+        user="app",
+        password=DEFAULT_ORACLE_ADB_PASSWORD,
+        system_password=DEFAULT_ORACLE_ADB_PASSWORD,
+        service_name="myatp_high.adb.oraclecloud.com",
+        wallet_password="WalletPass123",
+        workload_type="ATP",
+        service_names=ORACLE_ADB_ATP_SERVICES,
+    )
+    resolved_wallet = str(wallet_dir.resolve())
+    assert service.mtls_connection_config == {
+        "user": "app",
+        "password": DEFAULT_ORACLE_ADB_PASSWORD,
+        "dsn": "myatp_high",
+        "config_dir": resolved_wallet,
+        "wallet_location": resolved_wallet,
+        "wallet_password": "WalletPass123",
+    }
+
+
+@pytest.mark.parametrize(
+    ("wallet_mode", "expected_match"),
+    [
+        ("none", "wallet directory is not available"),
+        ("missing", "wallet directory is not available"),
+        ("tcp_only", "No TCPS mTLS alias found"),
+    ],
+)
+def test_oracle_adb_mtls_connection_config_errors(
+    tmp_path: Path,
+    wallet_mode: str,
+    expected_match: str,
+) -> None:
+    """Verify OracleADBService.mtls_connection_config raises RuntimeError when wallet or TCPS alias is missing."""
+    wallet_dir: Path | None
+    if wallet_mode == "none":
+        wallet_dir = None
+    elif wallet_mode == "missing":
+        wallet_dir = tmp_path / "nonexistent_wallet"
+    else:
+        wallet_dir = tmp_path / "tcp_only_wallet"
+        wallet_dir.mkdir()
+        (wallet_dir / "tnsnames.ora").write_text(
+            "myatp_tp = (DESCRIPTION = (ADDRESS = (PROTOCOL = TCP)(PORT = 1521)(HOST = adb-free.local))"
+            "(CONNECT_DATA = (SERVICE_NAME = myatp_tp.adb.oraclecloud.com)))\n",
+            encoding="utf-8",
+        )
+
+    service = OracleADBService(
+        container=MagicMock(),
+        host="127.0.0.1",
+        port=41521,
+        tls_port=41522,
+        ords_port=48443,
+        mongo_port=47017,
+        wallet_dir=wallet_dir,
+        user="app",
+        password=DEFAULT_ORACLE_ADB_PASSWORD,
+        system_password=DEFAULT_ORACLE_ADB_PASSWORD,
+        service_name="myatp_high.adb.oraclecloud.com",
+        wallet_password="WalletPass123",
+        workload_type="ATP",
+        service_names=ORACLE_ADB_ATP_SERVICES,
+    )
+    with pytest.raises(RuntimeError, match=expected_match):
+        _ = service.mtls_connection_config
+
+
 @pytest.mark.parametrize("include_sso", [True, False])
 def test_oracle_adb_build_wallet_zip_preserves_existing_p12_and_sso_option(
     tmp_path: Path,
@@ -2106,7 +2252,7 @@ def test_oracle_processes_fixture_and_configure(monkeypatch: pytest.MonkeyPatch,
         unwrap_fixture(oracle.oracle_processes)()
 
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(oracle.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     container = MagicMock()
     container.id = "oracontainer_proc_1"
     container.exec_run.return_value = MagicMock(exit_code=0, output=b"")
@@ -2118,3 +2264,93 @@ def test_oracle_processes_fixture_and_configure(monkeypatch: pytest.MonkeyPatch,
     assert "ALTER SYSTEM SET processes=500 SCOPE=SPFILE;" in cmd
     assert "SHUTDOWN IMMEDIATE;" in cmd
     assert "STARTUP;" in cmd
+
+
+def test_oracle_propagates_session_lock_dir(tmp_path: Path) -> None:
+    """Verify provide_oracle_service and provide_oracle_adb_service write locks and markers to docker_service.temp_dir."""
+    oracle_lock_dir = tmp_path / "oracle_locks"
+    oracle_lock_dir.mkdir()
+    mock_docker = MagicMock()
+    mock_docker.temp_dir = oracle_lock_dir
+    mock_container = MagicMock()
+    mock_container.id = "oracid_lock_123456"
+    mock_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_service = ServiceContainer(container=mock_container, host="127.0.0.1", port=21521)
+    mock_docker.run.return_value.__enter__.return_value = mock_service
+
+    with (
+        patch("pytest_databases.docker.oracle.get_xdist_worker_num", return_value=None),
+        patch("pytest_databases.docker.oracle.tcp_port_open", return_value=True),
+        provide_oracle_service(
+            docker_service=mock_docker,
+            image="gvenzl/oracle-free:23-slim-faststart",
+            name="oracle26ai",
+            service_name="FREEPDB1",
+            user="app",
+            password="secret",
+            system_password="sys-secret",
+            processes=500,
+            init_sql="SELECT 1 FROM dual;",
+        ),
+    ):
+        check_fn = mock_docker.run.call_args.kwargs["check"]
+        assert check_fn(mock_service) is True
+
+    oracle_files = {p.name for p in oracle_lock_dir.iterdir()}
+    assert any(
+        name.startswith("pytest-databases-oracle-user-oracid_lock_") and name.endswith(".lock") for name in oracle_files
+    )
+    assert (
+        len([name for name in oracle_files if name.startswith("pytest-databases-init-") and name.endswith(".done")])
+        == 2
+    )
+    assert (
+        len([name for name in oracle_files if name.startswith("pytest-databases-init-") and name.endswith(".lock")])
+        == 2
+    )
+
+    adb_lock_dir = tmp_path / "adb_locks"
+    adb_lock_dir.mkdir()
+    mock_adb_docker = MagicMock()
+    mock_adb_docker.temp_dir = adb_lock_dir
+    mock_adb_container = MagicMock()
+    mock_adb_container.id = "adbcid_lock_123456"
+    mock_adb_container.ports = {
+        "1521/tcp": [{"HostPort": "41521"}],
+        "1522/tcp": [{"HostPort": "41522"}],
+        "8443/tcp": [{"HostPort": "48443"}],
+        "27017/tcp": [{"HostPort": "47017"}],
+    }
+    mock_adb_container.exec_run.return_value = MagicMock(exit_code=0, output=b"1\n")
+    mock_adb_service = ServiceContainer(container=mock_adb_container, host="127.0.0.1", port=41521)
+    mock_adb_docker.run.return_value.__enter__.return_value = mock_adb_service
+
+    with (
+        patch("pytest_databases.docker.oracle.get_xdist_worker_num", return_value=None),
+        patch("pytest_databases.docker.oracle.tcp_port_open", return_value=True),
+        provide_oracle_adb_service(
+            docker_service=mock_adb_docker,
+            image=DEFAULT_ORACLE_ADB_IMAGE,
+            name="oracle_adb",
+            workload_type="ATP",
+            hostname="adb-free.local",
+            user="app",
+            password=DEFAULT_ORACLE_ADB_PASSWORD,
+            system_password=DEFAULT_ORACLE_ADB_PASSWORD,
+            wallet_password=DEFAULT_ORACLE_ADB_PASSWORD,
+            init_sql="SELECT 1 FROM dual;",
+        ),
+    ):
+        adb_check_fn = mock_adb_docker.run.call_args.kwargs["check"]
+        assert adb_check_fn(mock_adb_service) is True
+
+    adb_files = {p.name for p in adb_lock_dir.iterdir()}
+    assert any(
+        name.startswith("pytest-databases-oracle-user-adbcid_lock_") and name.endswith(".lock") for name in adb_files
+    )
+    assert (
+        len([name for name in adb_files if name.startswith("pytest-databases-init-") and name.endswith(".done")]) == 1
+    )
+    assert (
+        len([name for name in adb_files if name.startswith("pytest-databases-init-") and name.endswith(".lock")]) == 1
+    )

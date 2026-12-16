@@ -13,7 +13,13 @@ from urllib.parse import quote, urlencode
 import pytest
 from docker.errors import APIError
 
-from pytest_databases.helpers import build_service_url, exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
+from pytest_databases.helpers import (
+    build_service_url,
+    env_positive_int,
+    exec_output_to_bytes,
+    get_xdist_worker_num,
+    tcp_port_open,
+)
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -27,11 +33,13 @@ if TYPE_CHECKING:
 __all__ = (
     "COCKROACHDB_DATABASE",
     "COCKROACHDB_USER",
+    "DEFAULT_COCKROACHDB_STARTUP_TIMEOUT",
     "CockroachDBService",
     "cockroachdb_connection",
     "cockroachdb_driver_opts",
     "cockroachdb_image",
     "cockroachdb_service",
+    "cockroachdb_startup_timeout",
     "exec_cockroach_sql",
     "provide_cockroachdb_service",
     "xdist_cockroachdb_isolation_level",
@@ -39,6 +47,7 @@ __all__ = (
 
 COCKROACHDB_USER = "root"
 COCKROACHDB_DATABASE = "pytest_databases"
+DEFAULT_COCKROACHDB_STARTUP_TIMEOUT = 60
 
 
 @dataclasses.dataclass
@@ -143,12 +152,20 @@ def provide_cockroachdb_service(
     isolation_level: XdistIsolationLevel,
     driver_opts: dict[str, str],
     image: str,
+    *,
+    timeout: int = DEFAULT_COCKROACHDB_STARTUP_TIMEOUT,
 ) -> Generator[CockroachDBService, None, None]:
     """Start and manage a CockroachDB container service.
 
     Yields:
         Active CockroachDBService instance.
+
+    Raises:
+        ValueError: If ``timeout`` is not a positive integer.
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        msg = f"timeout must be a positive integer, got {timeout!r}."
+        raise ValueError(msg)
 
     def check(_service: ServiceContainer) -> bool:
         if not tcp_port_open(_service.host, _service.port):
@@ -172,6 +189,7 @@ def provide_cockroachdb_service(
         check=check,
         name=container_name,
         command="start-single-node --insecure",
+        timeout=timeout,
         transient=isolation_level == "server",
     ) as service:
         _prepare_database(service.container, db_name)
@@ -204,11 +222,18 @@ def cockroachdb_image() -> str:
 
 
 @pytest.fixture(scope="session")
+def cockroachdb_startup_timeout() -> int:
+    """Return the CockroachDB container startup readiness timeout in seconds."""
+    return env_positive_int("COCKROACHDB_STARTUP_TIMEOUT", DEFAULT_COCKROACHDB_STARTUP_TIMEOUT)
+
+
+@pytest.fixture(scope="session")
 def cockroachdb_service(
     docker_service: DockerService,
     xdist_cockroachdb_isolation_level: XdistIsolationLevel,
     cockroachdb_driver_opts: dict[str, str],
     cockroachdb_image: str,
+    cockroachdb_startup_timeout: int,
 ) -> Generator[CockroachDBService, None, None]:
     """Provide a running CockroachDB container service.
 
@@ -220,6 +245,7 @@ def cockroachdb_service(
         isolation_level=xdist_cockroachdb_isolation_level,
         driver_opts=cockroachdb_driver_opts,
         image=cockroachdb_image,
+        timeout=cockroachdb_startup_timeout,
     ) as service:
         yield service
 

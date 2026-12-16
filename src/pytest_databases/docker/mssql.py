@@ -7,6 +7,7 @@ import dataclasses
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -69,6 +70,9 @@ SQLCMD_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 _GO_BATCH_RE = re.compile(r"^\s*GO(?:\s+\d+)?\s*(?:--.*)?$", re.IGNORECASE | re.MULTILINE)
 _STAGED_SCRIPT_DIR = "/var/opt/mssql"
+_SQLCMD_CACHE_MAX_ENTRIES = 256
+_SQLCMD_CACHE_LOCK = threading.Lock()
+_SQLCMD_CACHE: dict[str, tuple[str, tuple[str, ...]]] = {}
 
 
 @dataclasses.dataclass
@@ -337,12 +341,14 @@ def provide_mssql_service(
     sa_password = str(env["MSSQL_SA_PASSWORD"]) if env and "MSSQL_SA_PASSWORD" in env else mssql_password
 
     def check(_service: ServiceContainer) -> bool:
+        if not tcp_port_open(_service.host, _service.port):
+            return False
         exit_code, output = exec_sqlcmd(
             _service.container,
             "SET NOCOUNT ON; SELECT 1 AS is_available",
             password=sa_password,
         )
-        return exit_code == 0 and output.strip() == b"1" and tcp_port_open(_service.host, _service.port)
+        return exit_code == 0 and output.strip() == b"1"
 
     container_env: dict[str, str] = {
         "MSSQL_SA_PASSWORD": mssql_password,
@@ -366,8 +372,21 @@ def provide_mssql_service(
         mem_limit=mem_limit,
         shm_size=shm_size,
     ) as service:
-        _prepare_database(service.container, db_name, mssql_user, mssql_password, sa_password=sa_password)
-        _apply_mssql_init_sql(service.container, db_name=db_name, sa_password=sa_password, init_sql=init_sql)
+        _prepare_database(
+            service.container,
+            db_name,
+            mssql_user,
+            mssql_password,
+            sa_password=sa_password,
+            lock_dir=docker_service.temp_dir,
+        )
+        _apply_mssql_init_sql(
+            service.container,
+            db_name=db_name,
+            sa_password=sa_password,
+            init_sql=init_sql,
+            lock_dir=docker_service.temp_dir,
+        )
 
         yield MSSQLService(
             host=service.host,
@@ -568,9 +587,16 @@ def _run_sqlcmd_candidates(
     auth_args = ("-P", "") if password == "" else ()
     env = {"SQLCMDPASSWORD": password} if password != "" else None
     timeout_args = ("-t", str(query_timeout)) if query_timeout is not None else ()
+    cached = _get_cached_sqlcmd(container)
+    candidates: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (cached, *(candidate for candidate in SQLCMD_CANDIDATES if candidate != cached))
+        if cached is not None
+        else SQLCMD_CANDIDATES
+    )
     last_code = -1
     last_out = b""
-    for binary, extra_flags in SQLCMD_CANDIDATES:
+    for candidate in candidates:
+        binary, extra_flags = candidate
         cmd = [
             binary,
             *extra_flags,
@@ -597,16 +623,17 @@ def _run_sqlcmd_candidates(
         code = result.exit_code if result.exit_code is not None else -1
         out = exec_output_to_bytes(result.output)
         if code == 0:
+            _set_cached_sqlcmd(container, candidate)
             return code, out
         last_code = code
         last_out = out
         lower_out = out.lower()
-        if (
-            code not in {126, 127}
-            and b"executable file not found" not in lower_out
-            and b"no such file" not in lower_out
-        ):
+        missing_binary = code in {126, 127} or b"executable file not found" in lower_out or b"no such file" in lower_out
+        if not missing_binary:
+            _set_cached_sqlcmd(container, candidate)
             return code, out
+        if candidate == cached:
+            _evict_cached_sqlcmd(container)
     return last_code, last_out
 
 
@@ -676,6 +703,7 @@ def _prepare_database(
     password: str,
     *,
     sa_password: str | None = None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Ensure the SQL Server database and user exist and the database is ONLINE.
 
@@ -699,6 +727,7 @@ def _prepare_database(
     with container_file_lock(
         container,
         "pytest-databases-mssql-{container_id_short}.lock",
+        lock_dir=lock_dir,
         timeout=120,
     ):
         for attempt in range(15):
@@ -724,6 +753,7 @@ def _apply_mssql_init_sql(
     db_name: str,
     sa_password: str,
     init_sql: str | Path | Sequence[str | Path] | None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Execute ``init_sql`` scripts once per ``(container, db_name)`` as ``sa``."""
     run_container_init_scripts(
@@ -739,4 +769,44 @@ def _apply_mssql_init_sql(
         ),
         error_prefix=f"SQL Server init_sql failed on database {db_name!r}",
         separator="\nGO\n",
+        lock_dir=lock_dir,
     )
+
+
+def _container_cache_key(container: Container) -> str | None:
+    """Return stripped container ID when available as a non-empty string."""
+    container_id = getattr(container, "id", None)
+    if isinstance(container_id, str):
+        stripped = container_id.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _get_cached_sqlcmd(container: Container) -> tuple[str, tuple[str, ...]] | None:
+    """Return the cached ``sqlcmd`` candidate tuple for ``container``, if any."""
+    key = _container_cache_key(container)
+    if key is None:
+        return None
+    with _SQLCMD_CACHE_LOCK:
+        return _SQLCMD_CACHE.get(key)
+
+
+def _set_cached_sqlcmd(container: Container, candidate: tuple[str, tuple[str, ...]]) -> None:
+    """Cache the discovered ``sqlcmd`` candidate tuple for ``container``."""
+    key = _container_cache_key(container)
+    if key is None:
+        return
+    with _SQLCMD_CACHE_LOCK:
+        if key not in _SQLCMD_CACHE and len(_SQLCMD_CACHE) >= _SQLCMD_CACHE_MAX_ENTRIES:
+            _SQLCMD_CACHE.pop(next(iter(_SQLCMD_CACHE)))
+        _SQLCMD_CACHE[key] = candidate
+
+
+def _evict_cached_sqlcmd(container: Container) -> None:
+    """Remove any cached ``sqlcmd`` candidate entry for ``container``."""
+    key = _container_cache_key(container)
+    if key is None:
+        return
+    with _SQLCMD_CACHE_LOCK:
+        _SQLCMD_CACHE.pop(key, None)

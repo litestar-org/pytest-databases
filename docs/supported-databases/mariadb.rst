@@ -59,6 +59,7 @@ The following version-specific fixtures are also available:
 * ``mariadb_122_service``: MariaDB 12.2 Rolling
 * ``mariadb_123_service``: MariaDB 12.3 Rolling
 * ``mariadb_130_service``: MariaDB 13.0 Rolling
+* ``mariadb_131_service``: MariaDB 13.1 Rolling
 
 Service API
 -----------

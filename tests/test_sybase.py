@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import configparser
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+from docker.errors import DockerException
 
 import pytest_databases.docker.sybase as sybase_mod
+from pytest_databases._service import ServiceReadinessTimeoutError
 from pytest_databases.docker.sybase import (
     DEFAULT_SYBASE_FREETDS_SECTION,
     DEFAULT_SYBASE_IMAGE,
@@ -20,6 +23,7 @@ from pytest_databases.docker.sybase import (
     SybaseService,
     _is_sybase_ready,
     _resolve_sybase_database,
+    _sybase_startup_timeout_error,
     configure_sybase_monitoring,
     create_worker_database,
     exec_isql,
@@ -452,7 +456,7 @@ def test_configure_sybase_monitoring_and_grant(
 ) -> None:
     """Verify configure_sybase_monitoring runs MDA sp_configure once per container and grants mon_role to non-sa."""
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(sybase_mod.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     scripts: list[str] = []
     fake_container = MagicMock()
@@ -486,7 +490,7 @@ def test_provide_sybase_service_monitoring_port_env_and_init_sql(
 ) -> None:
     """Verify provide_sybase_service wires enable_monitoring, host_port, env, init_sql, and exec_sql overrides."""
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(sybase_mod.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(sybase_mod, "tcp_port_open", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(sybase_mod, "get_xdist_worker_num", lambda: None)
 
@@ -541,7 +545,7 @@ def test_configure_sybase_monitoring_raises_on_isql_failure(
 ) -> None:
     """Verify configure_sybase_monitoring surfaces server errors instead of masking them."""
     monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr(sybase_mod.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     fake_container = MagicMock()
     fake_container.id = "sybaseerr123456"
     fake_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=ISQL_SERVER_ERROR)
@@ -689,3 +693,93 @@ def test_write_freetds_conf_preserves_sections_when_prior_conf_has_duplicate_key
     assert parser.has_section("MSSQL_PROD")
     assert parser["MSSQL_PROD"]["port"] == "1433"
     assert parser[alias]["tds version"] == "5.0"
+
+
+@pytest.mark.parametrize(
+    ("sybase_user", "as_str", "expected_done_count"),
+    [
+        ("sa", False, 2),
+        ("app_sa", True, 3),
+    ],
+)
+def test_sybase_propagates_session_lock_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sybase_user: str,
+    as_str: bool,
+    expected_done_count: int,
+) -> None:
+    """Verify Sybase helpers and SybaseService.create_worker_database place locks and markers in temp_dir."""
+    monkeypatch.setattr(sybase_mod, "get_xdist_worker_num", lambda: None)
+    monkeypatch.setattr(sybase_mod, "tcp_port_open", lambda *_args, **_kwargs: True)
+
+    session_dir = tmp_path / f"sybase_{sybase_user}"
+    fake_container = MagicMock()
+    fake_container.id = "sybaselock01"
+    fake_container.logs.return_value = b"=============== SYBASE INITIALIZED =========================="
+
+    def _exec(cmd: list[str]) -> SimpleNamespace:
+        script = cmd[2]
+        if "SELECT 4242" in script:
+            return SimpleNamespace(exit_code=0, output=ISQL_SELECT_OUTPUT)
+        if "master.dbo.sysdevices" in script:
+            return SimpleNamespace(exit_code=0, output=b"/opt/sybase/data/master.dat\n")
+        return SimpleNamespace(exit_code=0, output=b"ok\n")
+
+    fake_container.exec_run.side_effect = _exec
+    fake_service = SimpleNamespace(host="127.0.0.1", port=5000, container=fake_container)
+    run_ctx = MagicMock()
+    run_ctx.__enter__.return_value = fake_service
+    run_ctx.__exit__.return_value = False
+    container_service = MagicMock()
+    container_service.temp_dir = str(session_dir) if as_str else session_dir
+    container_service.run.return_value = run_ctx
+
+    with provide_sybase_service(
+        container_service=container_service,
+        sybase_image=DEFAULT_SYBASE_IMAGE,
+        sybase_user=sybase_user,
+        sybase_password=SYBASE_PASSWORD,
+        sybase_database="appdb",
+        sybase_startup_timeout=30,
+        xdist_sybase_isolation_level="database",
+        enable_monitoring=True,
+        init_sql="SELECT 1",
+    ) as svc:
+        worker_lock = session_dir / "pytest-databases-sybase-sybaselock01.lock"
+        done_markers = list(session_dir.glob("pytest-databases-init-*.done"))
+        assert worker_lock.exists()
+        assert len(done_markers) == expected_done_count
+
+        worker_lock.unlink()
+        svc.create_worker_database("extra_db")
+        assert worker_lock.exists()
+
+
+@pytest.mark.parametrize("exc_cls", [ServiceReadinessTimeoutError, ValueError])
+def test_sybase_timeout_diagnostics_preserves_type_and_suppresses_docker_os_errors(
+    exc_cls: type[ValueError],
+) -> None:
+    """Verify _sybase_startup_timeout_error preserves exception type and suppresses DockerException and OSError."""
+    fake_container = MagicMock()
+    fake_container.logs.side_effect = DockerException("no logs")
+    fake_container.exec_run.side_effect = OSError("dead")
+
+    err = _sybase_startup_timeout_error(exc_cls("timed out"), fake_container, "isql")
+    assert type(err) is exc_cls
+    assert isinstance(err, ValueError)
+    assert isinstance(err, TimeoutError) is (exc_cls is ServiceReadinessTimeoutError)
+    assert "timed out" in str(err)
+    assert "Last Sybase readiness stage: isql" in str(err)
+
+
+@pytest.mark.parametrize("failing_method", ["logs", "exec_run"])
+def test_sybase_timeout_diagnostics_propagates_unrelated_errors(failing_method: str) -> None:
+    """Verify _sybase_startup_timeout_error does not swallow non-Docker/non-OS exceptions."""
+    fake_container = MagicMock()
+    fake_container.logs.return_value = b""
+    fake_container.exec_run.return_value = SimpleNamespace(exit_code=0, output=b"")
+    getattr(fake_container, failing_method).side_effect = RuntimeError("unexpected failure")
+
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        _sybase_startup_timeout_error(ServiceReadinessTimeoutError("timed out"), fake_container, "isql")
