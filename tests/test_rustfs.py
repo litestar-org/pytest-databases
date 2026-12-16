@@ -67,40 +67,60 @@ def test_rustfs_default_bucket_name_isolates_xdist_workers(monkeypatch: pytest.M
     assert bucket_fn("server") == "pytest-databases-1"
 
 
-def test_rustfs_custom_bucket_env(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rustfs_custom_bucket_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify RUSTFS_DEFAULT_BUCKET_NAME environment variable overrides the default bucket."""
-    pytester.makepyfile("""
-import pytest
-
-pytest_plugins = [
-    "pytest_databases.docker.rustfs",
-]
-
-def test_rustfs_env_bucket_name(rustfs_default_bucket_name: str) -> None:
-    assert rustfs_default_bucket_name == "custom-env-bucket"
-""")
     monkeypatch.setenv("RUSTFS_DEFAULT_BUCKET_NAME", "custom-env-bucket")
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(rustfs_default_bucket_name)("database") == "custom-env-bucket"
 
 
-def test_rustfs_custom_bucket_fixture_override(pytester: pytest.Pytester) -> None:
-    """Verify overriding rustfs_default_bucket_name fixture takes precedence."""
+def test_rustfs_custom_bucket_fixture_override(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify overriding rustfs_default_bucket_name fixture takes precedence over RUSTFS_DEFAULT_BUCKET_NAME."""
+    monkeypatch.setenv("RUSTFS_DEFAULT_BUCKET_NAME", "env-bucket-ignored")
     pytester.makepyfile("""
+from contextlib import contextmanager
+from unittest.mock import MagicMock
+
 import pytest
 
-pytest_plugins = [
-    "pytest_databases.docker.rustfs",
-]
+from pytest_databases.docker.rustfs import RustfsService
+from pytest_databases.types import ServiceContainer
+
+pytest_plugins = ["pytest_databases.docker.rustfs"]
+
+created_buckets: list[str] = []
+
+
+@pytest.fixture(scope="session")
+def docker_service():
+    mock_ds = MagicMock()
+
+    @contextmanager
+    def _run(**kwargs):
+        yield ServiceContainer(host="127.0.0.1", port=39001, container=MagicMock())
+
+    mock_ds.run.side_effect = _run
+    return mock_ds
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _record_bucket_creation():
+    def _fake_ensure_bucket(self: RustfsService, bucket_name: str) -> None:
+        created_buckets.append(bucket_name)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(RustfsService, "ensure_bucket", _fake_ensure_bucket)
+        yield
+
 
 @pytest.fixture(scope="session")
 def rustfs_default_bucket_name():
     return "fixture-override-bucket"
 
-def test_rustfs_fixture_bucket_name(rustfs_default_bucket_name: str) -> None:
-    assert rustfs_default_bucket_name == "fixture-override-bucket"
+
+def test_rustfs_fixture_bucket_name(rustfs_service: RustfsService) -> None:
+    assert created_buckets == ["fixture-override-bucket"]
 """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
 
 
@@ -395,7 +415,7 @@ def rustfs_image():
 def test_override(rustfs_service, docker_service):
     assert docker_service.images == ["registry.example.com/custom/rustfs:1.2.3"]
 """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
 
 

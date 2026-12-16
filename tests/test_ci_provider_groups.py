@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from scripts.ci import pull_images, select_provider_tests
+from scripts.ci import check_required_jobs, pull_images, select_provider_tests
 from scripts.ci.check_required_jobs import evaluate_required_jobs
 from scripts.ci.pull_images import UnknownProviderError, pull_provider_images
 from scripts.ci.run_tests import build_compatibility_command, build_provider_command
@@ -20,7 +20,11 @@ from scripts.ci.select_provider_tests import (
     ManifestValidationError,
     changed_files_for_range,
     changed_manifest_provider_ids,
+    classify_dependency_file_diffs,
+    classify_pyproject_diff,
+    classify_uv_lock_diff,
     load_manifest,
+    main,
     parse_name_status,
     render_summary,
     select_providers,
@@ -45,9 +49,22 @@ def test_live_manifest_validates_against_repository_inventory() -> None:
     manifest = load_manifest()
     validate_manifest(manifest, project_root=PROJECT_ROOT)
     assert manifest["supported_python_versions"] == ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    assert len(manifest["providers"]) == 37
+    assert sum(len(provider["images"]) for provider in manifest["providers"].values()) == 70
     assert manifest["providers"]["minio"]["images"] == ["cgr.dev/chainguard/minio:latest"]
     assert manifest["providers"]["spanner"]["images"] == ["gcr.io/cloud-spanner-emulator/emulator:latest"]
     assert manifest["providers"]["bigquery"]["images"] == ["ghcr.io/goccy/bigquery-emulator:0.8.1"]
+    assert manifest["providers"]["duckdb"]["extras"] == ["duckdb"]
+    assert manifest["providers"]["embedded_postgres"]["extras"] == ["embedded-postgres"]
+    assert manifest["providers"]["mariadb"]["images"] == [
+        "mariadb:11.3",
+        "mariadb:11.4",
+        "mariadb:11.8",
+        "mariadb:12.3",
+        "mariadb:13.0",
+    ]
+    assert manifest["providers"]["pgbouncer"]["images"] == []
+    assert manifest["providers"]["pgbouncer"]["image_required"] is False
 
 
 def test_validate_manifest_rejects_invalid_schema_and_unsafe_paths() -> None:
@@ -86,9 +103,11 @@ def test_select_providers_single_provider_change() -> None:
                 "provider": "minio",
                 "python-version": "3.12",
                 "test_paths": ["tests/test_minio.py"],
+                "extras": [],
             }
         ]
     }
+    assert "workers" not in selection["provider_matrix"]["include"][0]
     assert selection["run_compatibility"] is True
     assert selection["run_docs"] is False
     assert selection["run_quality"] is True
@@ -249,20 +268,66 @@ def test_build_commands_and_evaluate_required_jobs() -> None:
     """Verify pytest command construction and required-job status evaluation."""
     manifest = load_manifest()
     compat_cmd = build_compatibility_command(manifest)
-    assert compat_cmd[1:3] == ["-m", "pytest"]
-    assert "tests/test_valkey.py::test_plugin_imports_without_valkey" in compat_cmd
+    assert compat_cmd[1:6] == ["-m", "pytest", "-n", "auto", "--dist=load"]
+    for nodeid in manifest["compatibility_test_paths"]:
+        assert nodeid in compat_cmd
 
     compat_cov_cmd = build_compatibility_command(manifest, coverage=True)
-    assert compat_cov_cmd[1:7] == ["-m", "coverage", "run", "--parallel-mode", "--source=pytest_databases", "-m"]
+    assert compat_cov_cmd[1:8] == [
+        "-m",
+        "pytest",
+        "-n",
+        "auto",
+        "--dist=load",
+        "--cov=pytest_databases",
+        "--cov-report=",
+    ]
 
-    provider_cmd = build_provider_command(manifest, "minio", coverage=True)
-    assert "--source=pytest_databases" in provider_cmd
-    assert provider_cmd[-1] == "tests/test_minio.py"
+    compat_serial_cmd = build_compatibility_command(manifest, workers=1)
+    assert "-n" not in compat_serial_cmd
+    assert "--dist=load" not in compat_serial_cmd
+
+    compat_serial_str_cmd = build_compatibility_command(manifest, workers="1")
+    assert "-n" not in compat_serial_str_cmd
+    assert "--dist=load" not in compat_serial_str_cmd
+
+    postgres_cmd = build_provider_command(manifest, "postgres", coverage=True)
+    assert postgres_cmd[1:8] == [
+        "-m",
+        "pytest",
+        "-n",
+        "4",
+        "--dist=load",
+        "--cov=pytest_databases",
+        "--cov-report=",
+    ]
+    assert postgres_cmd[-1] == "tests/test_postgres.py"
+
+    minio_cmd = build_provider_command(manifest, "minio", coverage=True)
+    assert minio_cmd[1:8] == [
+        "-m",
+        "pytest",
+        "-n",
+        "2",
+        "--dist=load",
+        "--cov=pytest_databases",
+        "--cov-report=",
+    ]
+    assert minio_cmd[-1] == "tests/test_minio.py"
+
+    oracle_cmd = build_provider_command(manifest, "oracle", coverage=False)
+    assert "-n" not in oracle_cmd
+    assert "--dist=load" not in oracle_cmd
+    assert oracle_cmd[-1] == "tests/test_oracle.py"
+
+    with pytest.raises(ValueError, match="unknown provider"):
+        build_provider_command(manifest, "nonexistent")
 
     ok_failures = evaluate_required_jobs(
         {
             "select": "success",
             "quality": "success",
+            "compatibility-canary": "skipped",
             "compatibility": "skipped",
             "docs": "success",
             "provider": "skipped",
@@ -270,6 +335,7 @@ def test_build_commands_and_evaluate_required_jobs() -> None:
         },
         expected={
             "quality": True,
+            "compatibility-canary": False,
             "compatibility": False,
             "docs": True,
             "provider": False,
@@ -282,6 +348,7 @@ def test_build_commands_and_evaluate_required_jobs() -> None:
         {
             "select": "success",
             "quality": "success",
+            "compatibility-canary": "success",
             "compatibility": "skipped",
             "docs": "failure",
             "provider": "skipped",
@@ -289,6 +356,7 @@ def test_build_commands_and_evaluate_required_jobs() -> None:
         },
         expected={
             "quality": True,
+            "compatibility-canary": True,
             "compatibility": True,
             "docs": True,
             "provider": False,
@@ -299,6 +367,149 @@ def test_build_commands_and_evaluate_required_jobs() -> None:
         "compatibility was skipped but selection required it",
         "docs was failure",
     ]
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected", "expected_failures", "expected_exit_code"),
+    [
+        (
+            {
+                "select": "success",
+                "quality": "success",
+                "compatibility-canary": "success",
+                "compatibility": "success",
+                "docs": "skipped",
+                "provider": "success",
+                "coverage": "success",
+            },
+            {
+                "quality": True,
+                "compatibility-canary": True,
+                "compatibility": True,
+                "docs": False,
+                "provider": True,
+                "coverage": True,
+            },
+            [],
+            0,
+        ),
+        (
+            {
+                "select": "success",
+                "quality": "success",
+                "compatibility-canary": "failure",
+                "compatibility": "skipped",
+                "docs": "skipped",
+                "provider": "skipped",
+                "coverage": "skipped",
+            },
+            {
+                "quality": True,
+                "compatibility-canary": True,
+                "compatibility": True,
+                "docs": False,
+                "provider": True,
+                "coverage": True,
+            },
+            [
+                "compatibility-canary was failure",
+                "compatibility was skipped but selection required it",
+                "provider was skipped but selection required it",
+                "coverage was skipped but selection required it",
+            ],
+            1,
+        ),
+        (
+            {
+                "select": "success",
+                "quality": "success",
+                "compatibility-canary": "skipped",
+                "compatibility": "skipped",
+                "docs": "skipped",
+                "provider": "skipped",
+                "coverage": "skipped",
+            },
+            {
+                "quality": True,
+                "compatibility-canary": True,
+                "compatibility": False,
+                "docs": False,
+                "provider": False,
+                "coverage": False,
+            },
+            ["compatibility-canary was skipped but selection required it"],
+            1,
+        ),
+        (
+            {
+                "select": "success",
+                "quality": "skipped",
+                "compatibility-canary": "skipped",
+                "compatibility": "skipped",
+                "docs": "success",
+                "provider": "skipped",
+                "coverage": "skipped",
+            },
+            {
+                "quality": False,
+                "compatibility-canary": False,
+                "compatibility": False,
+                "docs": True,
+                "provider": False,
+                "coverage": False,
+            },
+            [],
+            0,
+        ),
+        (
+            {
+                "select": "success",
+                "quality": "success",
+                "compatibility-canary": "skipped",
+                "compatibility": "skipped",
+                "docs": "skipped",
+                "provider": "skipped",
+                "coverage": "skipped",
+            },
+            {
+                "quality": True,
+                "compatibility-canary": False,
+                "compatibility": False,
+                "docs": False,
+                "provider": False,
+                "coverage": False,
+            },
+            [],
+            0,
+        ),
+    ],
+    ids=[
+        "canary_success",
+        "canary_failure_propagates_to_downstream",
+        "canary_required_skip_failure",
+        "docs_only_expected_skip",
+        "metadata_only_expected_skip",
+    ],
+)
+def test_evaluate_required_jobs_and_cli_canary(
+    capsys: pytest.CaptureFixture[str],
+    statuses: dict[str, str],
+    expected: dict[str, bool],
+    expected_failures: list[str],
+    expected_exit_code: int,
+) -> None:
+    """Verify compatibility-canary evaluation and CLI flag mapping across selection modes."""
+    assert evaluate_required_jobs(statuses, expected=expected) == expected_failures
+
+    argv = [f"--{job}={status}" for job, status in statuses.items()]
+    argv.extend(f"--expect-{job}={str(flag).lower()}" for job, flag in expected.items())
+    assert check_required_jobs.main(argv) == expected_exit_code
+
+    stderr = capsys.readouterr().err
+    if expected_failures:
+        assert stderr == "\n".join(expected_failures) + "\n"
+    else:
+        assert stderr == ""
 
 
 def test_validate_manifest_and_pull_images_allow_image_optional_provider(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,8 +627,7 @@ def test_render_summary_dynamic_cost_budgets(
         f"{expected_budgets['shared_runtime_pulls']} |" in summary
     )
     assert (
-        f"| Nightly/manual full target | {expected_budgets['full_jobs']} | "
-        f"{expected_budgets['full_pulls']} |" in summary
+        f"| Manual/label full target | {expected_budgets['full_jobs']} | {expected_budgets['full_pulls']} |" in summary
     )
 
 
@@ -599,6 +809,331 @@ def test_changed_manifest_provider_ids_missing_git_executable(
     monkeypatch.setattr(select_provider_tests, "GIT_EXECUTABLE", None)
     with pytest.raises(RuntimeError, match="git executable was not found"):
         changed_manifest_provider_ids("main", _manifest_with(), cwd=tmp_path)
+
+
+_BASE_PYPROJECT_TOML = """
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
+
+[project]
+name = "pytest-databases"
+version = "0.21.0"
+dependencies = ["pytest", "filelock", "docker"]
+
+[project.optional-dependencies]
+duckdb = ["duckdb"]
+
+[dependency-groups]
+build = ["bump-my-version"]
+doc = ["shibuya"]
+lint = ["ruff"]
+test = ["pytest"]
+
+[tool.bumpversion]
+current_version = "0.21.0"
+
+[tool.ruff]
+line-length = 120
+
+[tool.mypy]
+pretty = true
+
+[tool.pytest.ini_options]
+addopts = "--dist=loadgroup"
+"""
+
+
+@pytest.mark.parametrize(
+    ("head_toml", "expected"),
+    [
+        (
+            _BASE_PYPROJECT_TOML.replace('version = "0.21.0"', 'version = "0.22.0"'),
+            "metadata",
+        ),
+        (
+            _BASE_PYPROJECT_TOML
+            .replace('current_version = "0.21.0"', 'current_version = "0.22.0"')
+            .replace("line-length = 120", "line-length = 100")
+            .replace("pretty = true", "pretty = false"),
+            "metadata",
+        ),
+        (
+            _BASE_PYPROJECT_TOML.replace('doc = ["shibuya"]', 'doc = ["shibuya", "sphinx>=8.0"]'),
+            "doc",
+        ),
+        (
+            _BASE_PYPROJECT_TOML.replace('lint = ["ruff"]', 'lint = ["ruff", "mypy"]'),
+            "metadata",
+        ),
+        (
+            _BASE_PYPROJECT_TOML.replace(
+                'dependencies = ["pytest", "filelock", "docker"]',
+                'dependencies = ["pytest", "filelock", "docker", "httpx"]',
+            ),
+            "runtime",
+        ),
+        (
+            _BASE_PYPROJECT_TOML.replace('duckdb = ["duckdb"]', 'duckdb = ["duckdb>=1.0"]'),
+            "runtime",
+        ),
+        (
+            _BASE_PYPROJECT_TOML.replace('test = ["pytest"]', 'test = ["pytest", "cryptography"]'),
+            "runtime",
+        ),
+        (
+            _BASE_PYPROJECT_TOML.replace('addopts = "--dist=loadgroup"', 'addopts = "-q"'),
+            "runtime",
+        ),
+        (
+            f"{_BASE_PYPROJECT_TOML}\n[tool.unknown]\nflag = true\n",
+            "runtime",
+        ),
+        (
+            "[project\nbroken =",
+            "runtime",
+        ),
+    ],
+    ids=[
+        "version_bump",
+        "ruff_mypy_bumpversion_edit",
+        "dependency_groups_doc",
+        "dependency_groups_lint",
+        "project_dependencies",
+        "project_optional_dependencies",
+        "dependency_groups_test",
+        "tool_pytest",
+        "unknown_tool_table",
+        "invalid_toml",
+    ],
+)
+def test_classify_pyproject_diff(head_toml: str, expected: str) -> None:
+    """Verify section-aware pyproject.toml diff classification and fail-closed defaults."""
+    assert classify_pyproject_diff(_BASE_PYPROJECT_TOML, head_toml) == expected
+
+
+_BASE_UV_LOCK = """
+version = 1
+revision = 5
+requires-python = ">=3.11"
+
+[[package]]
+name = "pytest-databases"
+version = "0.21.0"
+source = { editable = "." }
+dependencies = [
+    { name = "docker" },
+    { name = "filelock" },
+    { name = "pytest" },
+]
+
+[[package]]
+name = "pytest"
+version = "9.2.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+
+@pytest.mark.parametrize(
+    ("head_lock", "expected"),
+    [
+        (
+            _BASE_UV_LOCK.replace('version = "0.21.0"', 'version = "0.22.0"'),
+            "metadata",
+        ),
+        (
+            _BASE_UV_LOCK.replace('version = "9.2.0"', 'version = "9.2.1"'),
+            "runtime",
+        ),
+        (
+            _BASE_UV_LOCK.replace(
+                '{ name = "pytest" },\n]',
+                '{ name = "pytest" },\n    { name = "cryptography" },\n]',
+            ),
+            "runtime",
+        ),
+        (
+            _BASE_UV_LOCK.replace("revision = 5", "revision = 6"),
+            "runtime",
+        ),
+        (
+            "[[package\nbroken =",
+            "runtime",
+        ),
+    ],
+    ids=[
+        "editable_version_only_bump",
+        "third_party_package_bump",
+        "editable_dependency_list_change",
+        "top_level_revision_change",
+        "malformed_toml",
+    ],
+)
+def test_classify_uv_lock_diff(head_lock: str, expected: str) -> None:
+    """Verify uv.lock diffing allows editable root version bumps and fails closed otherwise."""
+    assert classify_uv_lock_diff(_BASE_UV_LOCK, head_lock) == expected
+
+
+@pytest.mark.parametrize(
+    ("changed_path", "expected_providers", "expected_pull_count", "expected_extras"),
+    [
+        (
+            "src/pytest_databases/embedded/postgres.py",
+            ["embedded_postgres"],
+            0,
+            ["embedded-postgres"],
+        ),
+        (
+            "src/pytest_databases/embedded/_pgwire.py",
+            ["embedded_postgres", "postgres"],
+            21,
+            ["embedded-postgres"],
+        ),
+        (
+            "src/pytest_databases/docker/postgres.py",
+            ["embedded_postgres", "postgres"],
+            21,
+            ["embedded-postgres"],
+        ),
+    ],
+    ids=["embedded_postgres_only", "pgwire_triggers_both", "docker_postgres_triggers_both"],
+)
+def test_embedded_postgres_split_and_trigger_globs(
+    changed_path: str,
+    expected_providers: list[str],
+    expected_pull_count: int,
+    expected_extras: list[str],
+) -> None:
+    """Verify embedded_postgres runs isolated without Docker pulls while shared wire changes trigger both."""
+    manifest = load_manifest()
+    selection = select_providers(manifest, [changed_path])
+    assert selection["mode"] == "selective"
+    assert selection["providers"] == expected_providers
+    assert selection["image_pull_count"] == expected_pull_count
+    cells_by_provider = {cell["provider"]: cell for cell in selection["provider_matrix"]["include"]}
+    assert cells_by_provider["embedded_postgres"]["extras"] == expected_extras
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("workers", True, "workers must be a positive integer"),
+        ("workers", 0, "workers must be a positive integer"),
+        ("workers", -1, "workers must be a positive integer"),
+        ("extras", ["nonexistent-extra"], "references unknown extra"),
+        ("extras", "duckdb", "extras must be a list of strings"),
+        ("trigger_globs", ["../escape.py"], "unsafe path in provider manifest"),
+        ("trigger_globs", ["/abs/path.py"], "unsafe path in provider manifest"),
+    ],
+    ids=[
+        "bool_workers",
+        "zero_workers",
+        "negative_workers",
+        "unknown_extra",
+        "non_list_extras",
+        "traversal_trigger_glob",
+        "absolute_trigger_glob",
+    ],
+)
+def test_validate_manifest_rejects_invalid_provider_metadata(
+    field: str,
+    value: Any,
+    match: str,
+) -> None:
+    """Verify validate_manifest rejects invalid workers, unknown extras, and unsafe trigger_globs."""
+    manifest = load_manifest()
+    manifest["providers"]["minio"][field] = value
+    with pytest.raises(ManifestValidationError, match=match):
+        validate_manifest(manifest, project_root=PROJECT_ROOT)
+
+
+@pytest.mark.parametrize(
+    ("dependency_classifications", "expected_mode", "expected_docs", "expected_quality"),
+    [
+        ({"pyproject.toml": "metadata", "uv.lock": "metadata"}, "metadata-only", False, True),
+        ({"pyproject.toml": "doc", "uv.lock": "metadata"}, "metadata-only", True, True),
+    ],
+    ids=["metadata_only_deps", "doc_dep_enables_docs_and_quality"],
+)
+def test_select_providers_uses_dependency_classifications(
+    dependency_classifications: dict[str, Any],
+    expected_mode: str,
+    expected_docs: bool,
+    expected_quality: bool,
+) -> None:
+    """Verify metadata and doc dependency diffs avoid full provider escalation."""
+    manifest = load_manifest()
+    selection = select_providers(
+        manifest,
+        ["pyproject.toml", "uv.lock"],
+        dependency_classifications=dependency_classifications,
+    )
+    assert selection["mode"] == expected_mode
+    assert selection["providers"] == []
+    assert selection["run_docs"] is expected_docs
+    assert selection["run_quality"] is expected_quality
+    assert selection["run_compatibility"] is False
+
+
+def test_classify_dependency_file_diffs_from_git_repo(tmp_path: Path) -> None:
+    """Verify classify_dependency_file_diffs reads base_ref from git and fails closed on missing refs."""
+    assert GIT_EXECUTABLE is not None
+    _init_git_repo(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(_BASE_PYPROJECT_TOML, encoding="utf-8")
+    (tmp_path / "uv.lock").write_text(_BASE_UV_LOCK, encoding="utf-8")
+    subprocess.run(
+        [GIT_EXECUTABLE, "add", "pyproject.toml", "uv.lock"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run([GIT_EXECUTABLE, "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "pyproject.toml").write_text(
+        _BASE_PYPROJECT_TOML.replace('version = "0.21.0"', 'version = "0.22.0"'),
+        encoding="utf-8",
+    )
+    (tmp_path / "uv.lock").write_text(
+        _BASE_UV_LOCK.replace('version = "0.21.0"', 'version = "0.22.0"'),
+        encoding="utf-8",
+    )
+
+    assert classify_dependency_file_diffs("HEAD", ["pyproject.toml", "uv.lock", "README.md"], cwd=tmp_path) == {
+        "pyproject.toml": "metadata",
+        "uv.lock": "metadata",
+    }
+    assert classify_dependency_file_diffs("missing-ref", ["pyproject.toml", "uv.lock"], cwd=tmp_path) == {
+        "pyproject.toml": "runtime",
+        "uv.lock": "runtime",
+    }
+
+
+def test_main_full_provider_and_python_version_filters(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify --full --provider postgres --python-version 3.12 emits one matrix cell and rejects invalid filters."""
+    exit_code = main(["--full", "--provider", "postgres", "--python-version", "3.12"])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "full"
+    assert payload["providers"] == ["postgres"]
+    assert payload["provider_job_count"] == 1
+    assert payload["provider_matrix"] == {
+        "include": [
+            {
+                "provider": "postgres",
+                "python-version": "3.12",
+                "test_paths": ["tests/test_postgres.py"],
+                "extras": [],
+            }
+        ]
+    }
+
+    with pytest.raises(SystemExit) as bad_provider:
+        main(["--full", "--provider", "nonexistent"])
+    assert bad_provider.value.code != 0
+
+    with pytest.raises(SystemExit) as bad_python:
+        main(["--full", "--python-version", "3.9"])
+    assert bad_python.value.code != 0
 
 
 def _synthetic_budget_manifest() -> dict[str, Any]:

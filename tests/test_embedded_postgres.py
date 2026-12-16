@@ -21,7 +21,12 @@ import pytest_databases
 from pytest_databases import PostgresBackend, PostgresServiceProtocol
 from pytest_databases import types as types_mod
 from pytest_databases.docker import postgres as docker_pg_mod
-from pytest_databases.docker.postgres import ExternalPostgresService, PostgresService
+from pytest_databases.docker.postgres import (
+    ExternalPostgresService,
+    PostgresService,
+    PostgresTemplateOptions,
+    provide_external_postgres_service,
+)
 from pytest_databases.embedded import _pgwire
 from pytest_databases.embedded import postgres as embedded_mod
 from pytest_databases.embedded.postgres import (
@@ -40,6 +45,8 @@ from tests.conftest import unwrap_fixture
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from pytest_databases.types import PostgresXdistIsolationLevel
 
 try:
     resolve_postgres_binaries()
@@ -1281,3 +1288,76 @@ def test_postgres_any_service_live_embedded_without_docker(pytester: pytest.Pyte
     """)
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "--postgres-backend=embedded")
     result.assert_outcomes(passed=1)
+
+
+def _bootstrap_scram_cluster(binaries: PostgresBinaries, data_dir: Path) -> tuple[Any, int]:
+    """Initialize and launch a temporary local PostgreSQL cluster configured with SCRAM-SHA-256."""
+    embedded_mod.init_cluster(binaries, data_dir, user="postgres")
+    proc, port = embedded_mod.start_cluster(binaries, data_dir, host="127.0.0.1", port=0, startup_timeout=30.0)
+    boot = ExternalPostgresService(host="127.0.0.1", port=port, database="postgres", user="postgres")
+    code, out = boot.exec_sql(
+        "SET password_encryption = 'scram-sha-256'; CREATE ROLE ext_admin WITH SUPERUSER LOGIN PASSWORD 'S3cret!Pass';"
+    )
+    if code != 0:
+        embedded_mod.stop_cluster(binaries, data_dir, proc)
+        raise AssertionError(out.decode(errors="replace"))
+    (data_dir / "pg_hba.conf").write_text("host all all 127.0.0.1/32 scram-sha-256\n", encoding="utf-8")
+    reload_code, reload_out = boot.exec_sql("SELECT pg_reload_conf();")
+    if reload_code != 0 and b"authentication" not in reload_out.lower():
+        embedded_mod.stop_cluster(binaries, data_dir, proc)
+        raise AssertionError(reload_out.decode(errors="replace"))
+    return proc, port
+
+
+@requires_binaries
+@pytest.mark.parametrize("isolate_mode", ["database", "template"])
+def test_provide_external_postgres_service_live_scram_and_template(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    isolate_mode: PostgresXdistIsolationLevel,
+) -> None:
+    """Verify ExternalPostgresService authenticates via real SCRAM-SHA-256 and provisions isolated databases."""
+    binaries = resolve_postgres_binaries()
+    data_dir = tmp_path / "pgdata"
+    proc, port = _bootstrap_scram_cluster(binaries, data_dir)
+    try:
+        bad_code, _bad_out = ExternalPostgresService(
+            host="127.0.0.1",
+            port=port,
+            database="postgres",
+            user="ext_admin",
+            password="wrong-password",
+        ).exec_sql("SELECT 1")
+        assert bad_code != 0
+
+        monkeypatch.setattr(docker_pg_mod, "get_xdist_worker_num", lambda: 1)
+        tpl = PostgresTemplateOptions(
+            name="ext_tpl",
+            setup="CREATE TABLE seeded (v int); INSERT INTO seeded VALUES (42);",
+            lock_dir=tmp_path,
+        )
+        init_file = tmp_path / "init.sql"
+        init_file.write_text("CREATE TABLE boot_marker (label text); INSERT INTO boot_marker VALUES ('ok');")
+
+        with provide_external_postgres_service(
+            "127.0.0.1",
+            port,
+            user="ext_admin",
+            password="S3cret!Pass",
+            database="ext_suite",
+            xdist_postgres_isolate=isolate_mode,
+            template=tpl if isolate_mode == "template" else None,
+            init_sql=init_file,
+            lock_dir=tmp_path,
+            timeout=15.0,
+        ) as ext_svc:
+            assert ext_svc.database == "ext_suite_1"
+            assert "password=S3cret!Pass" in ext_svc.dsn
+            assert ext_svc.connection_config["password"] == "S3cret!Pass"
+            q_code, q_out = ext_svc.exec_sql("SELECT label FROM boot_marker")
+            assert (q_code, q_out.strip()) == (0, b"ok")
+            if isolate_mode == "template":
+                t_code, t_out = ext_svc.exec_sql("SELECT v FROM seeded")
+                assert (t_code, t_out.strip()) == (0, b"42")
+    finally:
+        embedded_mod.stop_cluster(binaries, data_dir, proc)

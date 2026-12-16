@@ -33,22 +33,30 @@ Selective continuous integration
 Pull requests use the changed files to choose the smallest safe test scope:
 
 - A provider implementation or provider test change runs that provider on Python 3.12. Clientless import compatibility
-  checks still run across Python 3.11 through 3.15 (with Python 3.15 marked non-blocking).
+  checks still run across Python 3.11 through 3.15 (with Python 3.15 marked non-blocking). A fast canary check
+  (``Quality`` plus the Python 3.12 ``pytest>=9`` ``compatibility-canary`` job) passes before the remaining
+  compatibility matrix cells and ``provider`` jobs run.
+- ``embedded_postgres`` runs as a standalone provider lane (``image_required: false``, zero Docker image pulls), and
+  ``scripts/ci/run_tests.py`` uses per-provider outer ``pytest-xdist`` ``-n`` worker parallelism for multi-worker
+  providers.
 - Adding or changing one provider entry in the CI manifest selects only that provider. Shared manifest settings and
   provider removal still fail closed by selecting every provider.
-- Shared runtime, dependency, or lock changes run every provider once on Python 3.12. Workflow and CI selector
-  script changes run the ``runtime`` provider along with quality, compatibility, and documentation checks.
+- Section-aware ``pyproject.toml`` and ``uv.lock`` diffing keeps version bumps and linter or documentation tool edits
+  scoped to metadata or documentation checks, while runtime, build, or test dependency changes still escalate safely.
+- Shared runtime, runtime dependency, or CI selector script changes run the affected scope on Python 3.12; workflow and
+  CI selector script changes run the ``runtime`` provider along with quality, compatibility, and documentation checks.
 - Documentation-only changes build the documentation and do not start containers or pull container images.
 - An unrecognized path fails closed by running every provider on Python 3.12.
 
 The ``Select provider tests`` job summary records the changed paths, selection reason, tests, images, and estimated job
 and image-pull counts. This is the first place to look when a provider job did or did not run.
 
-Add the ``ci:full`` label to a pull request to run every provider on Python 3.11 through 3.15. The same full matrix runs
-nightly and can be started manually from GitHub Actions. Adding or removing ``ci:full`` starts a new selection run.
+Add the ``ci:full`` label to a pull request to run every provider on Python 3.11 through 3.15. Adding or removing
+``ci:full`` starts a new selection run. To run the full matrix on demand, trigger ``.github/workflows/ci-full.yml`` via
+``workflow_dispatch`` with optional ``provider`` and ``python-version`` inputs.
 
-``CI required`` is the stable required-check name. It verifies the selector and every job the selector requested while
-allowing jobs that were intentionally out of scope to remain skipped.
+``CI required`` is the stable required-check name. It verifies the selector, canary, and every job the selector
+requested while allowing jobs that were intentionally out of scope to remain skipped.
 
 Guidelines for writing code
 ----------------------------

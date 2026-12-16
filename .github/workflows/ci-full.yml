@@ -1,0 +1,308 @@
+name: Full Test Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: Optional single or comma-separated provider ID filter
+        required: false
+        type: string
+        default: ""
+      python-version:
+        description: Optional single or comma-separated Python version filter
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  FORCE_COLOR: "1"
+
+jobs:
+  select:
+    name: Select provider tests
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      mode: ${{ steps.select.outputs.mode }}
+      providers: ${{ steps.select.outputs.providers }}
+      run_compatibility: ${{ steps.select.outputs.run_compatibility }}
+      run_docs: ${{ steps.select.outputs.run_docs }}
+      run_provider_tests: ${{ steps.select.outputs.run_provider_tests }}
+      run_quality: ${{ steps.select.outputs.run_quality }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select provider scope
+        id: select
+        env:
+          INPUT_PROVIDER: ${{ inputs.provider }}
+          INPUT_PYTHON_VERSION: ${{ inputs.python-version }}
+        run: |
+          args=(--github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" --full --full-reason "manual full matrix")
+          if [[ -n "$INPUT_PROVIDER" ]]; then
+            args+=(--provider "$INPUT_PROVIDER")
+          fi
+          if [[ -n "$INPUT_PYTHON_VERSION" ]]; then
+            args+=(--python-version "$INPUT_PYTHON_VERSION")
+          fi
+          python3 -m scripts.ci.select_provider_tests "${args[@]}"
+
+  quality:
+    name: Quality
+    if: needs.select.outputs.run_quality == 'true'
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev --group lint --group test --python 3.12
+
+      - name: Run lint, type checks, and security checks
+        env:
+          UV_FROZEN: "1"
+          UV_NO_SYNC: "1"
+        run: make lint
+
+      - name: Run CI selector unit tests
+        run: uv run --no-sync pytest tests/test_ci_provider_groups.py -o addopts=""
+
+  compatibility:
+    name: Clientless compatibility / Python ${{ matrix.python-version }} (${{ matrix.pytest-spec }})
+    if: needs.select.outputs.run_compatibility == 'true'
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.python-version == '3.15' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        pytest-spec: ["pytest>=9"]
+        include:
+          - python-version: "3.12"
+            pytest-spec: "pytest>=7,<8"
+          - python-version: "3.12"
+            pytest-spec: "pytest>=8,<9"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: uv python install "$PYTHON_VERSION"
+
+      - name: Install clientless test dependencies
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTEST_SPEC: ${{ matrix.pytest-spec }}
+        run: |
+          uv sync --frozen --no-dev --group test --python "$PYTHON_VERSION"
+          if [[ "$PYTEST_SPEC" != "pytest>=9" ]]; then
+            uv pip install "$PYTEST_SPEC"
+          fi
+
+      - name: Run clientless compatibility tests
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PYTEST_SPEC: ${{ matrix.pytest-spec }}
+        run: |
+          if [[ "$PYTHON_VERSION" == "3.12" && "$PYTEST_SPEC" == "pytest>=9" ]]; then
+            uv run --no-sync python -m scripts.ci.run_tests --compatibility --coverage
+          else
+            uv run --no-sync python -m scripts.ci.run_tests --compatibility
+          fi
+
+      - name: Name raw coverage data
+        if: matrix.python-version == '3.12' && matrix.pytest-spec == 'pytest>=9'
+        run: |
+          if compgen -G ".coverage.*" > /dev/null; then
+            uv run --no-sync coverage combine --append
+          fi
+          mv .coverage .coverage.compatibility
+
+      - name: Upload coverage data
+        if: matrix.python-version == '3.12' && matrix.pytest-spec == 'pytest>=9'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-data-compatibility
+          path: .coverage.compatibility
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  docs:
+    name: Documentation
+    if: needs.select.outputs.run_docs == 'true'
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev --group doc --python 3.12
+
+      - name: Build documentation
+        run: make docs
+
+  provider:
+    name: Provider / ${{ matrix.provider }} / Python ${{ matrix.python-version }}
+    if: needs.select.outputs.run_provider_tests == 'true'
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.python-version == '3.15' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: uv python install "$PYTHON_VERSION"
+
+      - name: Install dependencies
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          PROVIDER_EXTRAS: ${{ join(matrix.extras, ' ') }}
+        run: |
+          extra_args=()
+          for extra in $PROVIDER_EXTRAS; do
+            extra_args+=(--extra "$extra")
+          done
+          uv sync --frozen --no-dev --group test --python "$PYTHON_VERSION" "${extra_args[@]}"
+
+      - name: Pull provider images
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: uv run --no-sync python -m scripts.ci.pull_images --provider "$PROVIDER"
+
+      - name: Run provider tests with coverage
+        if: matrix.python-version == '3.12'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: uv run --no-sync python -m scripts.ci.run_tests --provider "$PROVIDER" --coverage
+
+      - name: Run provider tests
+        if: matrix.python-version != '3.12'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: uv run --no-sync python -m scripts.ci.run_tests --provider "$PROVIDER"
+
+      - name: Name raw coverage data
+        if: matrix.python-version == '3.12'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          if compgen -G ".coverage.*" > /dev/null; then
+            uv run --no-sync coverage combine --append
+          fi
+          mv .coverage ".coverage.$PROVIDER"
+
+      - name: Upload raw coverage data
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-data-${{ matrix.provider }}
+          path: .coverage.${{ matrix.provider }}
+          include-hidden-files: true
+
+  coverage:
+    name: Coverage
+    if: >-
+      (inputs.python-version == '' || inputs.python-version == '3.12') &&
+      needs.select.outputs.run_provider_tests == 'true' &&
+      needs.provider.result == 'success' &&
+      (needs.compatibility.result == 'success' || needs.compatibility.result == 'skipped')
+    needs: [select, compatibility, provider]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.12
+
+      - name: Install coverage dependencies
+        run: uv sync --frozen --no-dev --group test --python 3.12
+
+      - name: Download raw coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: coverage-data-*
+          path: coverage-data
+          merge-multiple: true
+
+      - name: Combine coverage data
+        run: |
+          uv run --no-sync coverage combine coverage-data
+          uv run --no-sync coverage xml
+
+      - name: Upload coverage report to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: litestar-org/pytest-databases
+          files: coverage.xml
+          fail_ci_if_error: false

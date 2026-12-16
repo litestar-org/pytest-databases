@@ -2396,6 +2396,7 @@ dev = [
     { name = "bump-my-version" },
     { name = "codespell" },
     { name = "coverage" },
+    { name = "cryptography" },
     { name = "mypy" },
     { name = "prek" },
     { name = "psycopg", extra = ["binary", "pool"] },
@@ -2442,6 +2443,7 @@ lint = [
 ]
 test = [
     { name = "coverage" },
+    { name = "cryptography" },
     { name = "pytest" },
     { name = "pytest-cdist" },
     { name = "pytest-cov" },
@@ -2478,6 +2480,7 @@ dev = [
     { name = "bump-my-version" },
     { name = "codespell" },
     { name = "coverage", extras = ["toml"], specifier = ">=6.2" },
+    { name = "cryptography" },
     { name = "mypy" },
     { name = "prek" },
     { name = "psycopg", extras = ["binary", "pool"] },
@@ -2518,6 +2521,7 @@ lint = [
 ]
 test = [
     { name = "coverage", extras = ["toml"], specifier = ">=6.2" },
+    { name = "cryptography" },
     { name = "pytest" },
     { name = "pytest-cdist", specifier = ">=0.2" },
     { name = "pytest-cov" },

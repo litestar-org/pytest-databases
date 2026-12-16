@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+_EVALUATED_JOBS = ("select", "quality", "compatibility-canary", "compatibility", "docs", "provider", "coverage")
+_OPTIONAL_JOBS = ("quality", "compatibility-canary", "compatibility", "docs", "provider", "coverage")
+
 
 def evaluate_required_jobs(statuses: Mapping[str, str], *, expected: Mapping[str, bool]) -> list[str]:
     """Return deterministic explanations for failed or incorrectly skipped jobs."""
@@ -29,19 +32,14 @@ def evaluate_required_jobs(statuses: Mapping[str, str], *, expected: Mapping[str
 def main(argv: Sequence[str] | None = None) -> int:
     """Validate Actions job results and selector intent."""
     parser = argparse.ArgumentParser()
-    for job in ("select", "quality", "compatibility", "docs", "provider", "coverage"):
+    for job in _EVALUATED_JOBS:
         parser.add_argument(f"--{job}", required=True)
-    for job in ("quality", "compatibility", "docs", "provider", "coverage"):
+    for job in _OPTIONAL_JOBS:
         parser.add_argument(f"--expect-{job}", required=True)
     args = parser.parse_args(argv)
 
-    statuses = {
-        job: getattr(args, job) for job in ("select", "quality", "compatibility", "docs", "provider", "coverage")
-    }
-    expected = {
-        job: _parse_bool(getattr(args, f"expect_{job}"))
-        for job in ("quality", "compatibility", "docs", "provider", "coverage")
-    }
+    statuses = {job: getattr(args, job.replace("-", "_")) for job in _EVALUATED_JOBS}
+    expected = {job: _parse_bool(getattr(args, f"expect_{job.replace('-', '_')}")) for job in _OPTIONAL_JOBS}
     failures = evaluate_required_jobs(statuses, expected=expected)
     if failures:
         sys.stderr.write("\n".join(failures) + "\n")

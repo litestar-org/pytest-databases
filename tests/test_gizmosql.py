@@ -13,6 +13,7 @@ from pytest_databases.docker.gizmosql import (
     provide_deprecated_gizmosql_connection,
     provide_gizmosql_service,
 )
+from tests.conftest import assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from pytest import Pytester
@@ -21,26 +22,13 @@ if TYPE_CHECKING:
 
 
 def test_plugin_imports_without_adbc_driver_flightsql(pytester: Pytester) -> None:
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "adbc_driver_flightsql" or name.startswith("adbc_driver_flightsql."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.gizmosql
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    """Verify the GizmoSQL plugin imports cleanly without optional Flight SQL client libraries."""
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.gizmosql",
+        ("adbc_driver_flightsql", "pyarrow"),
+        expected_attrs=("GizmoSQLService", "provide_gizmosql_service", "gizmosql_service"),
+    )
 
 
 def test_gizmosql_service_properties_and_exec() -> None:
@@ -186,24 +174,8 @@ def run_gizmosql(service, sql):
 """
 
 
-def test_service_fixture(pytester: Pytester) -> None:
-    pytester.makepyfile(f"""
-from pytest_databases.docker.gizmosql import GizmoSQLService
-
-pytest_plugins = ["pytest_databases.docker.gizmosql"]
-
-{GIZMOSQL_TEST_HELPERS}
-
-def test(gizmosql_service: GizmoSQLService) -> None:
-    output = run_gizmosql(gizmosql_service, "SELECT 1")
-    assert "1" in output
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
-
-
 def test_backend_specific_service_fixtures(pytester: Pytester) -> None:
+    """Verify default, DuckDB, and SQLite GizmoSQL fixtures, credentials, and SQL execution."""
     pytester.makepyfile(f"""
 from pytest_databases.docker.gizmosql import GizmoSQLService
 
@@ -216,7 +188,7 @@ def configured_backend(service: GizmoSQLService) -> str:
     return next(value.removeprefix(prefix) for value in service.container.attrs["Config"]["Env"] if value.startswith(prefix))
 
 
-def test(
+def test_backend_specific_services(
     gizmosql_service: GizmoSQLService,
     gizmosql_duckdb_service: GizmoSQLService,
     gizmosql_sqlite_service: GizmoSQLService,
@@ -231,21 +203,18 @@ def test(
     assert configured_backend(gizmosql_sqlite_service) == "sqlite"
     assert "1" in run_gizmosql(gizmosql_duckdb_service, "SELECT 1")
     assert "1" in run_gizmosql(gizmosql_sqlite_service, "SELECT 1")
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
 
 
-def test_service_ddl_dml(pytester: Pytester) -> None:
-    pytester.makepyfile(f"""
-from pytest_databases.docker.gizmosql import GizmoSQLService
+def test_service_fixture(gizmosql_service: GizmoSQLService) -> None:
+    assert gizmosql_service.host is not None
+    assert gizmosql_service.port > 0
+    assert gizmosql_service.username == "gizmosql_username"
+    assert gizmosql_service.password == "gizmosql_password"
+    output = run_gizmosql(gizmosql_service, "SELECT 1")
+    assert "1" in output
 
-pytest_plugins = ["pytest_databases.docker.gizmosql"]
 
-{GIZMOSQL_TEST_HELPERS}
-
-def test(gizmosql_service: GizmoSQLService) -> None:
+def test_service_ddl_dml(gizmosql_service: GizmoSQLService) -> None:
     \"\"\"Verify combined DDL and DML visibility under Flight SQL semantics.\"\"\"
     run_gizmosql(
         gizmosql_service,
@@ -257,7 +226,7 @@ def test(gizmosql_service: GizmoSQLService) -> None:
 """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    result.assert_outcomes(passed=3)
 
 
 @pytest.fixture(
@@ -315,26 +284,49 @@ def test_two({gizmosql_backend_service}: GizmoSQLService) -> None:
     result.assert_outcomes(passed=2)
 
 
-def test_custom_image(pytester: Pytester) -> None:
-    """Test using a custom GizmoSQL image."""
-    pytester.makepyfile("""
+def test_gizmosql_service_honors_image_fixture_override(pytester: Pytester) -> None:
+    """Verify overriding the gizmosql_image fixture passes the custom image tag to docker_service.run."""
+    pytester.makeconftest("""
+from contextlib import contextmanager
+from unittest.mock import MagicMock
+
 import pytest
-from pytest_databases.docker.gizmosql import GizmoSQLService
+
+from pytest_databases.types import ServiceContainer
 
 pytest_plugins = ["pytest_databases.docker.gizmosql"]
 
+
+class RecordingDockerService:
+    def __init__(self):
+        self.images = []
+
+    @contextmanager
+    def run(self, *, image, **kwargs):
+        self.images.append(image)
+        yield ServiceContainer(host="127.0.0.1", port=31337, container=MagicMock())
+
+
+@pytest.fixture(scope="session")
+def docker_service():
+    return RecordingDockerService()
+
+
 @pytest.fixture(scope="session")
 def gizmosql_image():
-    return "gizmodata/gizmosql:latest"
-
-def test(gizmosql_service: GizmoSQLService) -> None:
-    assert gizmosql_service.host is not None
-    assert gizmosql_service.port > 0
+    return "registry.example.com/custom/gizmosql:1.2.3"
+""")
+    pytester.makepyfile("""
+def test_override(gizmosql_service, gizmosql_sqlite_service, docker_service):
+    assert docker_service.images == [
+        "registry.example.com/custom/gizmosql:1.2.3",
+        "registry.example.com/custom/gizmosql:1.2.3",
+    ]
     assert gizmosql_service.username == "gizmosql_username"
     assert gizmosql_service.password == "gizmosql_password"
 """)
 
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
 
 

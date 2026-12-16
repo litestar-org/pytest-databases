@@ -25,6 +25,7 @@
     ".github/CODEOWNERS",
     ".github/dependabot.yaml",
     ".github/release.yml",
+    ".github/workflows/ci-full.yml",
     ".github/workflows/docs.yml",
     ".github/workflows/pr-title.yaml",
     ".github/workflows/release.yaml",
@@ -110,7 +111,8 @@
       "source_globs": ["src/pytest_databases/docker/db2.py"],
       "test_paths": ["tests/test_db2.py"],
       "images": ["icr.io/db2_community/db2:12.1.5.0"],
-      "docs_globs": ["docs/supported-databases/db2.rst"]
+      "docs_globs": ["docs/supported-databases/db2.rst"],
+      "workers": 1
     },
     "runtime": {
       "source_globs": [
@@ -129,7 +131,8 @@
         "tests/test_service_ownership.py"
       ],
       "images": ["busybox:latest"],
-      "docs_globs": ["docs/getting-started/**"]
+      "docs_globs": ["docs/getting-started/**"],
+      "workers": 4
     },
     "dolt": {
       "source_globs": ["src/pytest_databases/docker/dolt.py"],
@@ -148,7 +151,8 @@
       "test_paths": ["tests/test_embedded_duckdb.py"],
       "images": [],
       "image_required": false,
-      "docs_globs": ["docs/supported-databases/embedded_duckdb.rst"]
+      "docs_globs": ["docs/supported-databases/embedded_duckdb.rst"],
+      "extras": ["duckdb"]
     },
     "elasticsearch": {
       "source_globs": ["src/pytest_databases/docker/elastic_search.py"],
@@ -158,7 +162,21 @@
         "elasticsearch:8.13.0",
         "elasticsearch:9.5.5"
       ],
-      "docs_globs": ["docs/supported-databases/elasticsearch.rst"]
+      "docs_globs": ["docs/supported-databases/elasticsearch.rst"],
+      "workers": 1
+    },
+    "embedded_postgres": {
+      "source_globs": [
+        "src/pytest_databases/embedded/_pgwire.py",
+        "src/pytest_databases/embedded/postgres.py"
+      ],
+      "trigger_globs": ["src/pytest_databases/docker/postgres.py"],
+      "test_paths": ["tests/test_embedded_postgres.py"],
+      "images": [],
+      "image_required": false,
+      "docs_globs": ["docs/supported-databases/embedded_postgres.rst"],
+      "extras": ["embedded-postgres"],
+      "workers": 2
     },
     "floci": {
       "source_globs": ["src/pytest_databases/docker/floci.py"],
@@ -202,7 +220,6 @@
         "mariadb:11.3",
         "mariadb:11.4",
         "mariadb:11.8",
-        "mariadb:12.2",
         "mariadb:12.3",
         "mariadb:13.0"
       ],
@@ -227,7 +244,8 @@
         "mcr.microsoft.com/mssql/server:2022-latest",
         "mcr.microsoft.com/mssql/server:2025-latest"
       ],
-      "docs_globs": ["docs/supported-databases/sqlserver.rst"]
+      "docs_globs": ["docs/supported-databases/sqlserver.rst"],
+      "workers": 1
     },
     "mysql": {
       "source_globs": ["src/pytest_databases/docker/mysql.py"],
@@ -236,8 +254,6 @@
         "mysql:5.6",
         "mysql:5.7",
         "mysql:8",
-        "mysql:8.4",
-        "mysql:9.6",
         "mysql:9.7"
       ],
       "docs_globs": ["docs/supported-databases/mysql.rst"]
@@ -250,21 +266,20 @@
         "gvenzl/oracle-xe:18-slim-faststart",
         "container-registry.oracle.com/database/adb-free:latest-26ai"
       ],
-      "docs_globs": ["docs/supported-databases/oracle.rst"]
+      "docs_globs": ["docs/supported-databases/oracle.rst"],
+      "workers": 1
     },
     "pgbouncer": {
       "source_globs": ["src/pytest_databases/docker/pgbouncer.py"],
       "test_paths": ["tests/test_pgbouncer.py"],
-      "images": ["edoburu/pgbouncer:v1.26.0-p0", "postgres:18"],
+      "images": [],
+      "image_required": false,
       "docs_globs": ["docs/supported-databases/pgbouncer.rst"]
     },
     "postgres": {
-      "source_globs": [
-        "src/pytest_databases/docker/postgres.py",
-        "src/pytest_databases/embedded/_pgwire.py",
-        "src/pytest_databases/embedded/postgres.py"
-      ],
-      "test_paths": ["tests/test_postgres.py", "tests/test_embedded_postgres.py"],
+      "source_globs": ["src/pytest_databases/docker/postgres.py"],
+      "trigger_globs": ["src/pytest_databases/embedded/_pgwire.py"],
+      "test_paths": ["tests/test_postgres.py"],
       "images": [
         "gcr.io/alloydb-omni/alloydbomni:15",
         "gcr.io/alloydb-omni/alloydbomni:16",
@@ -280,7 +295,6 @@
         "pgvector/pgvector:pg16",
         "pgvector/pgvector:pg17",
         "pgvector/pgvector:pg18",
-        "postgres:11",
         "postgres:12",
         "postgres:13",
         "postgres:14",
@@ -289,7 +303,8 @@
         "postgres:17",
         "postgres:18"
       ],
-      "docs_globs": ["docs/supported-databases/postgres.rst", "docs/supported-databases/embedded_postgres.rst"]
+      "docs_globs": ["docs/supported-databases/postgres.rst"],
+      "workers": 4
     },
     "pubsub": {
       "source_globs": ["src/pytest_databases/docker/pubsub.py"],
@@ -344,7 +359,8 @@
       "source_globs": ["src/pytest_databases/docker/sqlanywhere.py"],
       "test_paths": ["tests/test_sqlanywhere.py"],
       "images": ["jaschweder/sybase:latest"],
-      "docs_globs": ["docs/supported-databases/sqlanywhere.rst"]
+      "docs_globs": ["docs/supported-databases/sqlanywhere.rst"],
+      "workers": 1
     },
     "sqlite": {
       "source_globs": ["src/pytest_databases/embedded/sqlite.py"],
@@ -357,7 +373,8 @@
       "source_globs": ["src/pytest_databases/docker/sybase.py"],
       "test_paths": ["tests/test_sybase.py"],
       "images": ["datagrip/sybase:16.0"],
-      "docs_globs": ["docs/supported-databases/sybase.rst"]
+      "docs_globs": ["docs/supported-databases/sybase.rst"],
+      "workers": 1
     },
     "teradata": {
       "source_globs": ["src/pytest_databases/docker/teradata.py"],
@@ -376,7 +393,8 @@
       "source_globs": ["src/pytest_databases/docker/yugabyte.py"],
       "test_paths": ["tests/test_yugabyte.py"],
       "images": ["software.yugabyte.com/yugabytedb/yugabyte:latest"],
-      "docs_globs": ["docs/supported-databases/yugabyte.rst"]
+      "docs_globs": ["docs/supported-databases/yugabyte.rst"],
+      "workers": 1
     }
   }
 }

@@ -22,7 +22,7 @@ from pytest_databases.docker.elastic_search import (
     provide_elasticsearch_service,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -32,26 +32,12 @@ if TYPE_CHECKING:
 
 def test_plugin_imports_without_elasticsearch_clients(pytester: pytest.Pytester) -> None:
     """Verify elastic_search plugin imports cleanly without client packages."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name in {"elasticsearch7", "elasticsearch8"}:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.elastic_search
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.elastic_search",
+        ("elasticsearch7", "elasticsearch8"),
+        expected_attrs=("ElasticsearchService", "provide_elasticsearch_service", "elasticsearch_service"),
+    )
 
 
 @pytest.mark.parametrize(
@@ -164,17 +150,33 @@ def test_elasticsearch_7(pytester: pytest.Pytester) -> None:
 
 
 def test_elasticsearch_8(pytester: pytest.Pytester) -> None:
-    """Verify elasticsearch_8_service launches Elasticsearch 8."""
+    """Verify elasticsearch_8_service and elasticsearch_service launch ES 8 and round-trip documents."""
     pytester.makepyfile("""
+    import json
+
+    from pytest_databases.helpers import http_get_json, http_request
+
     pytest_plugins = ["pytest_databases.docker.elastic_search"]
 
-    def get_es(service, path):
-        from pytest_databases.helpers import http_get_json
-        return http_get_json(f"{service.scheme}://{service.host}:{service.port}{path}", timeout=5)
+    def es_request(service, method, path, body=None):
+        url = f"{service.scheme}://{service.host}:{service.port}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        _status, raw = http_request(url, method=method, data=data, headers=headers, timeout=30)
+        return json.loads(raw.decode("utf-8"))
 
-    def test(elasticsearch_8_service) -> None:
-        info = get_es(elasticsearch_8_service, "/")
+    def test(elasticsearch_8_service, elasticsearch_service) -> None:
+        assert elasticsearch_service is elasticsearch_8_service
+        info = http_get_json(
+            f"{elasticsearch_8_service.scheme}://{elasticsearch_8_service.host}:{elasticsearch_8_service.port}/",
+            timeout=5,
+        )
         assert info["version"]["number"] == "8.13.0"
+        document = {"title": "pytest-databases", "kind": "smoke"}
+        es_request(elasticsearch_service, "PUT", "/pytest_databases", body={"settings": {"number_of_replicas": 0}})
+        es_request(elasticsearch_service, "PUT", "/pytest_databases/_doc/1", body=document)
+        fetched = es_request(elasticsearch_service, "GET", "/pytest_databases/_doc/1")
+        assert fetched["_source"] == document
     """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases")
@@ -193,34 +195,6 @@ def test_elasticsearch_9(pytester: pytest.Pytester) -> None:
     def test(elasticsearch_9_service) -> None:
         info = get_es(elasticsearch_9_service, "/")
         assert info["version"]["number"] == "9.5.5"
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
-
-
-def test_elasticsearch_index_round_trip(pytester: pytest.Pytester) -> None:
-    """Verify indexing and retrieving a document in Elasticsearch."""
-    pytester.makepyfile("""
-    import json
-
-    from pytest_databases.helpers import http_request
-
-    pytest_plugins = ["pytest_databases.docker.elastic_search"]
-
-    def es_request(service, method, path, body=None):
-        url = f"{service.scheme}://{service.host}:{service.port}{path}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
-        _status, raw = http_request(url, method=method, data=data, headers=headers, timeout=30)
-        return json.loads(raw.decode("utf-8"))
-
-    def test(elasticsearch_service) -> None:
-        document = {"title": "pytest-databases", "kind": "smoke"}
-        es_request(elasticsearch_service, "PUT", "/pytest_databases", body={"settings": {"number_of_replicas": 0}})
-        es_request(elasticsearch_service, "PUT", "/pytest_databases/_doc/1", body=document)
-        fetched = es_request(elasticsearch_service, "GET", "/pytest_databases/_doc/1")
-        assert fetched["_source"] == document
     """)
 
     result = pytester.runpytest_subprocess("-p", "pytest_databases")
