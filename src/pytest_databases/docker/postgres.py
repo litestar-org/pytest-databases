@@ -115,10 +115,12 @@ __all__ = (
     "paradedb_19_connection",
     "paradedb_19_port",
     "paradedb_19_service",
+    "paradedb_command",
     "paradedb_connection",
     "paradedb_image",
     "paradedb_port",
     "paradedb_service",
+    "paradedb_shm_size",
     "paradedb_startup_timeout",
     "paradedb_template_fingerprint_sources",
     "paradedb_template_lock_dir",
@@ -146,10 +148,12 @@ __all__ = (
     "pgvector_19_connection",
     "pgvector_19_port",
     "pgvector_19_service",
+    "pgvector_command",
     "pgvector_connection",
     "pgvector_image",
     "pgvector_port",
     "pgvector_service",
+    "pgvector_shm_size",
     "pgvector_startup_timeout",
     "pgvector_template_fingerprint_sources",
     "pgvector_template_lock_dir",
@@ -183,7 +187,6 @@ __all__ = (
     "postgres_19_connection",
     "postgres_19_port",
     "postgres_19_service",
-    "postgres_any_service",
     "postgres_command",
     "postgres_connection",
     "postgres_database",
@@ -194,8 +197,11 @@ __all__ = (
     "postgres_gucs",
     "postgres_host",
     "postgres_image",
+    "postgres_init_sql",
+    "postgres_logical_command",
     "postgres_logical_port",
     "postgres_logical_service",
+    "postgres_logical_shm_size",
     "postgres_logical_template_fingerprint_sources",
     "postgres_logical_template_lock_dir",
     "postgres_logical_template_name",
@@ -572,10 +578,25 @@ def exec_psql(
     else:
         cmd.extend(["-c", sql])
     try:
-        result = container.exec_run(cmd, environment=environment)
+        result = (
+            container.exec_run(cmd, environment=environment, demux=True)
+            if tuples_only
+            else container.exec_run(cmd, environment=environment)
+        )
     except APIError as exc:
         return -1, str(exc).encode()
-    return result.exit_code if result.exit_code is not None else -1, exec_output_to_bytes(result.output)
+    exit_code = result.exit_code if result.exit_code is not None else -1
+    output = result.output
+    if isinstance(output, tuple):
+        stdout, stderr = output
+        payload = (
+            exec_output_to_bytes(stdout)
+            if exit_code == 0
+            else (exec_output_to_bytes(stderr) or exec_output_to_bytes(stdout))
+        )
+    else:
+        payload = exec_output_to_bytes(output)
+    return exit_code, payload
 
 
 def create_worker_database(
@@ -732,6 +753,7 @@ def provide_postgres_logical_service(
     database: str = "pytest_databases",
     max_replication_slots: int = 8,
     max_wal_senders: int = 8,
+    command: str | Sequence[str] | None = None,
     gucs: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
     shm_size: int | str | None = None,
@@ -754,15 +776,21 @@ def provide_postgres_logical_service(
     if max_replication_slots <= 0 or max_wal_senders <= 0:
         msg = "max_replication_slots and max_wal_senders must be positive integers."
         raise ValueError(msg)
-    logical_command = [
-        "postgres",
+    normalized_cmd = normalize_command(command)
+    if normalized_cmd is None:
+        logical_command: list[str] = ["postgres"]
+    elif isinstance(normalized_cmd, str):
+        logical_command = shlex.split(normalized_cmd) or ["postgres"]
+    else:
+        logical_command = list(normalized_cmd) or ["postgres"]
+    logical_command.extend([
         "-c",
         "wal_level=logical",
         "-c",
         f"max_replication_slots={max_replication_slots}",
         "-c",
         f"max_wal_senders={max_wal_senders}",
-    ]
+    ])
     with _provide_postgres_container(
         docker_service,
         image=image,
@@ -1254,6 +1282,51 @@ def _make_flavor_template_fixtures(flavor: str, label: str) -> tuple[Any, Any, A
     )
 
 
+def _merge_init_sql(
+    default_init_sql: str | Path | Sequence[str | Path] | None,
+    user_init_sql: str | Path | Sequence[str | Path] | None,
+) -> str | Path | Sequence[str | Path] | None:
+    """Combine default flavor ``init_sql`` with optional user ``postgres_init_sql`` overrides."""
+    if default_init_sql is None:
+        return user_init_sql
+    if user_init_sql is None:
+        return default_init_sql
+    first = (default_init_sql,) if isinstance(default_init_sql, (str, Path)) else tuple(default_init_sql)
+    second = (user_init_sql,) if isinstance(user_init_sql, (str, Path)) else tuple(user_init_sql)
+    return (*first, *second)
+
+
+def _make_flavor_tuning_fixtures(flavor: str, label: str) -> tuple[Any, Any]:
+    """Create session-scoped ``command`` and ``shm_size`` overrides for ``flavor`` falling back to shared fixtures."""
+    command_fixture_name = f"{flavor}_command"
+    shm_size_fixture_name = f"{flavor}_shm_size"
+    command_env_var = f"{flavor.upper()}_COMMAND"
+    shm_size_env_var = f"{flavor.upper()}_SHM_SIZE"
+
+    def _command(postgres_command: list[str] | str | None) -> list[str] | str | None:
+        override = env_command(command_env_var)
+        return override if override is not None else postgres_command
+
+    _command.__name__ = command_fixture_name
+    _command.__qualname__ = command_fixture_name
+    _command.__doc__ = f"Return an optional postmaster command override for {label} containers ({command_env_var})."
+    _command.__module__ = __name__
+
+    def _shm_size(postgres_shm_size: int | str | None) -> int | str | None:
+        override = env_str(shm_size_env_var)
+        return override if override is not None else postgres_shm_size
+
+    _shm_size.__name__ = shm_size_fixture_name
+    _shm_size.__qualname__ = shm_size_fixture_name
+    _shm_size.__doc__ = f"Return an optional shared-memory size override for {label} containers ({shm_size_env_var})."
+    _shm_size.__module__ = __name__
+
+    return (
+        pytest.fixture(autouse=False, scope="session")(_command),
+        pytest.fixture(autouse=False, scope="session")(_shm_size),
+    )
+
+
 def _make_postgres_service_fixture(
     fixture_name: str,
     *,
@@ -1271,6 +1344,7 @@ def _make_postgres_service_fixture(
     tmpfs_fixture_name: str | None = "postgres_tmpfs",
     env_fixture_name: str | None = "postgres_env",
     gucs_fixture_name: str | None = "postgres_gucs",
+    init_sql_fixture_name: str | None = "postgres_init_sql",
     default_init_sql: str | Path | Sequence[str | Path] | None = None,
 ) -> Any:
     """Create a session-scoped PostgreSQL family service fixture."""
@@ -1284,6 +1358,8 @@ def _make_postgres_service_fixture(
         tmpfs = kwargs[tmpfs_fixture_name] if tmpfs_fixture_name is not None else None
         env = kwargs[env_fixture_name] if env_fixture_name is not None else None
         gucs = kwargs[gucs_fixture_name] if gucs_fixture_name is not None else None
+        user_init_sql = kwargs[init_sql_fixture_name] if init_sql_fixture_name is not None else None
+        combined_init_sql = _merge_init_sql(default_init_sql, user_init_sql)
         with provide_postgres_service(
             kwargs["docker_service"],
             image=resolved_image,
@@ -1302,7 +1378,7 @@ def _make_postgres_service_fixture(
             shm_size=shm_size,
             mem_limit=mem_limit,
             tmpfs=tmpfs,
-            init_sql=default_init_sql,
+            init_sql=combined_init_sql,
         ) as service:
             yield service
 
@@ -1328,6 +1404,7 @@ def _make_postgres_service_fixture(
             tmpfs_fixture_name,
             env_fixture_name,
             gucs_fixture_name,
+            init_sql_fixture_name,
         )
         if optional_fixture is not None
     )
@@ -1532,6 +1609,12 @@ def postgres_env() -> Mapping[str, str] | None:
 @pytest.fixture(autouse=False, scope="session")
 def postgres_gucs() -> Mapping[str, str] | None:
     """Return optional PostgreSQL GUC parameters appended as ``-c key=value`` flags."""
+    return None
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_init_sql() -> str | Path | Sequence[str | Path] | None:
+    """Return optional SQL statements or ``.sql`` paths run against the provisioned PostgreSQL database."""
     return None
 
 
@@ -1744,6 +1827,9 @@ xdist_postgres_logical_isolation_level = _make_flavor_isolation_fixture("postgre
     postgres_logical_template_fingerprint_sources,
     postgres_logical_template_options,
 ) = _make_flavor_template_fixtures("postgres_logical", "logical PostgreSQL")
+postgres_logical_command, postgres_logical_shm_size = _make_flavor_tuning_fixtures(
+    "postgres_logical", "logical PostgreSQL"
+)
 
 
 @pytest.fixture(autouse=False, scope="session")
@@ -1758,11 +1844,13 @@ def postgres_logical_service(
     postgres_logical_port: int | None,
     postgres_logical_template_options: PostgresTemplateOptions,
     postgres_startup_timeout: int,
-    postgres_shm_size: int | str | None,
+    postgres_logical_command: list[str] | str | None,
+    postgres_logical_shm_size: int | str | None,
     postgres_mem_limit: str | None,
     postgres_tmpfs: dict[str, str] | None,
     postgres_env: Mapping[str, str] | None,
     postgres_gucs: Mapping[str, str] | None,
+    postgres_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[PostgresService, None, None]:
     """Provide a PostgreSQL service configured with ``wal_level=logical`` for CDC and replication tests.
 
@@ -1781,11 +1869,13 @@ def postgres_logical_service(
         timeout=postgres_startup_timeout,
         template=postgres_logical_template_options,
         database=postgres_database,
+        command=postgres_logical_command,
         gucs=postgres_gucs,
         env=postgres_env,
-        shm_size=postgres_shm_size,
+        shm_size=postgres_logical_shm_size,
         mem_limit=postgres_mem_limit,
         tmpfs=postgres_tmpfs,
+        init_sql=postgres_init_sql,
     ) as service:
         yield service
 
@@ -1807,6 +1897,7 @@ def postgres_replication_service(
     postgres_mem_limit: str | None,
     postgres_tmpfs: dict[str, str] | None,
     postgres_env: Mapping[str, str] | None,
+    postgres_init_sql: str | Path | Sequence[str | Path] | None,
 ) -> Generator[PostgresReplicationService, None, None]:
     """Provide a primary and streaming-replica PostgreSQL service pair sharing an isolated network.
 
@@ -1830,6 +1921,7 @@ def postgres_replication_service(
         shm_size=postgres_shm_size,
         mem_limit=postgres_mem_limit,
         tmpfs=postgres_tmpfs,
+        init_sql=postgres_init_sql,
     ) as service:
         yield service
 
@@ -1904,6 +1996,9 @@ def pgvector_startup_timeout(postgres_startup_timeout: int) -> int:
     return env_positive_int("PGVECTOR_STARTUP_TIMEOUT", default=postgres_startup_timeout)
 
 
+pgvector_command, pgvector_shm_size = _make_flavor_tuning_fixtures("pgvector", "pgvector")
+
+
 pgvector_service = _make_postgres_service_fixture(
     "pgvector_service",
     image_fixture="pgvector_image",
@@ -1913,7 +2008,8 @@ pgvector_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_13_service = _make_postgres_service_fixture(
@@ -1925,7 +2021,8 @@ pgvector_13_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_14_service = _make_postgres_service_fixture(
@@ -1937,7 +2034,8 @@ pgvector_14_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_15_service = _make_postgres_service_fixture(
@@ -1949,7 +2047,8 @@ pgvector_15_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_16_service = _make_postgres_service_fixture(
@@ -1961,7 +2060,8 @@ pgvector_16_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_17_service = _make_postgres_service_fixture(
@@ -1973,7 +2073,8 @@ pgvector_17_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_18_service = _make_postgres_service_fixture(
@@ -1985,7 +2086,8 @@ pgvector_18_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 pgvector_19_service = _make_postgres_service_fixture(
@@ -1997,7 +2099,8 @@ pgvector_19_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_pgvector_isolation_level",
     template_options_fixture_name="pgvector_template_options",
     timeout_fixture_name="pgvector_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="pgvector_command",
+    shm_size_fixture_name="pgvector_shm_size",
     default_init_sql=PGVECTOR_INIT_SQL,
 )
 
@@ -2096,6 +2199,9 @@ def paradedb_startup_timeout(postgres_startup_timeout: int) -> int:
     return env_positive_int("PARADEDB_STARTUP_TIMEOUT", default=postgres_startup_timeout)
 
 
+paradedb_command, paradedb_shm_size = _make_flavor_tuning_fixtures("paradedb", "ParadeDB")
+
+
 paradedb_service = _make_postgres_service_fixture(
     "paradedb_service",
     image_fixture="paradedb_image",
@@ -2105,7 +2211,8 @@ paradedb_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_paradedb_isolation_level",
     template_options_fixture_name="paradedb_template_options",
     timeout_fixture_name="paradedb_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="paradedb_command",
+    shm_size_fixture_name="paradedb_shm_size",
 )
 paradedb_15_service = _make_postgres_service_fixture(
     "paradedb_15_service",
@@ -2116,7 +2223,8 @@ paradedb_15_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_paradedb_isolation_level",
     template_options_fixture_name="paradedb_template_options",
     timeout_fixture_name="paradedb_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="paradedb_command",
+    shm_size_fixture_name="paradedb_shm_size",
 )
 paradedb_16_service = _make_postgres_service_fixture(
     "paradedb_16_service",
@@ -2127,7 +2235,8 @@ paradedb_16_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_paradedb_isolation_level",
     template_options_fixture_name="paradedb_template_options",
     timeout_fixture_name="paradedb_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="paradedb_command",
+    shm_size_fixture_name="paradedb_shm_size",
 )
 paradedb_17_service = _make_postgres_service_fixture(
     "paradedb_17_service",
@@ -2138,7 +2247,8 @@ paradedb_17_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_paradedb_isolation_level",
     template_options_fixture_name="paradedb_template_options",
     timeout_fixture_name="paradedb_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="paradedb_command",
+    shm_size_fixture_name="paradedb_shm_size",
 )
 paradedb_18_service = _make_postgres_service_fixture(
     "paradedb_18_service",
@@ -2149,7 +2259,8 @@ paradedb_18_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_paradedb_isolation_level",
     template_options_fixture_name="paradedb_template_options",
     timeout_fixture_name="paradedb_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="paradedb_command",
+    shm_size_fixture_name="paradedb_shm_size",
 )
 paradedb_19_service = _make_postgres_service_fixture(
     "paradedb_19_service",
@@ -2160,7 +2271,8 @@ paradedb_19_service = _make_postgres_service_fixture(
     isolation_fixture_name="xdist_paradedb_isolation_level",
     template_options_fixture_name="paradedb_template_options",
     timeout_fixture_name="paradedb_startup_timeout",
-    command_fixture_name="postgres_command",
+    command_fixture_name="paradedb_command",
+    shm_size_fixture_name="paradedb_shm_size",
 )
 
 paradedb_connection = _make_postgres_connection_fixture(
@@ -2361,21 +2473,6 @@ alloydb_omni_18_connection = _make_postgres_connection_fixture(
     service_fixture="alloydb_omni_18_service",
     doc="Provide a deprecated psycopg connection to AlloyDB Omni 18.",
 )
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_any_service(
-    request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Generator[PostgresServiceProtocol, None, None]:
-    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
-
-    Yields:
-        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
-    """
-    embedded_pg_module = importlib.import_module("pytest_databases.embedded.postgres")
-    with embedded_pg_module.provide_postgres_any_service(request, tmp_path_factory) as service:
-        yield service
 
 
 @pytest.fixture(scope="session")

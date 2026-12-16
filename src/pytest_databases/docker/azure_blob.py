@@ -18,7 +18,6 @@ import pytest
 
 from pytest_databases import helpers
 from pytest_databases.helpers import (
-    get_xdist_worker_count,
     get_xdist_worker_num,
     has_external_fixture_override,
     send_http_request,
@@ -351,13 +350,8 @@ def provide_azure_blob_service(
 
     worker_num = get_xdist_worker_num()
 
-    if worker_num is not None:
-        if azure_blob_xdist_isolation_level == "server":
-            name = f"{name}_{worker_num}"
-        else:
-            accounts = _create_account_options(max(get_xdist_worker_count(), worker_num + 1))
-            container_env["AZURITE_ACCOUNTS"] = ";".join(f"{acct_name}:{key}" for acct_name, key in accounts)
-            account_name, account_key = accounts[worker_num]
+    if worker_num is not None and azure_blob_xdist_isolation_level == "server":
+        name = f"{name}_{worker_num}"
 
     if env:
         container_env.update(env)
@@ -511,8 +505,3 @@ def _send_azurite_container_request(
     )
     status, resp_headers, _body = send_http_request(request, timeout=timeout)
     return status, resp_headers
-
-
-def _create_account_options(number: int) -> list[tuple[str, str]]:
-    """Generate worker-isolated Azurite account name and key pairs."""
-    return [(f"test_account_{i}", DEFAULT_ACCOUNT_KEY) for i in range(number)]

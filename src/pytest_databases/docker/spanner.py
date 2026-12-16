@@ -44,6 +44,7 @@ __all__ = (
     "bootstrap_spanner_emulator",
     "configure_spanner_emulator_client_guards",
     "provide_spanner_service",
+    "pytest_configure",
     "pytest_unconfigure",
     "restore_spanner_closed_stream_guards",
     "spanner_connection",
@@ -256,6 +257,12 @@ def restore_spanner_closed_stream_guards() -> None:
             logger = logging.getLogger(logger_name)
             setattr(logger, "callHandlers", orig_call_handlers)
         _GUARD_RUNTIME.closed_stream_originals.clear()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Default ``SPANNER_DISABLE_BUILTIN_METRICS`` before the Spanner SDK is imported."""
+    os.environ.setdefault("SPANNER_DISABLE_BUILTIN_METRICS", "true")
 
 
 @pytest.hookimpl(trylast=True)

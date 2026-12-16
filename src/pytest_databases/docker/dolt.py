@@ -107,14 +107,20 @@ def provide_dolt_service(
             f"CREATE DATABASE IF NOT EXISTS {db_name}; GRANT ALL PRIVILEGES ON *.* TO '{user}'@'%'; FLUSH PRIVILEGES;"
         )
         last_error: str | None = None
+        active_container = service.container
+        resolved_container_name = (
+            docker_service.container_name(name) if hasattr(docker_service, "container_name") else None
+        )
+        containers_api = getattr(getattr(docker_service, "client", None), "containers", None)
         for attempt in range(5):
             try:
-                res = service.container.exec_run(["dolt", "sql", "-q", setup_sql])
+                if attempt > 0 and resolved_container_name is not None and containers_api is not None:
+                    active_container = containers_api.get(resolved_container_name)
+                res = active_container.exec_run(["dolt", "sql", "-q", setup_sql])
             except NotFound as exc:
-                msg = f"Dolt container {name!r} disappeared after startup"
-                raise RuntimeError(msg) from exc
+                last_error = f"container not found: {exc}"
             except APIError as exc:
-                if exc.status_code != 409:
+                if exc.status_code not in {404, 409}:
                     raise
                 last_error = f"docker api {exc.status_code}"
             else:
@@ -131,7 +137,7 @@ def provide_dolt_service(
         yield DoltService(
             host=service.host,
             port=service.port,
-            container=service.container,
+            container=active_container,
             db=db_name,
             user=user,
             password=password,

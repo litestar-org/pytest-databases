@@ -293,6 +293,7 @@ Available Fixtures
 * ``postgres_startup_timeout``: Startup timeout in seconds for PostgreSQL containers (default ``60``, env ``POSTGRES_STARTUP_TIMEOUT``).
 * ``postgres_command``: Optional postmaster command or argument list (default ``None``, env ``POSTGRES_COMMAND``).
 * ``postgres_gucs``: Optional mapping of GUC parameters appended as ``-c key=value`` flags via :func:`~pytest_databases.docker.postgres.build_postgres_command` (default ``None``).
+* ``postgres_init_sql``: Optional SQL statements or ``.sql`` paths run against the provisioned database across Docker PostgreSQL, pgvector, ParadeDB, AlloyDB Omni, logical, and replication fixtures (default ``None``). Also used as a fallback by ``postgres_any_service --postgres-backend=embedded``.
 * ``postgres_shm_size``: Optional ``/dev/shm`` size such as ``"256m"`` (default ``None``, env ``POSTGRES_SHM_SIZE``).
 * ``postgres_mem_limit``: Optional memory limit such as ``"1g"`` (default ``None``, env ``POSTGRES_MEM_LIMIT``).
 * ``postgres_tmpfs``: Optional tmpfs mount mapping (default ``None``). On ``postgres:19``, data lives at ``PGDATA=/var/lib/postgresql/19/docker`` rather than ``/var/lib/postgresql/data`` (used through version ``18``).
@@ -309,6 +310,7 @@ Available Fixtures
 * ``postgres_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresService` (with ``dsn``, ``connection_config``, and ``exec_sql()``).
 * ``postgres_logical_port``: Optional pinned host port for ``postgres_logical_service`` (default ``None``, env ``POSTGRES_LOGICAL_PORT``).
 * ``postgres_logical_service``: Session fixture yielding a :class:`~pytest_databases.docker.postgres.PostgresService` configured with ``wal_level=logical``.
+* ``postgres_logical_command`` / ``postgres_logical_shm_size``: Postmaster command and ``/dev/shm`` size overrides for ``postgres_logical_service`` (env ``POSTGRES_LOGICAL_COMMAND`` / ``POSTGRES_LOGICAL_SHM_SIZE``, defaulting to ``postgres_command`` / ``postgres_shm_size``).
 * ``xdist_postgres_logical_isolation_level``, ``postgres_logical_template_name``, ``postgres_logical_template_setup``, ``postgres_logical_template_lock_dir``, ``postgres_logical_template_fingerprint_sources``, ``postgres_logical_template_options``: Isolation and template overrides for ``postgres_logical_service`` (each defaults to the matching ``postgres_*`` fixture).
 * ``postgres_replication_primary_port``: Optional pinned host port for the replication primary (default ``None``, env ``POSTGRES_REPLICATION_PRIMARY_PORT``).
 * ``postgres_replication_replica_port``: Optional pinned host port for the replication replica (default ``None``, env ``POSTGRES_REPLICATION_REPLICA_PORT``).
@@ -337,6 +339,7 @@ template setup. Vector types and operators are ready right away.
 
 * ``pgvector_image``, ``pgvector_service``, ``pgvector_connection``, ``pgvector_port`` (env: ``PGVECTOR_PORT``; default image ``pgvector/pgvector:pg19``)
 * ``pgvector_startup_timeout`` (defaults to ``postgres_startup_timeout``, env: ``PGVECTOR_STARTUP_TIMEOUT``)
+* ``pgvector_command``, ``pgvector_shm_size`` (default to ``postgres_command`` and ``postgres_shm_size``, env: ``PGVECTOR_COMMAND`` / ``PGVECTOR_SHM_SIZE``)
 * ``xdist_pgvector_isolation_level``, ``pgvector_template_name``, ``pgvector_template_setup``, ``pgvector_template_lock_dir``, ``pgvector_template_fingerprint_sources``, ``pgvector_template_options``
 * ``pgvector_13_service``, ``pgvector_13_connection``, ``pgvector_13_port`` (env: ``PGVECTOR_13_PORT``)
 * ``pgvector_14_service``, ``pgvector_14_connection``, ``pgvector_14_port`` (env: ``PGVECTOR_14_PORT``)
@@ -353,6 +356,7 @@ ParadeDB extends PostgreSQL with BM25 full-text search and analytics extensions.
 
 * ``paradedb_image``, ``paradedb_service``, ``paradedb_connection``, ``paradedb_port`` (env: ``PARADEDB_PORT``; default image ``paradedb/paradedb:latest-pg19``)
 * ``paradedb_startup_timeout`` (defaults to ``postgres_startup_timeout``, env: ``PARADEDB_STARTUP_TIMEOUT``)
+* ``paradedb_command``, ``paradedb_shm_size`` (default to ``postgres_command`` and ``postgres_shm_size``, env: ``PARADEDB_COMMAND`` / ``PARADEDB_SHM_SIZE``)
 * ``xdist_paradedb_isolation_level``, ``paradedb_template_name``, ``paradedb_template_setup``, ``paradedb_template_lock_dir``, ``paradedb_template_fingerprint_sources``, ``paradedb_template_options``
 * ``paradedb_15_service``, ``paradedb_15_connection``, ``paradedb_15_port`` (env: ``PARADEDB_15_PORT``)
 * ``paradedb_16_service``, ``paradedb_16_connection``, ``paradedb_16_port`` (env: ``PARADEDB_16_PORT``)

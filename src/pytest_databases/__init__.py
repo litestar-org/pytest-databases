@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pytest_databases._service import (
+    CONTAINER_HOST_OVERRIDE_ENV,
     MANAGED_LABEL,
     NETWORK_LABEL,
     OWNER_LABEL,
@@ -12,6 +13,7 @@ from pytest_databases._service import (
     ServiceReadinessTimeoutError,
     derive_session_owner_id,
     has_active_owner_sessions,
+    postgres_any_service,
     register_plugins,
     remove_owned_networks,
     resolve_postgres_backend,
@@ -38,6 +40,7 @@ from pytest_databases.types import (
 )
 
 __all__ = (
+    "CONTAINER_HOST_OVERRIDE_ENV",
     "MANAGED_LABEL",
     "NETWORK_LABEL",
     "OWNER_LABEL",
@@ -58,6 +61,7 @@ __all__ = (
     "derive_session_owner_id",
     "exec_container_command",
     "has_active_owner_sessions",
+    "postgres_any_service",
     "register_plugins",
     "remove_owned_networks",
     "resolve_postgres_backend",

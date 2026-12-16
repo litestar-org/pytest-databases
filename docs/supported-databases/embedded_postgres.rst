@@ -175,6 +175,8 @@ Available Fixtures
 * ``embedded_postgres_startup_timeout``: Startup timeout in seconds (default ``30.0``, env ``EMBEDDED_POSTGRES_STARTUP_TIMEOUT``).
 * ``embedded_postgres_locale``: Optional ``initdb --locale=...`` override passed with no fallback (default ``None``, env ``EMBEDDED_POSTGRES_LOCALE``).
 * ``embedded_postgres_conf``: Optional ``postgresql.conf`` mapping merged over ``DEFAULT_EMBEDDED_POSTGRES_CONF`` (default ``None``). Parameter names are validated, newlines are rejected, and values are quoted. Falls back to ``postgres_gucs`` under ``postgres_any_service --postgres-backend=embedded``.
+* ``embedded_postgres_init_sql``: Optional SQL statements or ``.sql`` paths run against the provisioned database (default ``None``). Falls back to ``postgres_init_sql`` under ``postgres_any_service --postgres-backend=embedded``.
+* ``embedded_postgres_initdb_args``: Optional extra CLI flags appended to ``initdb`` when initializing the cluster (default ``None``).
 * ``embedded_postgres_bin_dir``: Directory holding ``initdb`` and ``postgres`` (default ``None``).
 * ``xdist_embedded_postgres_isolation_level``: ``"template"`` (default), ``"database"``, or ``"server"``.
 * ``embedded_postgres_template_name``: Template name prefix (``None`` means ``"pytest_databases_template"``).

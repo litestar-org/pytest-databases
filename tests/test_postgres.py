@@ -7,7 +7,7 @@ import socket
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from docker.errors import APIError, NotFound
@@ -35,6 +35,7 @@ from pytest_databases.docker.postgres import (
     provide_postgres_service,
 )
 from pytest_databases.helpers import ensure_template, resolve_template_name, tcp_port_open
+from pytest_databases.types import ServiceContainer
 from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
@@ -98,7 +99,8 @@ def test_template_database_helpers_unit() -> None:
     """Verify ``clone_template_database`` and ``drop_database_force`` issue expected ``psql`` commands."""
     calls: list[tuple[list[str], dict[str, str]]] = []
 
-    def fake_exec_run(cmd: list[str], environment: dict[str, str]) -> Any:
+    def fake_exec_run(cmd: list[str], environment: dict[str, str], *, demux: bool = False) -> Any:
+        del demux
         calls.append((cmd, environment))
         return SimpleNamespace(exit_code=0, output=b"")
 
@@ -420,7 +422,8 @@ class RecordingContainer:
         self.statements: list[tuple[str, str]] = []
         self._respond = respond
 
-    def exec_run(self, cmd: list[str], environment: dict[str, str]) -> Any:
+    def exec_run(self, cmd: list[str], environment: dict[str, str], *, demux: bool = False) -> Any:
+        del demux
         database = cmd[cmd.index("-d") + 1]
         sql = cmd[-1]
         self.statements.append((database, sql))
@@ -1453,6 +1456,11 @@ def test_family_services_forward_runtime_options_and_init_sql(
         "postgres_tmpfs": {"/var/lib/postgresql/data": "size=64m"},
         "postgres_env": {"POSTGRES_INITDB_ARGS": "--data-checksums"},
         "postgres_gucs": {"work_mem": "16MB"},
+        "postgres_init_sql": None,
+        "pgvector_command": None,
+        "pgvector_shm_size": "128m",
+        "paradedb_command": None,
+        "paradedb_shm_size": "128m",
         "alloydb_omni_shm_size": "256m",
         "alloydb_omni_command": build_alloydb_omni_command(include_textsearch=True),
         "alloydb_omni_legacy_command": build_alloydb_omni_command(include_textsearch=False),
@@ -1830,7 +1838,8 @@ class _FakeReplicationContainer:
         self.id = cid
         self.calls: list[tuple[list[str], dict[str, str] | None]] = []
 
-    def exec_run(self, cmd: list[str], environment: dict[str, str] | None = None) -> Any:
+    def exec_run(self, cmd: list[str], environment: dict[str, str] | None = None, *, demux: bool = False) -> Any:
+        del demux
         self.calls.append((cmd, environment))
         if cmd[0] == "sh":
             return SimpleNamespace(exit_code=0, output=b"")
@@ -2082,6 +2091,7 @@ def test_postgres_replication_service_fixture_forwards_options(monkeypatch: pyte
         postgres_mem_limit="1g",
         postgres_tmpfs={"/var/lib/postgresql/data": "size=64m"},
         postgres_env={"PGAPPNAME": "repl-test"},
+        postgres_init_sql=None,
     )
     next(gen)
     with pytest.raises(StopIteration):
@@ -3019,11 +3029,13 @@ def test_logical_and_default_session_forward_tuning_options(monkeypatch: pytest.
         postgres_logical_port=None,
         postgres_logical_template_options=PostgresTemplateOptions(),
         postgres_startup_timeout=60,
-        postgres_shm_size="128m",
+        postgres_logical_command=None,
+        postgres_logical_shm_size="128m",
         postgres_mem_limit="512m",
         postgres_tmpfs={"/var/lib/postgresql/data": "size=64m"},
         postgres_env={"PG_TZ": "UTC"},
         postgres_gucs={"work_mem": "16MB"},
+        postgres_init_sql=None,
     )
     next(gen)
     with pytest.raises(StopIteration):
@@ -3147,8 +3159,8 @@ def test_postgres_service_run_sql_disables_timeout(tuples_only: bool) -> None:
     recorded_envs: list[dict[str, str]] = []
     container = MagicMock()
 
-    def _exec_run(cmd: list[str], *, environment: dict[str, str]) -> Any:
-        del cmd
+    def _exec_run(cmd: list[str], *, environment: dict[str, str], demux: bool = False) -> Any:
+        del cmd, demux
         recorded_envs.append(environment)
         return SimpleNamespace(exit_code=0, output=b"1\n")
 
@@ -3261,3 +3273,141 @@ def test_postgres_logical_flavor_exports_and_defaults(tmp_path: Path) -> None:
         postgres_logical_template_fingerprint_sources=None,
     )
     assert merged == base_opts
+
+
+def test_postgres_any_service_deduplicated_registration(pytester: pytest.Pytester) -> None:
+    """Verify loading Docker and embedded PostgreSQL plugins exposes one shared ``postgres_any_service`` fixture."""
+    pytester.makepyfile("""
+    from pytest_databases import _service as service_mod
+    from pytest_databases.docker import postgres as docker_pg
+    from pytest_databases.embedded import postgres as embedded_pg
+
+    pytest_plugins = [
+        "pytest_databases.docker.postgres",
+        "pytest_databases.embedded.postgres",
+    ]
+
+    def test_single_registration(request) -> None:
+        defs = request._fixturemanager.getfixturedefs("postgres_any_service", request.node)
+        assert defs is not None
+        assert len(defs) == 1
+        assert defs[0].func.__module__ == service_mod.__name__
+        assert defs[0].func.__name__ == "postgres_any_service"
+        assert not hasattr(docker_pg, "postgres_any_service")
+        assert not hasattr(embedded_pg, "postgres_any_service")
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
+    result.assert_outcomes(passed=1)
+
+
+def test_postgres_init_sql_and_flavor_tuning_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``postgres_init_sql`` and flavor ``*_command`` / ``*_shm_size`` fixtures fall back cleanly."""
+    assert unwrap_fixture(postgres_mod.postgres_init_sql)() is None
+
+    for env_var in (
+        "PGVECTOR_COMMAND",
+        "PGVECTOR_SHM_SIZE",
+        "PARADEDB_COMMAND",
+        "PARADEDB_SHM_SIZE",
+        "POSTGRES_LOGICAL_COMMAND",
+        "POSTGRES_LOGICAL_SHM_SIZE",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert unwrap_fixture(postgres_mod.pgvector_command)(["postgres", "-c", "work_mem=32MB"]) == [
+        "postgres",
+        "-c",
+        "work_mem=32MB",
+    ]
+    assert unwrap_fixture(postgres_mod.pgvector_shm_size)("256m") == "256m"
+    assert unwrap_fixture(postgres_mod.paradedb_command)(["postgres"]) == ["postgres"]
+    assert unwrap_fixture(postgres_mod.paradedb_shm_size)("512m") == "512m"
+    assert unwrap_fixture(postgres_mod.postgres_logical_command)(["postgres"]) == ["postgres"]
+    assert unwrap_fixture(postgres_mod.postgres_logical_shm_size)("128m") == "128m"
+
+    monkeypatch.setenv("PGVECTOR_COMMAND", "postgres -c hnsw.ef_search=100")
+    monkeypatch.setenv("PGVECTOR_SHM_SIZE", "1g")
+    assert unwrap_fixture(postgres_mod.pgvector_command)(["postgres"]) == ["postgres", "-c", "hnsw.ef_search=100"]
+    assert unwrap_fixture(postgres_mod.pgvector_shm_size)("256m") == "1g"
+
+    monkeypatch.setattr(postgres_mod, "_provide_postgres_container", MagicMock())
+    monkeypatch.setattr(
+        postgres_mod,
+        "_merge_init_sql",
+        postgres_mod._merge_init_sql,
+    )
+    assert postgres_mod._merge_init_sql(postgres_mod.PGVECTOR_INIT_SQL, "CREATE TABLE t (id int);") == (
+        *postgres_mod.PGVECTOR_INIT_SQL,
+        "CREATE TABLE t (id int);",
+    )
+
+    mock_docker = MagicMock()
+    mock_docker.run.return_value.__enter__.return_value = ServiceContainer(
+        host="127.0.0.1",
+        port=5432,
+        container=MagicMock(),
+    )
+    monkeypatch.setattr(postgres_mod, "create_worker_database", MagicMock())
+    monkeypatch.setattr(postgres_mod, "_apply_container_init_sql", MagicMock())
+
+    with (
+        patch.object(postgres_mod, "_provide_postgres_container") as provide_container,
+        postgres_mod.provide_postgres_logical_service(
+            mock_docker,
+            command=["postgres", "-c", "log_statement=all"],
+            init_sql="CREATE TABLE log_tbl (id int);",
+        ),
+    ):
+        provide_container.assert_called_once()
+        cmd = provide_container.call_args.kwargs["command"]
+        assert cmd == [
+            "postgres",
+            "-c",
+            "log_statement=all",
+            "-c",
+            "wal_level=logical",
+            "-c",
+            "max_replication_slots=8",
+            "-c",
+            "max_wal_senders=8",
+        ]
+        assert provide_container.call_args.kwargs["init_sql"] == "CREATE TABLE log_tbl (id int);"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "output", "expected_payload"),
+    [
+        pytest.param(
+            0,
+            (b"1\n", b"NOTICE:  ParadeDB is enabled in this database\n"),
+            b"1\n",
+            id="success-drops-stderr-notice",
+        ),
+        pytest.param(
+            1,
+            (b"", b"ERROR:  relation does not exist\n"),
+            b"ERROR:  relation does not exist\n",
+            id="failure-prefers-stderr",
+        ),
+    ],
+)
+def test_exec_psql_tuples_only_demuxes_stderr_notices(
+    exit_code: int,
+    output: tuple[bytes, bytes],
+    expected_payload: bytes,
+) -> None:
+    """Verify ``exec_psql(..., tuples_only=True)`` drops stderr banners on success and returns stderr on error."""
+    container = MagicMock()
+    container.exec_run.return_value = SimpleNamespace(exit_code=exit_code, output=output)
+
+    code, payload = postgres_mod.exec_psql(
+        container,
+        user="postgres",
+        password="pw",
+        database="postgres",
+        sql="SELECT 1",
+        tuples_only=True,
+    )
+
+    assert (code, payload) == (exit_code, expected_payload)
+    assert container.exec_run.call_args.kwargs["demux"] is True

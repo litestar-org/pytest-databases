@@ -365,7 +365,7 @@ def test_one(
         account_key=azure_blob_service.account_key,
         container_name=azure_blob_default_container_name,
     )
-    assert azure_blob_service.account_name == f"test_account_{get_xdist_worker_num()}"
+    assert azure_blob_service.account_name == "devstoreaccount1"
     assert azure_blob_default_container_name == f"pytest-databases-{get_xdist_worker_num()}"
 
 
@@ -379,7 +379,7 @@ def test_two(
         account_key=azure_blob_service.account_key,
         container_name=azure_blob_default_container_name,
     )
-    assert azure_blob_service.account_name == f"test_account_{get_xdist_worker_num()}"
+    assert azure_blob_service.account_name == "devstoreaccount1"
     assert azure_blob_default_container_name == f"pytest-databases-{get_xdist_worker_num()}"
 """)
     result = pytester.runpytest_subprocess("-p", "pytest_databases", "-n", "2")
@@ -559,27 +559,25 @@ def test_azure_blob_startup_timeout_rejects_invalid_values(
 
 
 @pytest.mark.parametrize(
-    ("isolation_level", "worker_num", "worker_count", "expected_account", "expected_name", "expected_transient"),
+    ("isolation_level", "worker_num", "expected_account", "expected_name", "expected_transient"),
     [
-        ("database", None, 0, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
-        ("database", 1, 2, "test_account_1", "azurite-blob", False),
-        ("database", 2, 0, "test_account_2", "azurite-blob", False),
-        ("server", None, 0, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
-        ("server", 1, 2, DEFAULT_ACCOUNT_NAME, "azurite-blob_1", True),
+        ("database", None, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
+        ("database", 1, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
+        ("database", 4, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
+        ("server", None, DEFAULT_ACCOUNT_NAME, "azurite-blob", False),
+        ("server", 1, DEFAULT_ACCOUNT_NAME, "azurite-blob_1", True),
     ],
 )
 def test_provide_azure_blob_service_xdist_and_readiness(
     monkeypatch: pytest.MonkeyPatch,
     isolation_level: str,
     worker_num: int | None,
-    worker_count: int,
     expected_account: str,
     expected_name: str,
     expected_transient: bool,
 ) -> None:
-    """Verify provide_azure_blob_service readiness checks, worker-count fallback, and xdist container naming."""
+    """Verify provide_azure_blob_service readiness checks, default account stability, and xdist container naming."""
     monkeypatch.setattr("pytest_databases.docker.azure_blob.get_xdist_worker_num", lambda: worker_num)
-    monkeypatch.setattr("pytest_databases.docker.azure_blob.get_xdist_worker_count", lambda: worker_count)
     ensured_containers: list[str] = []
 
     def fake_ensure_container(**kwargs: Any) -> bool:
@@ -800,19 +798,18 @@ def test_azure_blob_tuning_fixtures_and_forwarding(
     assert run_kwargs["env"] == {"AZURITE_CUSTOM": "enabled"}
 
     mock_docker.reset_mock()
-    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_num", lambda: 1)
-    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_count", lambda: 2)
+    monkeypatch.setattr(azure_blob_mod, "get_xdist_worker_num", lambda: 4)
     with provide_azure_blob_service(
         mock_docker,
         azurite_in_memory=True,
         azure_blob_xdist_isolation_level="database",
-        azure_blob_default_container_name="pytest-databases-1",
+        azure_blob_default_container_name="pytest-databases-4",
         env=env_override,
-    ):
-        pass
+    ) as worker_svc:
+        assert worker_svc.account_name == DEFAULT_ACCOUNT_NAME
     worker_kwargs = mock_docker.run.call_args.kwargs
     assert type(worker_kwargs["env"]) is dict
-    assert "AZURITE_ACCOUNTS" in worker_kwargs["env"]
+    assert "AZURITE_ACCOUNTS" not in worker_kwargs["env"]
     assert worker_kwargs["env"]["AZURITE_CUSTOM"] == "enabled"
 
     mock_docker.reset_mock()

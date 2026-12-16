@@ -39,9 +39,9 @@ Usage Example
         assert row[0] == 1
 
 ``SpannerService.emulator_host`` formats ``host:port`` for ``SPANNER_EMULATOR_HOST``.
-During session startup, :func:`~pytest_databases.docker.spanner.configure_spanner_emulator_client_guards` sets
-``SPANNER_DISABLE_BUILTIN_METRICS`` to ``"true"`` when unset. It uses reference counting so nested callers share one
-guard.
+During ``pytest_configure`` and session startup in
+:func:`~pytest_databases.docker.spanner.configure_spanner_emulator_client_guards`, ``SPANNER_DISABLE_BUILTIN_METRICS``
+defaults to ``"true"`` when unset. The guard uses reference counting so nested callers share one guard.
 
 The guard lowers sync and async ``DatabaseSessionsManager._MAINTENANCE_THREAD_POLLING_INTERVAL`` to ``0.1`` seconds
 and restores it on exit. It raises session-manager loggers to ``WARNING`` and suppresses

@@ -194,6 +194,16 @@ Object Storage, Messaging, and Cloud Emulators
      - ``rustfs_service``
      - ``database``
      - :doc:`rustfs`
+   * - SeaweedFS
+     - ``pytest_databases.docker.seaweedfs``
+     - ``seaweedfs_service``
+     - ``database``
+     - :doc:`seaweedfs`
+   * - Garage
+     - ``pytest_databases.docker.garage``
+     - ``garage_service``
+     - ``database``
+     - :doc:`garage`
    * - Azure Blob Storage (Azurite)
      - ``pytest_databases.docker.azure_blob``
      - ``azure_blob_service``
@@ -272,6 +282,8 @@ Object Storage, Messaging, and Cloud Emulators
    elasticsearch
    minio
    rustfs
+   seaweedfs
+   garage
    azure_blob_storage
    redpanda
    rabbitmq

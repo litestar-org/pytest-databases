@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
+import importlib
 import os
 import re
 import tempfile
@@ -28,7 +29,7 @@ from pytest_databases.runtime import (
     default_host_from_base_url,
     resolve_container_runtime,
 )
-from pytest_databases.types import PostgresBackend, ServiceContainer, get_container_internal_ip
+from pytest_databases.types import PostgresBackend, PostgresServiceProtocol, ServiceContainer, get_container_internal_ip
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from docker.types import Ulimit
 
 __all__ = (
+    "CONTAINER_HOST_OVERRIDE_ENV",
     "MANAGED_LABEL",
     "NETWORK_LABEL",
     "OWNER_LABEL",
@@ -58,6 +60,7 @@ __all__ = (
     "get_docker_client",
     "get_docker_host",
     "has_active_owner_sessions",
+    "postgres_any_service",
     "pytest_addoption",
     "pytest_sessionfinish",
     "register_plugins",
@@ -70,6 +73,7 @@ __all__ = (
     "wait_for_container_health",
 )
 
+CONTAINER_HOST_OVERRIDE_ENV: str = "PYTEST_DATABASES_HOST"
 OWNER_LABEL = "pytest_databases.owner"
 SERVICE_LABEL = "pytest_databases.service"
 MANAGED_LABEL = "pytest_databases"
@@ -112,7 +116,8 @@ class ContainerService(AbstractContextManager):
         self._is_xdist = session is not None and get_xdist_worker_id() is not None
         self._runtime_config = runtime_config
         rootpath = session.config.rootpath if session is not None else Path.cwd()
-        self._owner_id = owner_id if owner_id is not None else derive_session_owner_id(rootpath)
+        namespace = _resolve_session_namespace(session.config) if session is not None else None
+        self._owner_id = owner_id if owner_id is not None else derive_session_owner_id(rootpath, namespace=namespace)
         self._run_id = self._derive_run_id(tmp_path)
         self._keep_containers = keep_containers
         self._owns_client = owns_client
@@ -255,6 +260,11 @@ class ContainerService(AbstractContextManager):
     def owner_id(self) -> str:
         """Deterministic session owner identifier."""
         return self._owner_id
+
+    @property
+    def client(self) -> DockerClient:
+        """Active Docker client managed by this service."""
+        return self._client
 
     @property
     def temp_dir(self) -> Path:
@@ -411,6 +421,9 @@ class ContainerService(AbstractContextManager):
         """
         if container_host != "127.0.0.1":
             return container_host
+        host_override = os.getenv(CONTAINER_HOST_OVERRIDE_ENV, "").strip()
+        if host_override:
+            return host_override
         if self._runtime_config is not None:
             return default_host_from_base_url(self._runtime_config.endpoint)
         return "127.0.0.1"
@@ -934,6 +947,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Backend selected by postgres_any_service ('docker' or 'embedded').",
     )
+    parser.addoption(
+        "--session-id",
+        action="store",
+        dest="session_id",
+        default=None,
+        help="Session namespace identifier for isolating concurrent pytest runs.",
+    )
     parser.addini(
         "container_runtime",
         help="Default container runtime (auto, docker, podman).",
@@ -948,6 +968,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addini(
         "postgres_backend",
         help="Default backend for postgres_any_service ('docker' or 'embedded').",
+        default="",
+    )
+    parser.addini(
+        "session_id",
+        help="Default session namespace identifier for isolating concurrent pytest runs.",
         default="",
     )
 
@@ -1282,6 +1307,21 @@ def docker_service(container_service: ContainerService) -> Generator[ContainerSe
     yield container_service
 
 
+@pytest.fixture(autouse=False, scope="session")
+def postgres_any_service(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[PostgresServiceProtocol, None, None]:
+    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
+
+    Yields:
+        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
+    """
+    embedded_pg_module = importlib.import_module("pytest_databases.embedded.postgres")
+    with embedded_pg_module.provide_postgres_any_service(request, tmp_path_factory) as service:
+        yield service
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[Any, Any, Any]:
     """Tear down all managed containers on root process completion.
@@ -1369,6 +1409,19 @@ def _remove_networks_by_filter(client: DockerClient, filters: dict[str, str | li
                 raise
 
 
+def _resolve_session_namespace(config: pytest.Config | None) -> str | None:
+    """Resolve optional session namespace override from ``--session-id`` CLI or ``session_id`` ini option."""
+    if config is None:
+        return None
+    cli_value = config.getoption("session_id", default=None)
+    if isinstance(cli_value, str) and cli_value.strip():
+        return cli_value.strip()
+    ini_value = config.getini("session_id")
+    if isinstance(ini_value, str) and ini_value.strip():
+        return ini_value.strip()
+    return None
+
+
 def _requested_runtime(config: pytest.Config) -> str | None:
     """Return the runtime requested through ``--container-runtime`` or the ``container_runtime`` ini option.
 
@@ -1393,7 +1446,10 @@ def _cleanup_session_containers(session: pytest.Session, ctrl_file: Path) -> Non
         session: The completing pytest session.
         ctrl_file: The session control file written by the first container service.
     """
-    owner_id = ctrl_file.read_text(encoding="utf-8").strip() or derive_session_owner_id(session.config.rootpath)
+    owner_id = ctrl_file.read_text(encoding="utf-8").strip() or derive_session_owner_id(
+        session.config.rootpath,
+        namespace=_resolve_session_namespace(session.config),
+    )
     run_id = ContainerService._derive_run_id(ctrl_file.parent)
     run_key = (owner_id, run_id)
     if run_key in _COMPLETED_SESSION_RUNS:

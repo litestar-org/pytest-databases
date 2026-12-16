@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import pytest
+from docker.errors import APIError
 
 from pytest_databases.helpers import PostgresConnectionSupport, env_port, tcp_port_open
 from pytest_databases.types import ServiceContainer
@@ -112,9 +113,7 @@ def provide_pgbouncer_service(
         msg = f"Invalid PgBouncer pool_mode {pool_mode!r}; expected one of {sorted(_VALID_POOL_MODES)}."
         raise ValueError(msg)
 
-    upstream_ip = postgres_service.internal_ip()
     container_env: dict[str, str] = {
-        "DB_HOST": upstream_ip,
         "DB_PORT": str(_PGBOUNCER_INTERNAL_PORT),
         "DB_USER": postgres_service.user,
         "DB_PASSWORD": postgres_service.password,
@@ -125,6 +124,25 @@ def provide_pgbouncer_service(
         "MAX_CLIENT_CONN": "64",
         "DEFAULT_POOL_SIZE": "16",
     }
+    network_name: str | None = None
+    upstream_container = getattr(postgres_service, "container", None)
+    ensure_network = getattr(docker_service, "ensure_network", None)
+    docker_client = getattr(docker_service, "client", None)
+    if callable(ensure_network) and docker_client is not None and upstream_container is not None:
+        candidate_network = ensure_network(name or f"pgbouncer-{pool_mode}")
+        if isinstance(candidate_network, str) and candidate_network:
+            upstream_alias = f"pgbouncer-upstream-{pool_mode}"
+            try:
+                docker_client.networks.get(candidate_network).connect(upstream_container, aliases=[upstream_alias])
+            except APIError as exc:
+                if exc.status_code not in {403, 409}:
+                    raise
+            network_name = candidate_network
+            container_env["DB_HOST"] = upstream_alias
+
+    if "DB_HOST" not in container_env:
+        container_env["DB_HOST"] = postgres_service.internal_ip()
+
     if env:
         container_env.update(env)
 
@@ -145,6 +163,7 @@ def provide_pgbouncer_service(
         timeout=timeout,
         pause=pause,
         host_port=host_port,
+        network=network_name,
     ) as service:
         yield PgBouncerService(
             container=service.container,

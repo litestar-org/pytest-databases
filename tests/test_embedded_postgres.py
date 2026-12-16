@@ -745,6 +745,8 @@ def test_embedded_postgres_shared_cluster_and_prepare_database(
         30.0,
         None,
         None,
+        None,
+        None,
     )
     assert next(gen) is not None
     with pytest.raises(StopIteration):
@@ -2274,7 +2276,14 @@ def test_embedded_postgres_tuning_forwarding_private_and_shared(
     ):
         pass
 
-    assert init_calls == [{"user": "postgres", "locale": "C.UTF-8", "postgresql_conf": {"work_mem": "16MB"}}]
+    assert init_calls == [
+        {
+            "user": "postgres",
+            "locale": "C.UTF-8",
+            "postgresql_conf": {"work_mem": "16MB"},
+            "initdb_args": None,
+        }
+    ]
     assert start_calls[0]["startup_timeout"] == pytest.approx(42.5)
 
 
@@ -2519,6 +2528,94 @@ def test_embedded_session_external_postgres_overrides_win_over_defaults(
         assert captured[0]["user"] == {expected_user!r}
         assert captured[0]["database"] == {expected_database!r}
         assert captured[0]["isolation"] == {expected_isolation!r}
+    """)
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
+    result.assert_outcomes(passed=1)
+
+
+def test_embedded_postgres_init_sql_and_initdb_args(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pytester: pytest.Pytester,
+) -> None:
+    """Verify ``embedded_postgres_init_sql`` and ``embedded_postgres_initdb_args`` defaults, forwarding, and validation."""
+    assert unwrap_fixture(embedded_mod.embedded_postgres_init_sql)() is None
+    assert unwrap_fixture(embedded_mod.embedded_postgres_initdb_args)() is None
+
+    binaries = embedded_mod.PostgresBinaries(initdb=tmp_path / "initdb", postgres=tmp_path / "postgres")
+    with pytest.raises(TypeError, match="initdb_args must be a sequence"):
+        embedded_mod.init_cluster(binaries, tmp_path / "bad_cluster", initdb_args="--data-checksums")  # type: ignore[arg-type]
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        captured_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(embedded_mod.subprocess, "run", fake_run)
+    data_dir = tmp_path / "ok_cluster"
+    embedded_mod.init_cluster(binaries, data_dir, locale="C.UTF-8", initdb_args=["--data-checksums"])
+    assert captured_cmds == [
+        [
+            str(binaries.initdb),
+            "-D",
+            str(data_dir),
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "--no-sync",
+            "--encoding=UTF8",
+            "--locale=C.UTF-8",
+            "--data-checksums",
+        ]
+    ]
+
+    pytester.makepyfile("""
+    from contextlib import contextmanager
+    import pytest
+    import pytest_databases.embedded.postgres as ep_mod
+    from pytest_databases.embedded.postgres import EmbeddedPostgresService, PostgresBinaries
+
+    pytest_plugins = ["pytest_databases.docker.postgres"]
+    captured = []
+
+    @pytest.fixture(scope="session")
+    def postgres_init_sql():
+        return ["CREATE TABLE via_pg (id int);"]
+
+    @pytest.fixture(scope="session")
+    def embedded_postgres_initdb_args():
+        return ["--data-checksums"]
+
+    @pytest.fixture(autouse=True, scope="session")
+    def mock_emb(tmp_path_factory):
+        d = tmp_path_factory.mktemp("emb_init_args")
+        bins = PostgresBinaries(initdb=d / "initdb", postgres=d / "postgres")
+        orig_res = ep_mod.resolve_postgres_binaries
+        orig_yield = ep_mod._yield_session_embedded_service
+
+        @contextmanager
+        def fake_yield(_tpf, **kwargs):
+            captured.append(kwargs)
+            yield EmbeddedPostgresService(
+                host="127.0.0.1",
+                port=55437,
+                user=kwargs["user"],
+                database=kwargs["database"],
+                data_dir=d,
+                binaries=bins,
+            )
+
+        ep_mod.resolve_postgres_binaries = lambda *a, **kw: bins
+        ep_mod._yield_session_embedded_service = fake_yield
+        yield
+        ep_mod.resolve_postgres_binaries = orig_res
+        ep_mod._yield_session_embedded_service = orig_yield
+
+    def test_forwarded(postgres_any_service):
+        assert len(captured) == 1
+        assert captured[0]["init_sql"] == ["CREATE TABLE via_pg (id int);"]
+        assert captured[0]["initdb_args"] == ["--data-checksums"]
     """)
     result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases", "--postgres-backend=embedded")
     result.assert_outcomes(passed=1)

@@ -183,6 +183,7 @@ def test_mysql_modern_service_fixture_contracts(
     "service_fixture",
     [
         "mysql_8_service",
+        "mysql_84_service",
         "mysql_56_service",
         "mysql_57_service",
         "mysql_97_service",

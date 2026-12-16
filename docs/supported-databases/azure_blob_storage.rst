@@ -47,7 +47,7 @@ Available Fixtures
 * ``azure_blob_mem_limit``: Optional container memory limit such as ``"1g"`` (default ``None``, env ``AZURE_BLOB_MEM_LIMIT``).
 * ``azure_blob_env``: Optional extra container environment variables (default ``None``).
 * ``azure_blob_platform``: Optional container platform override such as ``"linux/amd64"`` (default ``None``, env ``AZURE_BLOB_PLATFORM``).
-* ``xdist_azure_blob_isolation_level``: Worker isolation mode: ``"database"`` (default, per-worker account and default container) or ``"server"`` (per-worker container).
+* ``xdist_azure_blob_isolation_level``: Worker isolation mode: ``"database"`` (default, per-worker default blob container on ``devstoreaccount1``) or ``"server"`` (per-worker container).
 * ``azure_blob_xdist_isolation_level``: Deprecated alias for ``xdist_azure_blob_isolation_level``. Removal in ``v1.0.0``.
 * ``azure_blob_service``: Yields an :class:`~pytest_databases.docker.azure_blob.AzureBlobService` instance.
 * ``azure_blob_default_container_name``: Default container created on startup (default ``"pytest-databases"``, env ``AZURE_BLOB_DEFAULT_CONTAINER_NAME``). Under xdist ``"database"`` isolation, ``-<worker>`` is appended.
