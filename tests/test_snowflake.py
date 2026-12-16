@@ -27,7 +27,7 @@ from pytest_databases.docker.snowflake import (
     snowflake_wire_compat,
 )
 from pytest_databases.helpers import http_request, send_http_request
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -140,29 +140,12 @@ def _service(**overrides: Any) -> SnowflakeService:
 
 def test_plugin_imports_without_snowflake_clients(pytester: pytest.Pytester) -> None:
     """Ensure the Snowflake module imports cleanly when snowflake packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"snowflake"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.snowflake")
-            assert module.SnowflakeService
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.snowflake",
+        ("snowflake",),
+        expected_attrs=("SnowflakeService",),
+    )
 
 
 @pytest.mark.parametrize("healthy", [True, False])
@@ -525,7 +508,7 @@ def test_provide_snowflake_service_rejects_invalid_identifiers() -> None:
     container_service.run.assert_not_called()
 
 
-def test_snowflake_contract_fixtures(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
+def test_snowflake_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
     """Verify default values of Snowflake image, credentials, schema, wire_compat, and isolation fixtures."""
     for var in (
         "PYTEST_XDIST_WORKER",
@@ -541,35 +524,17 @@ def test_snowflake_contract_fixtures(pytester: pytest.Pytester, monkeypatch: Mon
     ):
         monkeypatch.delenv(var, raising=False)
 
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.snowflake"]
-
-    def test_contract(
-        snowflake_image,
-        snowflake_user,
-        snowflake_password,
-        snowflake_account,
-        snowflake_database,
-        snowflake_schema,
-        snowflake_warehouse,
-        snowflake_role,
-        snowflake_wire_compat,
-        xdist_snowflake_isolation_level,
-    ) -> None:
-        assert snowflake_image == {DEFAULT_SNOWFLAKE_IMAGE!r}
-        assert snowflake_user == "embucket"
-        assert snowflake_password == "embucket"
-        assert snowflake_account == "embucket"
-        assert snowflake_database == "embucket"
-        assert snowflake_schema == "public"
-        assert snowflake_warehouse == "embucket"
-        assert snowflake_role == "sysadmin"
-        assert snowflake_wire_compat is True
-        assert xdist_snowflake_isolation_level == "database"
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    isolation_level = unwrap_fixture(snowflake.xdist_snowflake_isolation_level)()
+    assert unwrap_fixture(snowflake.snowflake_image)() == DEFAULT_SNOWFLAKE_IMAGE
+    assert unwrap_fixture(snowflake.snowflake_user)() == "embucket"
+    assert unwrap_fixture(snowflake.snowflake_password)() == "embucket"
+    assert unwrap_fixture(snowflake.snowflake_account)() == "embucket"
+    assert unwrap_fixture(snowflake.snowflake_database)() == "embucket"
+    assert unwrap_fixture(snowflake.snowflake_schema)(isolation_level) == "public"
+    assert unwrap_fixture(snowflake.snowflake_warehouse)() == "embucket"
+    assert unwrap_fixture(snowflake.snowflake_role)() == "sysadmin"
+    assert unwrap_fixture(snowflake_wire_compat)() is True
+    assert isolation_level == "database"
 
 
 def test_snowflake_service_live(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
@@ -598,8 +563,7 @@ def test_snowflake_service_live(pytester: pytest.Pytester, monkeypatch: MonkeyPa
 @pytest.mark.xdist_group(name="snowflake_nested_xdist")
 def test_snowflake_service_live_xdist_database_isolation(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
     """Under xdist with ``database`` isolation, workers share one container and query their own schema."""
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT", "SNOWFLAKE_SCHEMA"):
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("SNOWFLAKE_SCHEMA", raising=False)
     monkeypatch.setenv("SNOWFLAKE_RECORD_DIR", str(pytester.path))
     pytester.makepyfile("""
     import json

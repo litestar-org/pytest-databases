@@ -17,7 +17,7 @@ from pytest_databases.docker.mongodb import (
     provide_mongodb_service,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import run_recording_deprecations, unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -27,26 +27,12 @@ if TYPE_CHECKING:
 
 def test_plugin_imports_without_pymongo(pytester: pytest.Pytester) -> None:
     """Verify mongodb plugin imports cleanly without pymongo installed."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "pymongo" or name.startswith("pymongo."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.mongodb
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.mongodb",
+        ("pymongo",),
+        expected_attrs=("MongoDBService", "provide_mongodb_service", "mongodb_service"),
+    )
 
 
 @pytest.mark.parametrize(

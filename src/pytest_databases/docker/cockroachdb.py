@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import build_service_url, exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer
@@ -41,44 +41,12 @@ COCKROACHDB_USER = "root"
 COCKROACHDB_DATABASE = "pytest_databases"
 
 
-def _default_cockroach_driver_opts() -> dict[str, str]:
-    """Return a fresh copy of default insecure CockroachDB libpq driver options."""
-    return {"sslmode": "disable"}
-
-
-def exec_cockroach_sql(
-    container: Container,
-    sql: str,
-    *,
-    database: str = "defaultdb",
-) -> tuple[int, bytes]:
-    """Execute SQL inside a CockroachDB container using ``cockroach sql --insecure``.
-
-    Returns:
-        Tuple of ``(exit_code, output_bytes)``.
-    """
-    try:
-        result = container.exec_run([
-            "cockroach",
-            "sql",
-            "--insecure",
-            "--host=localhost:26257",
-            f"--database={database}",
-            "--format=tsv",
-            "-e",
-            sql,
-        ])
-    except (APIError, NotFound) as exc:
-        return -1, str(exc).encode()
-    return result.exit_code if result.exit_code is not None else -1, exec_output_to_bytes(result.output)
-
-
 @dataclasses.dataclass
 class CockroachDBService(ServiceContainer):
     """Service handle for a running CockroachDB container."""
 
     database: str
-    driver_opts: dict[str, str] = dataclasses.field(default_factory=_default_cockroach_driver_opts)
+    driver_opts: dict[str, str] = dataclasses.field(default_factory=lambda: {"sslmode": "disable"})
     user: str = COCKROACHDB_USER
 
     @property
@@ -140,6 +108,33 @@ class CockroachDBService(ServiceContainer):
             Tuple of ``(exit_code, output_bytes)``.
         """
         return exec_cockroach_sql(self.container, sql, database=database or self.database)
+
+
+def exec_cockroach_sql(
+    container: Container,
+    sql: str,
+    *,
+    database: str = "defaultdb",
+) -> tuple[int, bytes]:
+    """Execute SQL inside a CockroachDB container using ``cockroach sql --insecure``.
+
+    Returns:
+        Tuple of ``(exit_code, output_bytes)``.
+    """
+    try:
+        result = container.exec_run([
+            "cockroach",
+            "sql",
+            "--insecure",
+            "--host=localhost:26257",
+            f"--database={database}",
+            "--format=tsv",
+            "-e",
+            sql,
+        ])
+    except APIError as exc:
+        return -1, str(exc).encode()
+    return result.exit_code if result.exit_code is not None else -1, exec_output_to_bytes(result.output)
 
 
 @contextlib.contextmanager

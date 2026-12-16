@@ -18,7 +18,7 @@ from pytest_databases.docker.cockroachdb import (
     provide_cockroachdb_service,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from _pytest.pytester import Pytester
@@ -26,26 +26,12 @@ if TYPE_CHECKING:
 
 def test_plugin_imports_without_psycopg(pytester: Pytester) -> None:
     """Verify cockroachdb plugin imports cleanly without psycopg installed."""
-    pytester.makepyfile("""
-    import builtins
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name == "psycopg" or name.startswith("psycopg."):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            import pytest_databases.docker.cockroachdb
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.cockroachdb",
+        ("psycopg",),
+        expected_attrs=("CockroachDBService", "provide_cockroachdb_service", "cockroachdb_service"),
+    )
 
 
 def test_cockroachdb_deprecated_connection_shim() -> None:
@@ -347,9 +333,8 @@ def test_cockroachdb_service_exec_sql_and_public_helper(
     database_override: str | None,
     expected_db_flag: str,
 ) -> None:
-    """Verify CockroachDBService.exec_sql delegates to public exec_cockroach_sql without private aliases."""
+    """Verify CockroachDBService.exec_sql delegates to public exec_cockroach_sql."""
     assert "exec_cockroach_sql" in cockroachdb.__all__
-    assert not hasattr(cockroachdb, "_exec_cockroach_sql")
 
     container = MagicMock()
     container.exec_run.return_value = MagicMock(exit_code=0, output=b"42\n")

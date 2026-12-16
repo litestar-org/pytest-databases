@@ -12,7 +12,7 @@ from docker.errors import APIError, NotFound
 from pytest_databases.docker import rabbitmq
 from pytest_databases.docker.rabbitmq import RabbitMQService
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -48,29 +48,12 @@ def assert_round_trip(service, queue):
 
 def test_plugin_imports_without_amqp_clients(pytester: pytest.Pytester) -> None:
     """Ensure the RabbitMQ module imports cleanly when AMQP client packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"aio_pika", "amqp", "kombu", "pika"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.rabbitmq")
-            assert module.RabbitMQService
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.rabbitmq",
+        ("aio_pika", "amqp", "kombu", "pika"),
+        expected_attrs=("RabbitMQService", "provide_rabbitmq_service", "rabbitmq_service"),
+    )
 
 
 def test_rabbitmq_service_urls_escape_credentials() -> None:

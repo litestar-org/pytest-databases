@@ -419,18 +419,37 @@ class _ExecRunKwargs(TypedDict, total=False):
     environment: dict[str, str]
 
 
+def _normalize_relative_archive_parts(
+    raw_path: str,
+    *,
+    allow_empty: bool = False,
+    absolute_message: str,
+    traversal_message: str,
+) -> tuple[str, ...]:
+    """Normalize ``raw_path`` into relative POSIX path segments and reject absolute or traversing paths."""
+    normalized = raw_path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if posixpath.isabs(normalized):
+        raise ValueError(absolute_message)
+    trimmed = normalized.rstrip("/")
+    if not trimmed or trimmed == ".":
+        if allow_empty:
+            return ()
+        raise ValueError(absolute_message if not trimmed else traversal_message)
+    parts = tuple(part for part in trimmed.split("/") if part and part != ".")
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError(traversal_message)
+    return parts
+
+
 def _validate_relative_archive_path(raw_path: str) -> str:
     """Validate and normalize a relative POSIX archive member name."""
-    stripped = raw_path.replace("\\", "/")
-    while stripped.startswith("./"):
-        stripped = stripped[2:]
-    if not stripped or stripped.startswith("/"):
-        msg = f"Archive path must be a non-empty relative path, got {raw_path!r}"
-        raise ValueError(msg)
-    parts = [part for part in stripped.split("/") if part and part != "."]
-    if not parts or any(part == ".." for part in parts):
-        msg = f"Unsafe archive path containing parent traversal: {raw_path!r}"
-        raise ValueError(msg)
+    parts = _normalize_relative_archive_parts(
+        raw_path,
+        absolute_message=f"Archive path must be a non-empty relative path, got {raw_path!r}",
+        traversal_message=f"Unsafe archive path containing parent traversal: {raw_path!r}",
+    )
     return "/".join(parts)
 
 
@@ -463,39 +482,29 @@ def _build_tar_archive(
 
 def _extract_safe_member_parts(member: tarfile.TarInfo, *, strip_components: bool) -> tuple[str, ...]:
     """Validate ``member.name`` and return relative path segments inside the destination directory."""
-    raw_name = member.name.replace("\\", "/")
-    while raw_name.startswith("./"):
-        raw_name = raw_name[2:]
-    trimmed = raw_name.rstrip("/")
-    if not trimmed or trimmed == ".":
+    parts = _normalize_relative_archive_parts(
+        member.name,
+        allow_empty=True,
+        absolute_message=f"Unsafe absolute archive member path: {member.name!r}",
+        traversal_message=f"Unsafe archive member path containing traversal: {member.name!r}",
+    )
+    if not parts:
         return ()
-    if raw_name.startswith("/"):
-        msg = f"Unsafe absolute archive member path: {member.name!r}"
-        raise ValueError(msg)
-    raw_parts = [part for part in trimmed.split("/") if part and part != "."]
-    if any(part == ".." for part in raw_parts):
-        msg = f"Unsafe archive member path containing traversal: {member.name!r}"
-        raise ValueError(msg)
     if strip_components:
-        if len(raw_parts) > 1:
-            return tuple(raw_parts[1:])
+        if len(parts) > 1:
+            return parts[1:]
         if member.isdir():
             return ()
-    return tuple(raw_parts)
+    return parts
 
 
 def _extract_safe_hardlink_target(member: tarfile.TarInfo, *, strip_components: bool) -> str:
     """Validate a tar hardlink target and optionally strip its leading path segment."""
-    raw_link = member.linkname.replace("\\", "/")
-    while raw_link.startswith("./"):
-        raw_link = raw_link[2:]
-    if not raw_link or posixpath.isabs(raw_link):
-        msg = f"Unsafe absolute link target in archive member {member.name!r}: {member.linkname!r}"
-        raise ValueError(msg)
-    parts = [part for part in raw_link.rstrip("/").split("/") if part and part != "."]
-    if not parts or any(part == ".." for part in parts):
-        msg = f"Unsafe link target escaping destination in {member.name!r}: {member.linkname!r}"
-        raise ValueError(msg)
+    parts = _normalize_relative_archive_parts(
+        member.linkname,
+        absolute_message=f"Unsafe absolute link target in archive member {member.name!r}: {member.linkname!r}",
+        traversal_message=f"Unsafe link target escaping destination in {member.name!r}: {member.linkname!r}",
+    )
     if strip_components and len(parts) > 1:
         parts = parts[1:]
     return "/".join(parts)

@@ -27,7 +27,7 @@ from pytest_databases.docker.sybase import (
     sybase_freetds_alias,
     validate_sybase_database_name,
 )
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from pytest_databases.types import XdistIsolationLevel
@@ -52,28 +52,12 @@ ISQL_LOCALIZATION_ERROR = (
 
 def test_plugin_imports_without_sybase_clients(pytester: pytest.Pytester) -> None:
     """Verify sybase module loads without requiring pymssql or other drivers."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"pymssql", "_mssql"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.sybase")
-            assert module.SybaseService
-        finally:
-            builtins.__import__ = original_import
-    """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.sybase",
+        ("pymssql", "_mssql"),
+        expected_attrs=("SybaseService",),
+    )
 
 
 def test_sybase_service_dataclass_properties() -> None:
@@ -370,10 +354,8 @@ def test_provide_sybase_service_timeout_diagnostics(monkeypatch: pytest.MonkeyPa
     assert "MYSYBASE failed" in message
 
 
-def test_sybase_service_live(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sybase_service_live(pytester: pytest.Pytester) -> None:
     """Start Sybase ASE without xdist and run SQL through the in-container isql."""
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
-        monkeypatch.delenv(var, raising=False)
     pytester.makepyfile("""
     from pytest_databases.docker.sybase import SybaseService
 
@@ -393,10 +375,8 @@ def test_sybase_service_live(pytester: pytest.Pytester, monkeypatch: pytest.Monk
     result.assert_outcomes(passed=1)
 
 
-def test_sybase_service_live_database_isolation(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sybase_service_live_database_isolation(pytester: pytest.Pytester) -> None:
     """Start one Sybase ASE container for two xdist workers and check each worker uses its own database."""
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
-        monkeypatch.delenv(var, raising=False)
     pytester.makepyfile("""
     from pytest_databases.docker.sybase import SybaseService
     from pytest_databases.helpers import get_xdist_worker_num

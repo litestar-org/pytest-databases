@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import env_port, exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
@@ -100,7 +100,7 @@ def exec_doltgres_psql(
             ],
             environment={"PGPASSWORD": password},
         )
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     return result.exit_code if result.exit_code is not None else -1, exec_output_to_bytes(result.output)
 
@@ -130,7 +130,7 @@ def provide_doltgres_service(
     def check(_service: ServiceContainer) -> bool:
         try:
             init_res = _service.container.exec_run(["test", "-f", "/var/lib/doltgres/.init_completed"])
-        except (APIError, NotFound):
+        except APIError:
             return False
         if init_res.exit_code != 0:
             return False

@@ -8,36 +8,35 @@ import shlex
 import time
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
-from pytest_databases._service import DockerService, ServiceContainer
 from pytest_databases.helpers import (
     build_service_url,
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
-    read_init_scripts,
     resolve_legacy_platform,
-    run_container_init_once,
-    simple_string_hash,
+    run_container_init_scripts,
     tcp_port_open,
 )
+from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
+    from pathlib import Path
 
     from docker.models.containers import Container
 
+    from pytest_databases._service import DockerService
     from pytest_databases.types import XdistIsolationLevel
 
 _DB_INIT_LOCK_TIMEOUT: float = 180.0
 
-__all__ = [
+__all__ = (
     "MySQLService",
     "exec_mysql",
     "mysql_8_service",
@@ -57,7 +56,7 @@ __all__ = [
     "platform",
     "provide_mysql_service",
     "xdist_mysql_isolation_level",
-]
+)
 
 
 @dataclass
@@ -164,7 +163,7 @@ def exec_mysql(
     env = {"MYSQL_PWD": password} if password else None
     try:
         result = container.exec_run(cmd, environment=env)
-    except (APIError, NotFound) as exc:
+    except APIError as exc:
         return -1, str(exc).encode()
     code = result.exit_code if result.exit_code is not None else -1
     return code, exec_output_to_bytes(result.output)
@@ -242,7 +241,6 @@ def provide_mysql_service(
         host_port=host_port,
         tmpfs=tmpfs,
     ) as service:
-        lock_path = _resolve_db_init_lock_path(docker_service, service.container)
         _provision_mysql_database(
             service.container,
             fixture_name=resolved_name,
@@ -250,7 +248,7 @@ def provide_mysql_service(
             user=effective_user,
             password=effective_password,
             root_password=effective_root_password,
-            lock_path=lock_path,
+            lock_dir=docker_service.temp_dir,
         )
         _apply_mysql_init_sql(
             service.container,
@@ -541,16 +539,6 @@ def _build_mysql_env(
     return container_env
 
 
-def _resolve_db_init_lock_path(docker_service: DockerService, container: Container) -> Path | None:
-    """Resolve the cross-worker lock file path for container database initialization."""
-    container_id = getattr(container, "id", None)
-    if not isinstance(container_id, str) or not container_id.strip():
-        return None
-    temp_dir = Path(docker_service.temp_dir)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    return temp_dir / f"{container_id.strip()}_db_init.lock"
-
-
 def _provision_mysql_database(
     container: Container,
     *,
@@ -559,7 +547,7 @@ def _provision_mysql_database(
     user: str,
     password: str,
     root_password: str,
-    lock_path: Path | None = None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Ensure ``db_name`` exists and ``user`` has global privileges and verified login access."""
     quoted_db = _quote_mysql_identifier(db_name)
@@ -570,13 +558,13 @@ def _provision_mysql_database(
             "FLUSH PRIVILEGES",
         ))
     setup_sql = "; ".join(setup_parts) + ";"
-    lock_context: contextlib.AbstractContextManager[object] = (
-        filelock.FileLock(str(lock_path), timeout=_DB_INIT_LOCK_TIMEOUT)
-        if lock_path is not None
-        else contextlib.nullcontext()
-    )
     last_err = b""
-    with lock_context:
+    with container_file_lock(
+        container,
+        "{container_id}_db_init.lock",
+        lock_dir=lock_dir,
+        timeout=_DB_INIT_LOCK_TIMEOUT,
+    ):
         for attempt in range(15):
             setup_code, setup_out = exec_mysql(container, setup_sql, user="root", password=root_password, batch=False)
             if setup_code == 0:
@@ -602,27 +590,21 @@ def _apply_mysql_init_sql(
     db_name: str,
     root_password: str,
     init_sql: str | Path | Sequence[str | Path] | None,
-    lock_dir: Path | None = None,
+    lock_dir: Path | str | None = None,
 ) -> None:
     """Execute ``init_sql`` statements once per ``(container, db_name)`` as ``root``."""
-    statements = read_init_scripts(init_sql)
-    if not statements:
-        return
-    fingerprint = simple_string_hash("\n;\n".join(statements))
-
-    def _run() -> None:
-        for statement in statements:
-            code, output = exec_mysql(
-                container,
-                statement,
-                user="root",
-                password=root_password,
-                database=db_name,
-                batch=False,
-            )
-            if code != 0:
-                detail = output.decode(errors="replace").strip()
-                msg = f"MySQL init_sql failed on database {db_name!r} (exit {code}): {detail}"
-                raise RuntimeError(msg)
-
-    run_container_init_once(container, f"mysql:{db_name}", fingerprint, _run, lock_dir=lock_dir)
+    run_container_init_scripts(
+        container,
+        f"mysql:{db_name}",
+        init_sql,
+        lambda statement: exec_mysql(
+            container,
+            statement,
+            user="root",
+            password=root_password,
+            database=db_name,
+            batch=False,
+        ),
+        error_prefix=f"MySQL init_sql failed on database {db_name!r}",
+        lock_dir=lock_dir,
+    )

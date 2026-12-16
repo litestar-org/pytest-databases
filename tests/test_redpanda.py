@@ -11,7 +11,7 @@ import pytest
 
 from pytest_databases.docker import redpanda
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -63,28 +63,12 @@ def round_trip(service, suffix):
 
 def test_plugin_imports_without_kafka_clients(pytester: pytest.Pytester) -> None:
     """Ensure the Redpanda module imports cleanly when Kafka client packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.startswith(("confluent_kafka", "kafka")):
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.redpanda")
-            assert module.DEFAULT_REDPANDA_IMAGE
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.redpanda",
+        ("confluent_kafka", "kafka"),
+        expected_attrs=("DEFAULT_REDPANDA_IMAGE", "RedpandaService", "provide_redpanda_service", "redpanda_service"),
+    )
 
 
 def test_public_contract_and_environment_overrides(monkeypatch: MonkeyPatch) -> None:

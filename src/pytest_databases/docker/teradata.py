@@ -53,8 +53,48 @@ DEFAULT_TERADATA_PASSWORD = "dbc"
 DEFAULT_TERADATA_STARTUP_TIMEOUT = 300.0
 
 
+class _TeradataConnectionMixin:
+    """Shared Teradata connection metadata properties for container and external services."""
+
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str | None
+    logmech: str | None
+    logdata: str | None
+    sslmode: str | None
+    encryptdata: str | None
+    tmode: str | None
+
+    @property
+    def dbs_port(self) -> str:
+        """Port number formatted as a string for ``teradatasql.connect``."""
+        return str(self.port)
+
+    @property
+    def connection_config(self) -> dict[str, str]:
+        """Dictionary of connection parameters compatible with ``teradatasql.connect`` and ``sqlspec``."""
+        config: dict[str, str] = {
+            "host": self.host,
+            "dbs_port": self.dbs_port,
+            "user": self.user,
+            "password": self.password,
+        }
+        optional_fields = {
+            "database": self.database,
+            "logmech": self.logmech,
+            "logdata": self.logdata,
+            "sslmode": self.sslmode,
+            "encryptdata": self.encryptdata,
+            "tmode": self.tmode,
+        }
+        config.update({key: value for key, value in optional_fields.items() if value is not None})
+        return config
+
+
 @dataclass
-class TeradataService(ServiceContainer):
+class TeradataService(ServiceContainer, _TeradataConnectionMixin):
     """Connection metadata for a BYO Teradata Vantage container service."""
 
     user: str
@@ -66,30 +106,9 @@ class TeradataService(ServiceContainer):
     encryptdata: str | None = None
     tmode: str | None = None
 
-    @property
-    def dbs_port(self) -> str:
-        """Port number formatted as a string for ``teradatasql.connect``."""
-        return str(self.port)
-
-    @property
-    def connection_config(self) -> dict[str, str]:
-        """Dictionary of connection parameters compatible with ``teradatasql.connect`` and ``sqlspec``."""
-        return _build_connection_config(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            password=self.password,
-            database=self.database,
-            logmech=self.logmech,
-            logdata=self.logdata,
-            sslmode=self.sslmode,
-            encryptdata=self.encryptdata,
-            tmode=self.tmode,
-        )
-
 
 @dataclass
-class ExternalTeradataService:
+class ExternalTeradataService(_TeradataConnectionMixin):
     """Connection metadata for an external Teradata Vantage VM or cloud endpoint."""
 
     host: str
@@ -102,27 +121,6 @@ class ExternalTeradataService:
     sslmode: str | None = None
     encryptdata: str | None = None
     tmode: str | None = None
-
-    @property
-    def dbs_port(self) -> str:
-        """Port number formatted as a string for ``teradatasql.connect``."""
-        return str(self.port)
-
-    @property
-    def connection_config(self) -> dict[str, str]:
-        """Dictionary of connection parameters compatible with ``teradatasql.connect`` and ``sqlspec``."""
-        return _build_connection_config(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            password=self.password,
-            database=self.database,
-            logmech=self.logmech,
-            logdata=self.logdata,
-            sslmode=self.sslmode,
-            encryptdata=self.encryptdata,
-            tmode=self.tmode,
-        )
 
 
 @contextmanager
@@ -495,38 +493,6 @@ def teradata_external_service(
         timeout=teradata_startup_timeout,
     ) as service:
         yield service
-
-
-def _build_connection_config(
-    *,
-    host: str,
-    port: int,
-    user: str,
-    password: str,
-    database: str | None,
-    logmech: str | None,
-    logdata: str | None,
-    sslmode: str | None,
-    encryptdata: str | None,
-    tmode: str | None,
-) -> dict[str, str]:
-    """Build a dictionary of Teradata connection parameters, omitting unset optional values."""
-    config: dict[str, str] = {
-        "host": host,
-        "dbs_port": str(port),
-        "user": user,
-        "password": password,
-    }
-    optional_fields = {
-        "database": database,
-        "logmech": logmech,
-        "logdata": logdata,
-        "sslmode": sslmode,
-        "encryptdata": encryptdata,
-        "tmode": tmode,
-    }
-    config.update({key: value for key, value in optional_fields.items() if value is not None})
-    return config
 
 
 def _is_teradata_ready(service: ServiceContainer) -> bool:

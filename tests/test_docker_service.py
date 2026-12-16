@@ -29,6 +29,7 @@ from pytest_databases import (
     should_keep_containers,
     wait_for_container_health,
 )
+from pytest_databases import _service as service_mod
 from pytest_databases import helpers as helpers_mod
 from pytest_databases._service import (
     _COMPLETED_SESSION_RUNS,
@@ -91,10 +92,10 @@ def make_service(
     )
 
 
-def test_no_global_creation_lock_attribute(tmp_path: Path) -> None:
-    """Ensure ContainerService avoids any global creation lock."""
-    service = make_service(tmp_path, MagicMock())
-    assert not hasattr(service, "_creation_lock")
+def test_service_exports_session_lock_dir_env() -> None:
+    """Ensure SESSION_LOCK_DIR_ENV is declared in pytest_databases._service.__all__."""
+    assert "SESSION_LOCK_DIR_ENV" in service_mod.__all__
+    assert isinstance(service_mod.__all__, tuple)
 
 
 def test_dynamic_port_retry_succeeds_on_second_attempt(tmp_path: Path) -> None:

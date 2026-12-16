@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from pytest_databases._service import ContainerService
 
-__all__ = [
+__all__ = (
     "DEFAULT_REDPANDA_IMAGE",
     "REDPANDA_EXTERNAL_PORT",
     "REDPANDA_INTERNAL_PORT",
@@ -30,7 +30,7 @@ __all__ = [
     "redpanda_port",
     "redpanda_service",
     "xdist_redpanda_isolation_level",
-]
+)
 
 DEFAULT_REDPANDA_IMAGE = "docker.redpanda.com/redpandadata/redpanda:v26.1.13"
 REDPANDA_INTERNAL_PORT = 9092

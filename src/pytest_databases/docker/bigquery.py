@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import email.message
 import http.client
 import importlib
-import io
 import json
 import os
-import urllib.error
 import warnings
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -16,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from pytest_databases.helpers import get_xdist_worker_num, http_request, resolve_legacy_platform
+from pytest_databases.helpers import get_xdist_worker_num, http_request, raise_for_http_status, resolve_legacy_platform
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
@@ -137,8 +134,7 @@ def query_bigquery_emulator(
         headers={"Content-Type": "application/json"},
         timeout=timeout,
     )
-    if status >= 400:
-        raise urllib.error.HTTPError(url, status, f"HTTP {status}", email.message.Message(), io.BytesIO(resp_body))
+    raise_for_http_status(url, status, resp_body)
     parsed = json.loads(resp_body.decode("utf-8"))
     if not isinstance(parsed, dict):
         msg = f"Expected JSON object from BigQuery emulator query endpoint, got {type(parsed).__name__}"
@@ -299,16 +295,7 @@ def _is_bigquery_healthy(host: str, port: int, project: str, *, timeout: float =
     """Return ``True`` when ``SELECT 1`` completes successfully against the BigQuery emulator."""
     try:
         payload = query_bigquery_emulator(host, port, project, "SELECT 1", timeout=timeout)
-    except (
-        RuntimeError,
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        json.JSONDecodeError,
-        ValueError,
-        TypeError,
-        http.client.HTTPException,
-    ):
+    except (RuntimeError, OSError, ValueError, TypeError, http.client.HTTPException):
         return False
     if payload.get("jobComplete") is not True:
         return False
@@ -328,6 +315,4 @@ def _ensure_bigquery_dataset(host: str, port: int, project: str, dataset: str, *
         headers={"Content-Type": "application/json"},
         timeout=timeout,
     )
-    if 200 <= status < 300 or status == 409:
-        return
-    raise urllib.error.HTTPError(url, status, f"HTTP {status}", email.message.Message(), io.BytesIO(resp_body))
+    raise_for_http_status(url, status, resp_body, ok_statuses=(409,), require_2xx=True)

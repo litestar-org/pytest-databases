@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import contextlib
-import http.client
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-from urllib.error import URLError
+from typing import TYPE_CHECKING
 
 import pytest
 
 from pytest_databases.helpers import (
     TRUE_VALUES,
-    create_s3_bucket,
+    S3ServiceSupport,
     get_xdist_worker_num,
-    http_request,
+    http_get_ok,
     unverified_ssl_context,
 )
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
@@ -42,51 +40,13 @@ MINIO_IMAGE = "cgr.dev/chainguard/minio:latest"
 
 
 @dataclass
-class MinioService(ServiceContainer):
+class MinioService(ServiceContainer, S3ServiceSupport):
     """Service container for MinIO object storage."""
 
     endpoint: str
     access_key: str
     secret_key: str
     secure: bool
-
-    @property
-    def endpoint_url(self) -> str:
-        """S3 endpoint URL, ``https`` when ``secure`` is set."""
-        scheme = "https" if self.secure else "http"
-        return f"{scheme}://{self.endpoint}"
-
-    @property
-    def fsspec_kwargs(self) -> dict[str, Any]:
-        """Keyword arguments for constructing an ``fsspec`` / ``s3fs`` filesystem against this service."""
-        endpoint_url = self.endpoint_url
-        return {
-            "endpoint_url": endpoint_url,
-            "key": self.access_key,
-            "secret": self.secret_key,
-            "use_ssl": self.secure,
-            "client_kwargs": {"endpoint_url": endpoint_url, "verify": False},
-            "config_kwargs": {"s3": {"addressing_style": "path"}},
-        }
-
-    @property
-    def obstore_kwargs(self) -> dict[str, Any]:
-        """Keyword arguments for constructing an ``obstore`` S3 store against this service."""
-        return {
-            "aws_endpoint": self.endpoint_url,
-            "aws_access_key_id": self.access_key,
-            "aws_secret_access_key": self.secret_key,
-            "aws_virtual_hosted_style_request": False,
-            "client_options": {"allow_http": not self.secure},
-        }
-
-    def ensure_bucket(self, bucket_name: str) -> None:
-        """Create ``bucket_name`` unless it already exists.
-
-        Args:
-            bucket_name: Bucket to create.
-        """
-        create_s3_bucket(self.endpoint_url, bucket_name, access_key=self.access_key, secret_key=self.secret_key)
 
 
 @contextlib.contextmanager
@@ -111,11 +71,7 @@ def provide_minio_service(
     def check(_service: ServiceContainer) -> bool:
         scheme = "https" if secure else "http"
         url = f"{scheme}://{_service.host}:{_service.port}/minio/health/ready"
-        try:
-            status, _ = http_request(url, timeout=2.0, ssl_context=ssl_ctx)
-        except (URLError, TimeoutError, OSError, http.client.HTTPException):
-            return False
-        return status == 200
+        return http_get_ok(url, timeout=2.0, ssl_context=ssl_ctx)
 
     worker_num = get_xdist_worker_num()
     name = "minio"

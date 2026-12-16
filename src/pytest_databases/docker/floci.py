@@ -6,17 +6,13 @@ Each Floci image serves one cloud on its own gateway port and health path, liste
 
 from __future__ import annotations
 
-import email.message
 import email.utils
 import hashlib
 import html
 import http.client
 import http.server
-import io
 import json
 import os
-import threading
-import urllib.error
 import urllib.parse
 import urllib.request
 import xml.parsers.expat
@@ -34,8 +30,10 @@ from pytest_databases.helpers import (
     get_xdist_worker_num,
     http_get_json,
     http_request,
+    raise_for_http_status,
     read_http_handler_body,
     send_http_request,
+    start_loopback_http_proxy,
 )
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
@@ -662,117 +660,6 @@ def floci_az_service(
         )
 
 
-def _post_json(url: str, payload: dict[str, Any], *, existing: dict[str, Any], timeout: float) -> dict[str, Any]:
-    """POST a JSON document and return the JSON object response, or ``existing`` on HTTP 409."""
-    status, body = http_request(
-        url,
-        method="POST",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        timeout=timeout,
-    )
-    if status == 409:
-        return existing
-    if status >= 400:
-        raise urllib.error.HTTPError(url, status, f"HTTP {status}", email.message.Message(), io.BytesIO(body))
-    parsed = json.loads(body) if body.strip() else None
-    return parsed if isinstance(parsed, dict) else existing
-
-
-def _is_floci_ready(service: ServiceContainer, *, health_path: str) -> bool:
-    """Return ``True`` when the Floci health endpoint answers with a JSON object."""
-    return check_floci_health(service.host, service.port, health_path) is not None
-
-
-def _augment_list_bucket_xml(body: bytes) -> bytes:
-    """Inject missing ``<ETag>`` and ``<LastModified>`` elements into S3 ``ListBucketResult`` XML ``<Contents>``."""
-    if b"ListBucketResult" not in body:
-        return body
-
-    in_contents = False
-    current_prefix = ""
-    has_etag = False
-    has_last_modified = False
-    capture_key = False
-    key_parts: list[str] = []
-    insertions: list[tuple[int, bytes]] = []
-    parser = xml.parsers.expat.ParserCreate()
-
-    def start_element(name: str, _attrs: dict[str, str]) -> None:
-        nonlocal capture_key, current_prefix, has_etag, has_last_modified, in_contents, key_parts
-        prefix, sep, local = name.rpartition(":")
-        elem_prefix = f"{prefix}{sep}"
-        if local == "Contents":
-            in_contents = True
-            current_prefix = elem_prefix
-            has_etag = False
-            has_last_modified = False
-            capture_key = False
-            key_parts = []
-            return
-        if not in_contents:
-            return
-        if local == "ETag":
-            has_etag = True
-        elif local == "LastModified":
-            has_last_modified = True
-        elif local == "Key":
-            capture_key = True
-
-    def char_data(data: str) -> None:
-        if in_contents and capture_key:
-            key_parts.append(data)
-
-    def end_element(name: str) -> None:
-        nonlocal capture_key, in_contents
-        _, _, local = name.rpartition(":")
-        if not in_contents:
-            return
-        if local == "Key":
-            capture_key = False
-            return
-        if local == "Contents":
-            chunks: list[bytes] = []
-            if not has_etag:
-                key_bytes = "".join(key_parts).encode("utf-8")
-                etag_hex = hashlib.md5(key_bytes, usedforsecurity=False).hexdigest()
-                chunks.append(f"<{current_prefix}ETag>&quot;{etag_hex}&quot;</{current_prefix}ETag>".encode())
-            if not has_last_modified:
-                iso_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                chunks.append(f"<{current_prefix}LastModified>{iso_ts}</{current_prefix}LastModified>".encode())
-            if chunks:
-                insertions.append((parser.CurrentByteIndex, b"".join(chunks)))
-            in_contents = False
-            capture_key = False
-
-    parser.StartElementHandler = start_element
-    parser.CharacterDataHandler = char_data
-    parser.EndElementHandler = end_element
-    try:
-        parser.Parse(body, True)
-    except xml.parsers.expat.ExpatError:
-        return body
-    if not insertions:
-        return body
-    mutable = bytearray(body)
-    for offset, insertion in reversed(insertions):
-        mutable[offset:offset] = insertion
-    return bytes(mutable)
-
-
-def _format_etag_from_body(body: bytes) -> str:
-    return f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"'
-
-
-def _normalize_copy_etag(payload: object, fallback_body: bytes) -> str:
-    if isinstance(payload, dict):
-        raw_etag = payload.get("etag") or payload.get("md5Hash")
-        if isinstance(raw_etag, str) and raw_etag:
-            stripped = raw_etag.strip('"')
-            return f'"{stripped}"'
-    return _format_etag_from_body(fallback_body)
-
-
 class _FlociGCPCompatHTTPServer(http.server.ThreadingHTTPServer):
     """Daemon loopback server fronting a Floci GCP container."""
 
@@ -827,6 +714,97 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
         """Suppress HTTP access logging during test runs."""
         _ = (self.command, code, size)
 
+    @staticmethod
+    def _augment_list_bucket_xml(body: bytes) -> bytes:
+        """Inject missing ``<ETag>`` and ``<LastModified>`` elements into S3 ``ListBucketResult`` XML ``<Contents>``."""
+        if b"ListBucketResult" not in body:
+            return body
+
+        in_contents = False
+        current_prefix = ""
+        has_etag = False
+        has_last_modified = False
+        capture_key = False
+        key_parts: list[str] = []
+        insertions: list[tuple[int, bytes]] = []
+        parser = xml.parsers.expat.ParserCreate()
+
+        def start_element(name: str, _attrs: dict[str, str]) -> None:
+            nonlocal capture_key, current_prefix, has_etag, has_last_modified, in_contents, key_parts
+            prefix, sep, local = name.rpartition(":")
+            elem_prefix = f"{prefix}{sep}"
+            if local == "Contents":
+                in_contents = True
+                current_prefix = elem_prefix
+                has_etag = False
+                has_last_modified = False
+                capture_key = False
+                key_parts = []
+                return
+            if not in_contents:
+                return
+            if local == "ETag":
+                has_etag = True
+            elif local == "LastModified":
+                has_last_modified = True
+            elif local == "Key":
+                capture_key = True
+
+        def char_data(data: str) -> None:
+            if in_contents and capture_key:
+                key_parts.append(data)
+
+        def end_element(name: str) -> None:
+            nonlocal capture_key, in_contents
+            _, _, local = name.rpartition(":")
+            if not in_contents:
+                return
+            if local == "Key":
+                capture_key = False
+                return
+            if local == "Contents":
+                chunks: list[bytes] = []
+                if not has_etag:
+                    key_bytes = "".join(key_parts).encode("utf-8")
+                    etag_hex = hashlib.md5(key_bytes, usedforsecurity=False).hexdigest()
+                    chunks.append(f"<{current_prefix}ETag>&quot;{etag_hex}&quot;</{current_prefix}ETag>".encode())
+                if not has_last_modified:
+                    iso_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                    chunks.append(f"<{current_prefix}LastModified>{iso_ts}</{current_prefix}LastModified>".encode())
+                if chunks:
+                    insertions.append((parser.CurrentByteIndex, b"".join(chunks)))
+                in_contents = False
+                capture_key = False
+
+        parser.StartElementHandler = start_element
+        parser.CharacterDataHandler = char_data
+        parser.EndElementHandler = end_element
+        try:
+            parser.Parse(body, True)
+        except xml.parsers.expat.ExpatError:
+            return body
+        if not insertions:
+            return body
+        mutable = bytearray(body)
+        for offset, insertion in reversed(insertions):
+            mutable[offset:offset] = insertion
+        return bytes(mutable)
+
+    @staticmethod
+    def _format_etag_from_body(body: bytes) -> str:
+        """Format a quoted MD5 ETag header value from response bytes."""
+        return f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"'
+
+    @staticmethod
+    def _normalize_copy_etag(payload: object, fallback_body: bytes) -> str:
+        """Extract or synthesize a quoted ETag from a GCS ``copyTo`` JSON payload."""
+        if isinstance(payload, dict):
+            raw_etag = payload.get("etag") or payload.get("md5Hash")
+            if isinstance(raw_etag, str) and raw_etag:
+                stripped = raw_etag.strip('"')
+                return f'"{stripped}"'
+        return _FlociGCPCompatHandler._format_etag_from_body(fallback_body)
+
     def _get_server(self) -> _FlociGCPCompatHTTPServer:
         server = self.server
         if not isinstance(server, _FlociGCPCompatHTTPServer):
@@ -868,14 +846,14 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         final_body = body
         if not is_head and 200 <= status < 300 and self._is_xml_bucket_listing_request(final_body):
-            final_body = _augment_list_bucket_xml(final_body)
+            final_body = self._augment_list_bucket_xml(final_body)
         headers_out: list[tuple[str, str]] = [
             (key, value) for key, value in upstream_headers.items() if key.lower() not in _HOP_BY_HOP_RESPONSE_HEADERS
         ]
         if 200 <= status < 300:
             lower_keys = {key.lower() for key, _ in headers_out}
             if "etag" not in lower_keys:
-                headers_out.append(("ETag", _format_etag_from_body(final_body)))
+                headers_out.append(("ETag", self._format_etag_from_body(final_body)))
             if "last-modified" not in lower_keys:
                 headers_out.append(("Last-Modified", email.utils.formatdate(usegmt=True)))
         self.send_response(status)
@@ -892,7 +870,7 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
         req = urllib.request.Request(upstream_url, headers=self._forward_headers(), method="GET")
         try:
             status, resp_headers, resp_body = send_http_request(req, timeout=30.0)
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             self._send_upstream_failure(502, str(exc))
             return
         self._write_normalized_response(status, resp_headers, resp_body, is_head=True)
@@ -938,7 +916,7 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
         )
         try:
             status, resp_headers, resp_body = send_http_request(req, timeout=30.0)
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             self._send_upstream_failure(502, str(exc))
             return
         if status >= 400:
@@ -948,7 +926,7 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
             parsed = json.loads(resp_body.decode("utf-8")) if resp_body else {}
         except (UnicodeDecodeError, json.JSONDecodeError):
             parsed = {}
-        etag = _normalize_copy_etag(parsed, resp_body)
+        etag = self._normalize_copy_etag(parsed, resp_body)
         iso_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         xml_body = (
             f"<CopyObjectResult><LastModified>{iso_ts}</LastModified>"
@@ -977,10 +955,31 @@ class _FlociGCPCompatHandler(http.server.BaseHTTPRequestHandler):
         req = urllib.request.Request(upstream_url, data=request_data, headers=outgoing_headers, method=self.command)
         try:
             status, resp_headers, resp_body = send_http_request(req, timeout=30.0)
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             self._send_upstream_failure(502, str(exc))
             return
         self._write_normalized_response(status, resp_headers, resp_body)
+
+
+def _post_json(url: str, payload: dict[str, Any], *, existing: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """POST a JSON document and return the JSON object response, or ``existing`` on HTTP 409."""
+    status, body = http_request(
+        url,
+        method="POST",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        timeout=timeout,
+    )
+    if status == 409:
+        return existing
+    raise_for_http_status(url, status, body)
+    parsed = json.loads(body) if body.strip() else None
+    return parsed if isinstance(parsed, dict) else existing
+
+
+def _is_floci_ready(service: ServiceContainer, *, health_path: str) -> bool:
+    """Return ``True`` when the Floci health endpoint answers with a JSON object."""
+    return check_floci_health(service.host, service.port, health_path) is not None
 
 
 @contextmanager
@@ -990,12 +989,5 @@ def _start_floci_gcp_compat_proxy(upstream_host: str, upstream_port: int) -> Gen
     Yields:
         Tuple of ``(host, port)`` for the bound loopback proxy socket.
     """
-    server = _FlociGCPCompatHTTPServer(upstream_host, upstream_port)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield "127.0.0.1", int(server.server_address[1])
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5.0)
+    with start_loopback_http_proxy(_FlociGCPCompatHTTPServer(upstream_host, upstream_port)) as endpoint:
+        yield endpoint

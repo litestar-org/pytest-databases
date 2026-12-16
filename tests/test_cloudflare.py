@@ -33,6 +33,7 @@ from pytest_databases.docker.cloudflare import (
 )
 from pytest_databases.helpers import EMPTY_PAYLOAD_SHA256, build_bucket_request, derive_signing_key
 from pytest_databases.types import ServiceContainer
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -198,29 +199,12 @@ def _provide(container_service: ContainerService, isolation: str = "database", *
 
 def test_plugin_imports_without_cloudflare_clients(pytester: pytest.Pytester) -> None:
     """Ensure the Cloudflare module imports cleanly when Cloudflare and AWS client packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"boto3", "botocore", "cloudflare", "miniflare"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.cloudflare")
-            assert module.CloudflareService
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.cloudflare",
+        ("boto3", "botocore", "cloudflare", "miniflare"),
+        expected_attrs=("CloudflareService",),
+    )
 
 
 @pytest.mark.parametrize(
@@ -486,7 +470,7 @@ def test_bootstrap_is_valid_shell_and_skips_installed_dependencies() -> None:
     assert lines[-1] == "exec node server.mjs"
 
 
-def test_cloudflare_contract_fixtures(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cloudflare_contract_fixtures(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify the default image, Miniflare version, resources, credentials, timeout, and isolation level."""
     for var in (
         "CLOUDFLARE_IMAGE",
@@ -496,32 +480,21 @@ def test_cloudflare_contract_fixtures(pytester: pytest.Pytester, monkeypatch: py
         "CLOUDFLARE_STARTUP_TIMEOUT",
     ):
         monkeypatch.delenv(var, raising=False)
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.cloudflare"]
 
-    def test_contract(
-        cloudflare_image,
-        cloudflare_miniflare_version,
-        cloudflare_kv_namespaces,
-        cloudflare_r2_buckets,
-        cloudflare_d1_databases,
-        cloudflare_access_key_id,
-        cloudflare_secret_access_key,
-        cloudflare_startup_timeout,
-        xdist_cloudflare_isolation_level,
-    ) -> None:
-        assert cloudflare_image == {DEFAULT_CLOUDFLARE_IMAGE!r} == "node:22-slim"
-        assert cloudflare_miniflare_version == {DEFAULT_MINIFLARE_VERSION!r}
-        assert cloudflare_miniflare_version.startswith("5.")
-        assert cloudflare_kv_namespaces == cloudflare_r2_buckets == cloudflare_d1_databases == ("default",)
-        assert cloudflare_access_key_id == "pytest-databases"
-        assert cloudflare_secret_access_key == "pytest-databases-secret"
-        assert cloudflare_startup_timeout == 300
-        assert xdist_cloudflare_isolation_level == "database"
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(cloudflare.cloudflare_image)() == DEFAULT_CLOUDFLARE_IMAGE == "node:22-slim"
+    miniflare_version = unwrap_fixture(cloudflare.cloudflare_miniflare_version)()
+    assert miniflare_version == DEFAULT_MINIFLARE_VERSION
+    assert miniflare_version.startswith("5.")
+    assert (
+        unwrap_fixture(cloudflare.cloudflare_kv_namespaces)()
+        == unwrap_fixture(cloudflare.cloudflare_r2_buckets)()
+        == unwrap_fixture(cloudflare.cloudflare_d1_databases)()
+        == ("default",)
+    )
+    assert unwrap_fixture(cloudflare.cloudflare_access_key_id)() == "pytest-databases"
+    assert unwrap_fixture(cloudflare.cloudflare_secret_access_key)() == "pytest-databases-secret"
+    assert unwrap_fixture(cloudflare.cloudflare_startup_timeout)() == 300
+    assert unwrap_fixture(cloudflare.xdist_cloudflare_isolation_level)() == "database"
 
 
 def _s3_status(service: CloudflareService, method: str, bucket: str, *, secret: str | None = None) -> tuple[int, str]:
@@ -587,8 +560,6 @@ def test_cloudflare_service_live_xdist_database_isolation(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Under xdist with ``database`` isolation, workers share one container and own ``default_<worker>`` resources."""
-    for var in ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT"):
-        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("CLOUDFLARE_RECORD_DIR", str(pytester.path))
     pytester.makepyfile("""
     import json

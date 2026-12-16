@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import http.client
 import importlib
-import urllib.error
 import urllib.request
 import warnings
 from contextlib import asynccontextmanager, contextmanager
@@ -132,7 +131,7 @@ def ensure_azurite_container(
             container_name=container_name,
             timeout=timeout,
         )
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+    except (OSError, http.client.HTTPException):
         return False
     if status == 201:
         return True
@@ -160,7 +159,7 @@ def azurite_container_exists(
             container_name=container_name,
             timeout=timeout,
         )
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
+    except (OSError, http.client.HTTPException):
         return False
     return status == 200
 

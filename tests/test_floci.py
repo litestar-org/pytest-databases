@@ -42,7 +42,7 @@ from pytest_databases.docker.floci import (
 )
 from pytest_databases.helpers import http_request, send_http_request
 from pytest_databases.types import ServiceContainer
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -179,32 +179,12 @@ FLOCI_LIVE_CASES = {
 
 def test_plugin_imports_without_cloud_sdks(pytester: pytest.Pytester) -> None:
     """Ensure the Floci module imports cleanly when cloud SDK packages are absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"azure", "boto3", "botocore", "google", "oci"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.floci")
-            assert module.FlociGCPService
-            assert module.FlociOCIService
-            assert module.FlociAWSService
-            assert module.FlociAzureService
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.floci",
+        ("azure", "boto3", "botocore", "google", "oci"),
+        expected_attrs=("FlociGCPService", "FlociOCIService", "FlociAWSService", "FlociAzureService"),
+    )
 
 
 @pytest.mark.parametrize(
@@ -603,7 +583,7 @@ def test_floci_service_dataclasses(monkeypatch: MonkeyPatch) -> None:
     assert az.blob_endpoint == "http://127.0.0.1:4577/devstoreaccount1"
 
 
-def test_floci_contract_fixtures(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
+def test_floci_contract_fixtures(monkeypatch: MonkeyPatch) -> None:
     """Verify default values of Floci image, project, namespace, and isolation fixtures."""
     for var in (
         "PYTEST_XDIST_WORKER",
@@ -617,56 +597,28 @@ def test_floci_contract_fixtures(pytester: pytest.Pytester, monkeypatch: MonkeyP
     ):
         monkeypatch.delenv(var, raising=False)
 
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.floci"]
-
-    def test_contract(
-        floci_gcp_image,
-        floci_oci_image,
-        floci_aws_image,
-        floci_az_image,
-        floci_gcp_project,
-        floci_gcp_compat_proxy,
-        floci_oci_namespace,
-        floci_oci_compartment_id,
-        floci_oci_region,
-        floci_aws_region,
-        floci_az_account_name,
-        xdist_floci_isolation_level,
-    ) -> None:
-        assert floci_gcp_image == {DEFAULT_FLOCI_GCP_IMAGE!r}
-        assert floci_oci_image == {DEFAULT_FLOCI_OCI_IMAGE!r}
-        assert floci_aws_image == {DEFAULT_FLOCI_AWS_IMAGE!r}
-        assert floci_az_image == {DEFAULT_FLOCI_AZ_IMAGE!r}
-        assert floci_gcp_project == "pytest-databases"
-        assert floci_gcp_compat_proxy is True
-        assert floci_oci_namespace == "floci-local"
-        assert floci_oci_compartment_id == {DEFAULT_FLOCI_OCI_COMPARTMENT_ID!r}
-        assert floci_oci_region == "us-ashburn-1"
-        assert floci_aws_region == "us-east-1"
-        assert floci_az_account_name == "devstoreaccount1"
-        assert xdist_floci_isolation_level == "database"
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(floci.floci_gcp_image)() == DEFAULT_FLOCI_GCP_IMAGE
+    assert unwrap_fixture(floci.floci_oci_image)() == DEFAULT_FLOCI_OCI_IMAGE
+    assert unwrap_fixture(floci.floci_aws_image)() == DEFAULT_FLOCI_AWS_IMAGE
+    assert unwrap_fixture(floci.floci_az_image)() == DEFAULT_FLOCI_AZ_IMAGE
+    assert unwrap_fixture(floci.floci_gcp_project)() == "pytest-databases"
+    assert unwrap_fixture(floci_gcp_compat_proxy)() is True
+    assert unwrap_fixture(floci.floci_oci_namespace)() == "floci-local"
+    assert unwrap_fixture(floci.floci_oci_compartment_id)() == DEFAULT_FLOCI_OCI_COMPARTMENT_ID
+    assert unwrap_fixture(floci.floci_oci_region)() == "us-ashburn-1"
+    assert unwrap_fixture(floci.floci_aws_region)() == "us-east-1"
+    assert unwrap_fixture(floci.floci_az_account_name)() == "devstoreaccount1"
+    assert unwrap_fixture(floci.xdist_floci_isolation_level)() == "database"
 
 
-def test_floci_gcp_project_is_worker_scoped(pytester: pytest.Pytester, monkeypatch: MonkeyPatch) -> None:
+def test_floci_gcp_project_is_worker_scoped(monkeypatch: MonkeyPatch) -> None:
     """Under xdist the GCP project and resource prefix carry the worker number."""
     monkeypatch.delenv("FLOCI_GCP_PROJECT", raising=False)
     monkeypatch.delenv("FLOCI_RESOURCE_PREFIX", raising=False)
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw3")
-    pytester.makepyfile("""
-    pytest_plugins = ["pytest_databases.docker.floci"]
 
-    def test_project(floci_gcp_project, floci_resource_prefix) -> None:
-        assert floci_gcp_project == "pytest-databases-3"
-        assert floci_resource_prefix == "pytest-databases-3-"
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(floci.floci_gcp_project)() == "pytest-databases-3"
+    assert unwrap_fixture(floci.floci_resource_prefix)() == "pytest-databases-3-"
 
 
 @pytest.mark.parametrize("cloud", sorted(FLOCI_LIVE_CASES))

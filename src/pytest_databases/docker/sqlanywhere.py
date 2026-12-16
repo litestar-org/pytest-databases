@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import exec_output_to_bytes, get_xdist_worker_num, tcp_port_open
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel, copy_from_container
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from pytest_databases._service import ContainerService
 
 __all__ = (
+    "DBISQL_CANDIDATES",
     "DEFAULT_SQLANYWHERE_IMAGE",
     "SQLANYWHERE_CLIENT_CANDIDATE_PATHS",
     "SQLANYWHERE_DATABASE",
@@ -446,7 +447,7 @@ def _is_sqlanywhere_ready(exit_code: int, output: bytes) -> bool:
 
 def _extract_container_archive(container: Container, source_path: str, target_dir: Path) -> None:
     """Extract a directory tar archive from ``container`` into ``target_dir`` via ``copy_from_container``."""
-    with suppress(OSError, RuntimeError, AttributeError, APIError, NotFound):
+    with suppress(OSError, RuntimeError, AttributeError, APIError):
         copy_from_container(container, source_path, target_dir)
 
 

@@ -42,6 +42,7 @@ from pytest_databases.docker.oracle import (
     oracle_26ai_port,
     oracle_26ai_service,
     oracle_26ai_service_name,
+    oracle_adb_filesystemio_options,
     oracle_adb_image,
     oracle_adb_service,
     oracle_adb_startup_timeout,
@@ -56,7 +57,7 @@ from pytest_databases.docker.oracle import (
     rewrite_tnsnames,
 )
 from pytest_databases.types import ServiceContainer
-from tests.conftest import run_recording_deprecations, unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, run_recording_deprecations, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -81,28 +82,12 @@ SSL_SERVER_DN_MATCH=yes
 
 def test_plugin_imports_without_oracledb(pytester: pytest.Pytester) -> None:
     """Ensure the Oracle module imports cleanly when oracledb is absent."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in {"oracledb", "cx_Oracle", "cryptography"}:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.oracle")
-            assert module.OracleADBService
-        finally:
-            builtins.__import__ = original_import
-    """)
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.oracle",
+        ("oracledb", "cx_Oracle", "cryptography"),
+        expected_attrs=("OracleADBService",),
+    )
 
 
 def test_xdist_oracle_isolation_level_default(xdist_oracle_isolation_level: str) -> None:
@@ -764,21 +749,14 @@ def test_provide_oracle_adb_service_rejects_invalid_filesystemio_options() -> No
 
 @pytest.mark.parametrize(("env_value", "expected"), [(None, "NONE"), ("SETALL", "SETALL")])
 def test_oracle_adb_filesystemio_options_fixture(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: str
+    monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: str
 ) -> None:
     """Verify ``oracle_adb_filesystemio_options`` defaults to ``NONE`` and honors ``ORACLE_ADB_FILESYSTEMIO_OPTIONS``."""
     if env_value is None:
         monkeypatch.delenv("ORACLE_ADB_FILESYSTEMIO_OPTIONS", raising=False)
     else:
         monkeypatch.setenv("ORACLE_ADB_FILESYSTEMIO_OPTIONS", env_value)
-    pytester.makepyfile(f"""
-    pytest_plugins = ["pytest_databases.docker.oracle"]
-
-    def test_value(oracle_adb_filesystemio_options) -> None:
-        assert oracle_adb_filesystemio_options == {expected!r}
-    """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases")
-    result.assert_outcomes(passed=1)
+    assert unwrap_fixture(oracle_adb_filesystemio_options)() == expected
 
 
 @pytest.fixture
@@ -1994,14 +1972,20 @@ def test_oracle_normalize_sqlplus_statement_plsql_ddl(raw_sql: str, expected_suf
     assert oracle._normalize_sqlplus_statement(raw_sql).endswith(expected_suffix)
 
 
-def test_oracle_sqlplus_catches_docker_api_errors() -> None:
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(APIError("daemon busy"), id="api-error"),
+        pytest.param(NotFound("container missing"), id="not-found"),
+    ],
+)
+def test_oracle_sqlplus_catches_docker_api_errors(exc: APIError) -> None:
     """Verify SQL*Plus execution catches ``APIError`` and ``NotFound`` cleanly."""
-    for exc in (APIError("daemon busy"), NotFound("container missing")):
-        container = MagicMock()
-        container.exec_run.side_effect = exc
-        code, output = oracle._exec_sqlplus(container, "app", "pw", "FREEPDB1", "SELECT 1 FROM dual")
-        assert code == -1
-        assert output == str(exc).encode()
+    container = MagicMock()
+    container.exec_run.side_effect = exc
+    code, output = oracle._exec_sqlplus(container, "app", "pw", "FREEPDB1", "SELECT 1 FROM dual")
+    assert code == -1
+    assert output == str(exc).encode()
 
 
 def test_oracle_adb_check_retries_on_provisioning_runtime_error() -> None:

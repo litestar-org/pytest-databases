@@ -16,6 +16,7 @@ import filelock
 import pytest
 
 from pytest_databases.helpers import (
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
@@ -27,13 +28,13 @@ from pytest_databases.helpers import (
 from pytest_databases.types import ServiceContainer, XdistIsolationLevel
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from docker.models.containers import Container
 
     from pytest_databases._service import ContainerService
 
-__all__ = [
+__all__ = (
     "DB2_MAX_DB_NAME_LENGTH",
     "DB2_PORT",
     "DEFAULT_DB2_IMAGE",
@@ -56,7 +57,7 @@ __all__ = [
     "provide_db2_service",
     "validate_db2_database_name",
     "xdist_db2_isolation_level",
-]
+)
 
 DEFAULT_DB2_IMAGE = "icr.io/db2_community/db2:12.1.5.0"
 DEFAULT_DB2_IPC_MODE = "host"
@@ -334,68 +335,10 @@ def provide_db2_service(
         enable_4k_device_support=enable_4k_device_support,
         registry_vars=registry_vars,
     )
-    recreate_attempted = False
-
-    def check(service: ServiceContainer) -> bool:
-        nonlocal recreate_attempted
-        if not tcp_port_open(service.host, service.port):
-            return False
-        probe_lock = _resolve_db2_lock_path(container_service, service.container)
-        lock_cm: contextlib.AbstractContextManager[object] = (
-            filelock.FileLock(str(probe_lock), timeout=_DB2_INIT_LOCK_TIMEOUT)
-            if probe_lock is not None
-            else contextlib.nullcontext()
-        )
-        with lock_cm:
-            try:
-                output = exec_db2_sql(
-                    service.container,
-                    "SELECT 1 FROM SYSIBM.SYSDUMMY1",
-                    db_name=initial_db,
-                    instance_user=db2_username,
-                )
-            except RuntimeError as exc:
-                err_text = str(exc)
-                _raise_if_fatal_db2_failure(service.container, initial_db, err_text)
-                if settings and _is_missing_db2_database_error(err_text) and not recreate_attempted:
-                    recreate_attempted = True
-                    try:
-                        reprobe = exec_db2_sql(
-                            service.container,
-                            "SELECT 1 FROM SYSIBM.SYSDUMMY1",
-                            db_name=initial_db,
-                            instance_user=db2_username,
-                        )
-                    except RuntimeError as reprobe_exc:
-                        reprobe_text = str(reprobe_exc)
-                        _raise_if_fatal_db2_failure(service.container, initial_db, reprobe_text)
-                        if _is_missing_db2_database_error(reprobe_text):
-                            _create_database_with_registry_settings(
-                                service.container,
-                                initial_db,
-                                instance_user=db2_username,
-                                settings=settings,
-                            )
-                    else:
-                        if reprobe == "1":
-                            return True
-                return False
-            return output == "1"
-
+    check = _build_db2_readiness_check(container_service, initial_db, db2_username, settings)
     entrypoint = ["/bin/bash", "-c"] if settings else None
     command = [_db2_registry_setup_command(settings)] if settings else None
-    container_env: dict[str, str] = {
-        "LICENSE": "accept",
-        "DB2INST1_PASSWORD": db2_password,
-        "DBNAME": initial_db,
-        "SAMPLEDB": "false",
-        "AUTOCONFIG": "false",
-        "ARCHIVE_LOGS": "false",
-        "TO_CREATE_SAMPLEDB": "false",
-        "REPODB": "false",
-    }
-    if env:
-        container_env.update(env)
+    container_env = _build_db2_container_env(initial_db, db2_password, env)
     with container_service.run(
         image=db2_image,
         container_port=DB2_PORT,
@@ -548,6 +491,84 @@ def db2_service(
         yield service
 
 
+def _build_db2_container_env(
+    db_name: str,
+    password: str,
+    extra_env: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Build container environment variables for an IBM Db2 Community Edition container."""
+    container_env: dict[str, str] = {
+        "LICENSE": "accept",
+        "DB2INST1_PASSWORD": password,
+        "DBNAME": db_name,
+        "SAMPLEDB": "false",
+        "AUTOCONFIG": "false",
+        "ARCHIVE_LOGS": "false",
+        "TO_CREATE_SAMPLEDB": "false",
+        "REPODB": "false",
+    }
+    if extra_env:
+        container_env.update(extra_env)
+    return container_env
+
+
+def _build_db2_readiness_check(
+    container_service: ContainerService,
+    initial_db: str,
+    username: str,
+    settings: tuple[tuple[str, str], ...],
+) -> Callable[[ServiceContainer], bool]:
+    """Build the Db2 readiness probe with fatal-error checks and locked 4K recovery."""
+    recreate_attempted = False
+
+    def check(service: ServiceContainer) -> bool:
+        nonlocal recreate_attempted
+        if not tcp_port_open(service.host, service.port):
+            return False
+        with container_file_lock(
+            service.container,
+            "{container_id}_db2_init.lock",
+            lock_dir=container_service.temp_dir,
+            timeout=_DB2_INIT_LOCK_TIMEOUT,
+        ):
+            try:
+                output = exec_db2_sql(
+                    service.container,
+                    "SELECT 1 FROM SYSIBM.SYSDUMMY1",
+                    db_name=initial_db,
+                    instance_user=username,
+                )
+            except RuntimeError as exc:
+                err_text = str(exc)
+                _raise_if_fatal_db2_failure(service.container, initial_db, err_text)
+                if settings and _is_missing_db2_database_error(err_text) and not recreate_attempted:
+                    recreate_attempted = True
+                    try:
+                        reprobe = exec_db2_sql(
+                            service.container,
+                            "SELECT 1 FROM SYSIBM.SYSDUMMY1",
+                            db_name=initial_db,
+                            instance_user=username,
+                        )
+                    except RuntimeError as reprobe_exc:
+                        reprobe_text = str(reprobe_exc)
+                        _raise_if_fatal_db2_failure(service.container, initial_db, reprobe_text)
+                        if _is_missing_db2_database_error(reprobe_text):
+                            _create_database_with_registry_settings(
+                                service.container,
+                                initial_db,
+                                instance_user=username,
+                                settings=settings,
+                            )
+                    else:
+                        if reprobe == "1":
+                            return True
+                return False
+            return output == "1"
+
+    return check
+
+
 def _resolve_db2_targets(
     db2_dbname: str,
     isolation_level: XdistIsolationLevel,
@@ -685,13 +706,12 @@ def _finalize_db2_database(
         create_worker_database(container, target_db, instance_user=instance_user, lock_path=lock_path)
     lock_dir = lock_path.parent if lock_path is not None else Path(tempfile.gettempdir())
     if activate:
-        container_id = getattr(container, "id", None)
-        lock_cm: contextlib.AbstractContextManager[object] = contextlib.nullcontext()
-        if isinstance(container_id, str) and container_id:
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            act_lock_path = lock_dir / f"pytest-databases-db2-act-{container_id[:12]}-{target_db}.lock"
-            lock_cm = filelock.FileLock(str(act_lock_path), timeout=120.0)
-        with lock_cm:
+        with container_file_lock(
+            container,
+            f"pytest-databases-db2-act-{{container_id_short}}-{target_db}.lock",
+            lock_dir=lock_dir,
+            timeout=120.0,
+        ):
             activate_db2_database(container, target_db, instance_user=instance_user)
     statements = read_init_scripts(init_sql)
     if not statements:

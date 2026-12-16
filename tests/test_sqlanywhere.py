@@ -27,6 +27,7 @@ from pytest_databases.docker.sqlanywhere import (
     sqlanywhere_client_environment,
     validate_sqlanywhere_database_name,
 )
+from tests.conftest import assert_plugin_imports_without
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,28 +39,12 @@ pytest_plugins = ["pytest_databases.docker.sqlanywhere"]
 
 def test_plugin_imports_without_sqlanydb(pytester: pytest.Pytester) -> None:
     """Verify sqlanywhere module loads without requiring sqlanydb."""
-    pytester.makepyfile("""
-    import builtins
-    import importlib
-
-    def test_import() -> None:
-        original_import = builtins.__import__
-        blocked = {"sqlanydb"}
-
-        def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if name.partition(".")[0] in blocked:
-                raise ModuleNotFoundError(name)
-            return original_import(name, globals, locals, fromlist, level)
-
-        builtins.__import__ = blocked_import
-        try:
-            module = importlib.import_module("pytest_databases.docker.sqlanywhere")
-            assert module.SQLAnywhereService
-        finally:
-            builtins.__import__ = original_import
-    """)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.docker.sqlanywhere",
+        ("sqlanydb",),
+        expected_attrs=("SQLAnywhereService",),
+    )
 
 
 def test_sqlanywhere_service_dataclass_properties() -> None:
@@ -320,7 +305,7 @@ def test_sqlanywhere_client_libs_fixture_restores_environment(
     """)
     monkeypatch.setenv("SQLANY16", "before")
     monkeypatch.delenv("SQLANY_API_DLL", raising=False)
-    result = pytester.runpytest_subprocess("-p", "pytest_databases", "-p", "no:xdist")
+    result = pytester.runpytest("-p", "no:sugar", "-p", "pytest_databases")
     result.assert_outcomes(passed=1)
 
 

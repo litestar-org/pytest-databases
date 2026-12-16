@@ -42,6 +42,7 @@ __all__ = (
     "OWNER_LABEL",
     "POSTGRES_BACKEND_ENV",
     "SERVICE_LABEL",
+    "SESSION_LOCK_DIR_ENV",
     "SKIP_UNAVAILABLE_RUNTIME_ENV",
     "ContainerService",
     "DockerService",
@@ -68,7 +69,10 @@ __all__ = (
 OWNER_LABEL = "pytest_databases.owner"
 SERVICE_LABEL = "pytest_databases.service"
 MANAGED_LABEL = "pytest_databases"
+POSTGRES_BACKEND_ENV: str = "PYTEST_DATABASES_POSTGRES_BACKEND"
 SESSION_LOCK_DIR_ENV = "PYTEST_DATABASES_SESSION_LOCK_DIR"
+SKIP_UNAVAILABLE_RUNTIME_ENV: str = "PYTEST_DATABASES_SKIP_UNAVAILABLE"
+_VALID_POSTGRES_BACKENDS: frozenset[str] = frozenset({"docker", "embedded"})
 _RUNTIME_STASH_KEY = pytest.StashKey[ContainerRuntimeConfig]()
 _REGISTERED_ATEXIT_RUNS: set[tuple[str, str]] = set()
 _COMPLETED_SESSION_RUNS: set[tuple[str, str]] = set()
@@ -97,13 +101,94 @@ class ContainerService(AbstractContextManager):
         self._runtime_config = runtime_config
         rootpath = session.config.rootpath if session is not None else Path.cwd()
         self._owner_id = owner_id if owner_id is not None else derive_session_owner_id(rootpath)
-        self._run_id = _derive_run_id(tmp_path)
+        self._run_id = self._derive_run_id(tmp_path)
         self._keep_containers = keep_containers
         self._owns_client = owns_client
         self._owned_temp_dir = owned_temp_dir
         self._session_lease: filelock.BaseFileLock | None = None
         self._session_lease_path: Path | None = None
         self._executed_after_start: set[tuple[str, str, str]] = set()
+
+    def __enter__(self) -> Self:
+        _COMPLETED_SESSION_RUNS.discard((self._owner_id, self._run_id))
+        ctrl_file = _get_ctrl_file(self._session) if self._session is not None else None
+        keep = self._should_keep_containers()
+
+        def _on_acquired(other_active: bool) -> None:
+            if self._is_xdist and ctrl_file is not None:
+                with filelock.FileLock(ctrl_file.with_suffix(".lock")):
+                    if not ctrl_file.exists():
+                        ctrl_file.write_text(self._owner_id, encoding="utf-8")
+                        if not keep and not other_active:
+                            self._stop_owned_containers()
+            else:
+                if ctrl_file is not None:
+                    ctrl_file.write_text(self._owner_id, encoding="utf-8")
+                if not keep and not other_active:
+                    self._stop_owned_containers()
+
+        try:
+            self._session_lease, self._session_lease_path, _other_active = _acquire_session_lease(
+                self._owner_id,
+                self._run_id,
+                on_acquired=_on_acquired,
+            )
+            if not self._is_xdist:
+                _register_atexit_cleanup(
+                    self._owner_id,
+                    self._run_id,
+                    self._runtime_config,
+                    self._session.config if self._session is not None else None,
+                    keep_containers=self._keep_containers,
+                )
+        except BaseException:
+            if self._session_lease is not None or self._session_lease_path is not None:
+                _release_session_lease(
+                    self._owner_id,
+                    self._run_id,
+                    self._session_lease,
+                    self._session_lease_path,
+                )
+                self._session_lease = None
+                self._session_lease_path = None
+            self._close_owned_resources()
+            raise
+        return self
+
+    def __exit__(
+        self,
+        /,
+        __exc_type: type[BaseException] | None,
+        __exc_value: BaseException | None,
+        __traceback: TracebackType | None,
+    ) -> None:
+        lease = self._session_lease
+        lease_path = self._session_lease_path
+        self._session_lease = None
+        self._session_lease_path = None
+        keep = self._should_keep_containers()
+        run_key = (self._owner_id, self._run_id)
+
+        def _on_last_session() -> None:
+            if not self._is_xdist:
+                if keep:
+                    _COMPLETED_SESSION_RUNS.add(run_key)
+                else:
+                    self._stop_owned_containers()
+                    _COMPLETED_SESSION_RUNS.add(run_key)
+
+        try:
+            other_active = _release_session_lease(
+                self._owner_id,
+                self._run_id,
+                lease,
+                lease_path,
+                on_last_session=_on_last_session,
+            )
+            if not self._is_xdist and other_active and keep:
+                _COMPLETED_SESSION_RUNS.add(run_key)
+        finally:
+            self._close_owned_resources()
 
     @classmethod
     def standalone(
@@ -192,101 +277,6 @@ class ContainerService(AbstractContextManager):
             OWNER_LABEL: self._owner_id,
             SERVICE_LABEL: logical_name,
         }
-
-    def _should_keep_containers(self) -> bool:
-        """Return whether containers managed by this service should be retained on exit."""
-        if self._keep_containers:
-            return True
-        return should_keep_containers(self._session.config if self._session is not None else None)
-
-    def _close_owned_resources(self) -> None:
-        """Close any standalone client and temporary directory owned by this service."""
-        if self._owns_client:
-            self._client.close()
-        if self._owned_temp_dir is not None:
-            self._owned_temp_dir.cleanup()
-            self._owned_temp_dir = None
-
-    def __enter__(self) -> Self:
-        _COMPLETED_SESSION_RUNS.discard((self._owner_id, self._run_id))
-        ctrl_file = _get_ctrl_file(self._session) if self._session is not None else None
-        keep = self._should_keep_containers()
-
-        def _on_acquired(other_active: bool) -> None:
-            if self._is_xdist and ctrl_file is not None:
-                with filelock.FileLock(ctrl_file.with_suffix(".lock")):
-                    if not ctrl_file.exists():
-                        ctrl_file.write_text(self._owner_id, encoding="utf-8")
-                        if not keep and not other_active:
-                            self._stop_owned_containers()
-            else:
-                if ctrl_file is not None:
-                    ctrl_file.write_text(self._owner_id, encoding="utf-8")
-                if not keep and not other_active:
-                    self._stop_owned_containers()
-
-        try:
-            self._session_lease, self._session_lease_path, _other_active = _acquire_session_lease(
-                self._owner_id,
-                self._run_id,
-                on_acquired=_on_acquired,
-            )
-            if not self._is_xdist:
-                _register_atexit_cleanup(
-                    self._owner_id,
-                    self._run_id,
-                    self._runtime_config,
-                    self._session.config if self._session is not None else None,
-                    keep_containers=self._keep_containers,
-                )
-        except BaseException:
-            if self._session_lease is not None or self._session_lease_path is not None:
-                _release_session_lease(
-                    self._owner_id,
-                    self._run_id,
-                    self._session_lease,
-                    self._session_lease_path,
-                )
-                self._session_lease = None
-                self._session_lease_path = None
-            self._close_owned_resources()
-            raise
-        return self
-
-    def __exit__(
-        self,
-        /,
-        __exc_type: type[BaseException] | None,
-        __exc_value: BaseException | None,
-        __traceback: TracebackType | None,
-    ) -> None:
-        lease = self._session_lease
-        lease_path = self._session_lease_path
-        self._session_lease = None
-        self._session_lease_path = None
-        keep = self._should_keep_containers()
-        run_key = (self._owner_id, self._run_id)
-
-        def _on_last_session() -> None:
-            if not self._is_xdist:
-                if keep:
-                    _COMPLETED_SESSION_RUNS.add(run_key)
-                else:
-                    self._stop_owned_containers()
-                    _COMPLETED_SESSION_RUNS.add(run_key)
-
-        try:
-            other_active = _release_session_lease(
-                self._owner_id,
-                self._run_id,
-                lease,
-                lease_path,
-                on_last_session=_on_last_session,
-            )
-            if not self._is_xdist and other_active and keep:
-                _COMPLETED_SESSION_RUNS.add(run_key)
-        finally:
-            self._close_owned_resources()
 
     def resolve_service_host(self, container_host: str = "127.0.0.1") -> str:
         """Resolve the reachable host for container port communication.
@@ -463,7 +453,7 @@ class ContainerService(AbstractContextManager):
             msg = "Must set at least check, wait_for_log, or wait_for_health"
             raise ValueError(msg)
 
-        extra_run_kwargs = _build_extra_run_kwargs(
+        extra_run_kwargs = self._build_extra_run_kwargs(
             platform=platform,
             shm_size=shm_size,
             entrypoint=entrypoint,
@@ -479,43 +469,21 @@ class ContainerService(AbstractContextManager):
         )
 
         service_name = f"pytest_databases_{name}"
-        lock = (
-            filelock.FileLock(self._tmp_path / f"{service_name}.lock") if self._is_xdist else contextlib.nullcontext()
-        )
         container: Container | None = None
         try:
-            with lock:
-                container = self._get_container(service_name)
-                _ensure_image(self._client, image, platform)
-
-                if container is None:
-                    ports_dict: dict[int | str, int | None] = {container_port: host_port}
-                    if extra_ports:
-                        ports_dict.update(extra_ports.items())
-                    container = self.run_container(
-                        image,
-                        command,
-                        service_name=service_name,
-                        detach=True,
-                        remove=True,
-                        ports=ports_dict,
-                        environment=env,
-                        ulimits=ulimits,
-                        mem_limit=mem_limit,
-                        **extra_run_kwargs,
-                    )
-
-                    for i in range(10):
-                        _check_container_alive(container, service_name)
-                        if any(v for v in container.ports.values()):
-                            break
-                        time.sleep(0.1 + (i / 10))
-                    else:
-                        _check_container_alive(container, service_name)
-                        msg = f"Service {service_name!r} failed to create container"
-                        raise ValueError(msg)
-                else:
-                    container.reload()
+            container = self._start_or_reuse_container(
+                image,
+                command,
+                service_name,
+                container_port=container_port,
+                host_port=host_port,
+                extra_ports=extra_ports,
+                env=env,
+                ulimits=ulimits,
+                mem_limit=mem_limit,
+                platform=platform,
+                extra_run_kwargs=extra_run_kwargs,
+            )
 
             host_port_val = _resolve_binding(container, container_port, protocol)
             resolved_host = self.resolve_service_host(container_host)
@@ -540,13 +508,88 @@ class ContainerService(AbstractContextManager):
 
             yield service
         finally:
-            if container is not None and transient and not self._should_keep_containers():
-                try:
-                    container.stop()
-                    container.remove(force=True)
-                except APIError as exc:
-                    if exc.status_code not in {409, 404}:
-                        raise
+            self._teardown_transient_container(container, transient=transient)
+
+    def _should_keep_containers(self) -> bool:
+        """Return whether containers managed by this service should be retained on exit."""
+        if self._keep_containers:
+            return True
+        return should_keep_containers(self._session.config if self._session is not None else None)
+
+    def _close_owned_resources(self) -> None:
+        """Close any standalone client and temporary directory owned by this service."""
+        if self._owns_client:
+            self._client.close()
+        if self._owned_temp_dir is not None:
+            self._owned_temp_dir.cleanup()
+            self._owned_temp_dir = None
+
+    def _start_or_reuse_container(
+        self,
+        image: str,
+        command: str | list[str] | None,
+        service_name: str,
+        *,
+        container_port: int,
+        host_port: int | None,
+        extra_ports: dict[int, int | None] | None,
+        env: dict[str, Any] | None,
+        ulimits: list[Ulimit] | None,
+        mem_limit: str | None,
+        platform: str | None,
+        extra_run_kwargs: dict[str, object],
+    ) -> Container:
+        """Acquire the per-service lock, ensure the image is present, and start or reload the container."""
+        lock = (
+            filelock.FileLock(self._tmp_path / f"{service_name}.lock") if self._is_xdist else contextlib.nullcontext()
+        )
+        with lock:
+            container = self._get_container(service_name)
+            _ensure_image(self._client, image, platform)
+
+            if container is None:
+                ports_dict: dict[int | str, int | None] = {container_port: host_port}
+                if extra_ports:
+                    ports_dict.update(extra_ports.items())
+                container = self.run_container(
+                    image,
+                    command,
+                    service_name=service_name,
+                    detach=True,
+                    remove=True,
+                    ports=ports_dict,
+                    environment=env,
+                    ulimits=ulimits,
+                    mem_limit=mem_limit,
+                    **extra_run_kwargs,
+                )
+                self._wait_for_port_bindings(container, service_name)
+            else:
+                container.reload()
+        return container
+
+    @staticmethod
+    def _wait_for_port_bindings(container: Container, service_name: str) -> None:
+        """Poll until the newly started container exposes at least one host port binding."""
+        for i in range(10):
+            _check_container_alive(container, service_name)
+            if any(v for v in container.ports.values()):
+                break
+            time.sleep(0.1 + (i / 10))
+        else:
+            _check_container_alive(container, service_name)
+            msg = f"Service {service_name!r} failed to create container"
+            raise ValueError(msg)
+
+    def _teardown_transient_container(self, container: Container | None, *, transient: bool) -> None:
+        """Stop and remove a transient container unless containers are kept."""
+        if container is not None and transient and not self._should_keep_containers():
+            try:
+                container.stop()
+                container.remove(force=True)
+            except APIError as exc:
+                if exc.status_code not in {409, 404}:
+                    raise
 
     def _run_exec_after_start(
         self,
@@ -573,14 +616,14 @@ class ContainerService(AbstractContextManager):
             with filelock.FileLock(lock_path):
                 if not transient and done_path.exists():
                     return
-                _invoke_exec_after_start(container, service_name, command)
+                self._invoke_exec_after_start(container, service_name, command)
                 if not transient:
                     done_path.write_text("1", encoding="utf-8")
             return
 
         if not transient and key in self._executed_after_start:
             return
-        _invoke_exec_after_start(container, service_name, command)
+        self._invoke_exec_after_start(container, service_name, command)
         if not transient:
             self._executed_after_start.add(key)
 
@@ -605,6 +648,61 @@ class ContainerService(AbstractContextManager):
 
     def _stop_owned_containers(self) -> None:
         stop_owned_containers(self._client, self._owner_id)
+
+    @staticmethod
+    def _build_extra_run_kwargs(
+        *,
+        platform: str | None = None,
+        shm_size: int | str | None,
+        entrypoint: str | list[str] | None,
+        privileged: bool,
+        ipc_mode: str | None,
+        cap_add: list[str] | None,
+        devices: list[str] | None,
+        hostname: str | None,
+        volumes: dict[str, dict[str, str]] | list[str] | None,
+        user: str | int | None,
+        tmpfs: dict[str, str] | None,
+        extra_hosts: dict[str, str] | None,
+    ) -> dict[str, object]:
+        """Assemble optional container creation keyword arguments for ``containers.run``."""
+        optional_values: tuple[tuple[str, object], ...] = (
+            ("platform", platform),
+            ("shm_size", shm_size),
+            ("entrypoint", entrypoint),
+            ("ipc_mode", ipc_mode),
+            ("cap_add", cap_add),
+            ("devices", devices),
+            ("hostname", hostname),
+            ("volumes", volumes),
+            ("user", user),
+            ("tmpfs", tmpfs),
+            ("extra_hosts", extra_hosts),
+        )
+        extra_run_kwargs: dict[str, object] = {key: value for key, value in optional_values if value is not None}
+        if privileged:
+            extra_run_kwargs["privileged"] = True
+        return extra_run_kwargs
+
+    @staticmethod
+    def _invoke_exec_after_start(container: Container, service_name: str, command: str | list[str]) -> None:
+        """Execute ``exec_after_start`` and raise ``RuntimeError`` on integer non-zero exit status."""
+        result = container.exec_run(command)
+        exit_code: object = result[0] if isinstance(result, tuple) else getattr(result, "exit_code", 0)
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+            raw_output: Any = result[1] if isinstance(result, tuple) else getattr(result, "output", b"")
+            detail = (
+                exec_output_to_bytes(raw_output).decode("utf-8", errors="replace").strip()
+                if raw_output is None or isinstance(raw_output, (bytes, str, Iterator))
+                else ""
+            )
+            msg = f"Service {service_name!r} exec_after_start failed with exit code {exit_code}: {detail}"
+            raise RuntimeError(msg)
+
+    @staticmethod
+    def _derive_run_id(base_tmp_path: Path) -> str:
+        """Compute a deterministic identifier for a single pytest invocation's base temporary directory."""
+        return hashlib.sha256(str(base_tmp_path.resolve()).encode("utf-8")).hexdigest()[:12]
 
 
 DockerService = ContainerService
@@ -661,24 +759,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-POSTGRES_BACKEND_ENV: str = "PYTEST_DATABASES_POSTGRES_BACKEND"
-SKIP_UNAVAILABLE_RUNTIME_ENV: str = "PYTEST_DATABASES_SKIP_UNAVAILABLE"
-_VALID_POSTGRES_BACKENDS: frozenset[str] = frozenset({"docker", "embedded"})
-
-
-def _normalize_plugin_name(name: str) -> str:
-    """Expand a shorthand pytest-databases plugin name to its dotted module path."""
-    cleaned = name.strip()
-    if not cleaned:
-        msg = "Plugin name must not be empty"
-        raise ValueError(msg)
-    if cleaned.startswith("pytest_databases."):
-        return cleaned
-    if cleaned in {"docker", "embedded"} or cleaned.startswith(("docker.", "embedded.")):
-        return f"pytest_databases.{cleaned}"
-    return f"pytest_databases.docker.{cleaned}"
-
-
 def register_plugins(
     config: pytest.Config,
     *plugins: str,
@@ -714,22 +794,6 @@ def register_plugins(
             continue
         registered.append(plugin)
     return tuple(registered)
-
-
-def _normalize_postgres_backend(raw: str) -> PostgresBackend:
-    """Validate and normalize a PostgreSQL backend selector string.
-
-    Returns:
-        Validated backend literal (``'docker'`` or ``'embedded'``).
-
-    Raises:
-        pytest.UsageError: If ``raw`` does not normalize to ``'docker'`` or ``'embedded'``.
-    """
-    normalized = raw.strip().lower()
-    if normalized not in _VALID_POSTGRES_BACKENDS:
-        msg = f"Invalid postgres backend {raw!r}; expected 'docker' or 'embedded'."
-        raise pytest.UsageError(msg)
-    return "embedded" if normalized == "embedded" else "docker"
 
 
 def resolve_postgres_backend(config: pytest.Config) -> PostgresBackend:
@@ -850,21 +914,6 @@ def get_docker_client() -> DockerClient:
         A DockerClient instance connected to the resolved runtime.
     """
     return resolve_container_runtime().create_client()
-
-
-def _stop_containers_by_filter(client: DockerClient, filters: dict[str, str | list[str] | bool]) -> None:
-    """Stop and remove all containers matching ``filters``."""
-    containers: list[Container] = client.containers.list(
-        all=True,
-        filters=filters,
-        ignore_removed=True,
-    )
-    for container in containers:
-        try:
-            _stop_single_container(container)
-        except APIError as exc:
-            if exc.status_code not in {404, 409}:
-                raise
 
 
 def stop_owned_containers(client: DockerClient, owner_id: str) -> None:
@@ -1051,6 +1100,50 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> Generator[
             _cleanup_session_containers(session, ctrl_file)
 
 
+def _normalize_plugin_name(name: str) -> str:
+    """Expand a shorthand pytest-databases plugin name to its dotted module path."""
+    cleaned = name.strip()
+    if not cleaned:
+        msg = "Plugin name must not be empty"
+        raise ValueError(msg)
+    if cleaned.startswith("pytest_databases."):
+        return cleaned
+    if cleaned in {"docker", "embedded"} or cleaned.startswith(("docker.", "embedded.")):
+        return f"pytest_databases.{cleaned}"
+    return f"pytest_databases.docker.{cleaned}"
+
+
+def _normalize_postgres_backend(raw: str) -> PostgresBackend:
+    """Validate and normalize a PostgreSQL backend selector string.
+
+    Returns:
+        Validated backend literal (``'docker'`` or ``'embedded'``).
+
+    Raises:
+        pytest.UsageError: If ``raw`` does not normalize to ``'docker'`` or ``'embedded'``.
+    """
+    normalized = raw.strip().lower()
+    if normalized not in _VALID_POSTGRES_BACKENDS:
+        msg = f"Invalid postgres backend {raw!r}; expected 'docker' or 'embedded'."
+        raise pytest.UsageError(msg)
+    return "embedded" if normalized == "embedded" else "docker"
+
+
+def _stop_containers_by_filter(client: DockerClient, filters: dict[str, str | list[str] | bool]) -> None:
+    """Stop and remove all containers matching ``filters``."""
+    containers: list[Container] = client.containers.list(
+        all=True,
+        filters=filters,
+        ignore_removed=True,
+    )
+    for container in containers:
+        try:
+            _stop_single_container(container)
+        except APIError as exc:
+            if exc.status_code not in {404, 409}:
+                raise
+
+
 def _requested_runtime(config: pytest.Config) -> str | None:
     """Return the runtime requested through ``--container-runtime`` or the ``container_runtime`` ini option.
 
@@ -1076,7 +1169,7 @@ def _cleanup_session_containers(session: pytest.Session, ctrl_file: Path) -> Non
         ctrl_file: The session control file written by the first container service.
     """
     owner_id = ctrl_file.read_text(encoding="utf-8").strip() or derive_session_owner_id(session.config.rootpath)
-    run_id = _derive_run_id(ctrl_file.parent)
+    run_id = ContainerService._derive_run_id(ctrl_file.parent)
     run_key = (owner_id, run_id)
     if run_key in _COMPLETED_SESSION_RUNS:
         return
@@ -1156,7 +1249,7 @@ def _ensure_image(client: DockerClient, image: str, platform: str | None = None)
                 else:
                     client.images.pull(image_name, tag=image_tag)
                 break
-            except (APIError, ImageNotFound):
+            except APIError:
                 if attempt == 2:
                     raise
                 time.sleep(2**attempt)
@@ -1330,61 +1423,6 @@ def _register_atexit_cleanup(
             _coordinate_owner_cleanup(owner_id, run_id, _stop_under_lock)
 
     atexit.register(_cleanup)
-
-
-def _build_extra_run_kwargs(
-    *,
-    platform: str | None = None,
-    shm_size: int | str | None,
-    entrypoint: str | list[str] | None,
-    privileged: bool,
-    ipc_mode: str | None,
-    cap_add: list[str] | None,
-    devices: list[str] | None,
-    hostname: str | None,
-    volumes: dict[str, dict[str, str]] | list[str] | None,
-    user: str | int | None,
-    tmpfs: dict[str, str] | None,
-    extra_hosts: dict[str, str] | None,
-) -> dict[str, object]:
-    """Assemble optional container creation keyword arguments for ``containers.run``."""
-    optional_values: tuple[tuple[str, object], ...] = (
-        ("platform", platform),
-        ("shm_size", shm_size),
-        ("entrypoint", entrypoint),
-        ("ipc_mode", ipc_mode),
-        ("cap_add", cap_add),
-        ("devices", devices),
-        ("hostname", hostname),
-        ("volumes", volumes),
-        ("user", user),
-        ("tmpfs", tmpfs),
-        ("extra_hosts", extra_hosts),
-    )
-    extra_run_kwargs: dict[str, object] = {key: value for key, value in optional_values if value is not None}
-    if privileged:
-        extra_run_kwargs["privileged"] = True
-    return extra_run_kwargs
-
-
-def _invoke_exec_after_start(container: Container, service_name: str, command: str | list[str]) -> None:
-    """Execute ``exec_after_start`` and raise ``RuntimeError`` on integer non-zero exit status."""
-    result = container.exec_run(command)
-    exit_code: object = result[0] if isinstance(result, tuple) else getattr(result, "exit_code", 0)
-    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
-        raw_output: Any = result[1] if isinstance(result, tuple) else getattr(result, "output", b"")
-        detail = (
-            exec_output_to_bytes(raw_output).decode("utf-8", errors="replace").strip()
-            if raw_output is None or isinstance(raw_output, (bytes, str, Iterator))
-            else ""
-        )
-        msg = f"Service {service_name!r} exec_after_start failed with exit code {exit_code}: {detail}"
-        raise RuntimeError(msg)
-
-
-def _derive_run_id(base_tmp_path: Path) -> str:
-    """Compute a deterministic identifier for a single pytest invocation's base temporary directory."""
-    return hashlib.sha256(str(base_tmp_path.resolve()).encode("utf-8")).hexdigest()[:12]
 
 
 def _session_lock_dir(owner_id: str) -> Path:

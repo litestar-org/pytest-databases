@@ -12,18 +12,16 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import filelock
 import pytest
-from docker.errors import APIError, NotFound
+from docker.errors import APIError
 
 from pytest_databases.helpers import (
     build_service_url,
+    container_file_lock,
     env_port,
     exec_output_to_bytes,
     get_xdist_worker_num,
-    read_init_scripts,
-    run_container_init_once,
-    simple_string_hash,
+    run_container_init_scripts,
     tcp_port_open,
 )
 from pytest_databases.types import ServiceContainer, copy_to_container
@@ -36,7 +34,7 @@ if TYPE_CHECKING:
     from pytest_databases._service import DockerService
     from pytest_databases.types import XdistIsolationLevel
 
-__all__ = [
+__all__ = (
     "MSSQL_DATABASE",
     "MSSQL_PASSWORD",
     "MSSQL_USER",
@@ -57,14 +55,14 @@ __all__ = [
     "mssql_user",
     "provide_mssql_service",
     "xdist_mssql_isolation_level",
-]
+)
 
 MSSQL_USER = "sa"
 MSSQL_PASSWORD = "Super-secret1"
 MSSQL_DATABASE = "pytest_databases"
 SQLCMD = "/opt/mssql-tools18/bin/sqlcmd"
 SQLCMD_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("/opt/mssql-tools18/bin/sqlcmd", ("-C",)),
+    (SQLCMD, ("-C",)),
     ("/opt/mssql-tools/bin/sqlcmd", ()),
     ("sqlcmd", ("-C",)),
     ("sqlcmd", ()),
@@ -541,7 +539,7 @@ def _exec_staged_sqlcmd(
     remote_path = f"{_STAGED_SCRIPT_DIR}/{arcname}"
     try:
         copy_to_container(container, source_path, _STAGED_SCRIPT_DIR, arcname=arcname, mode=0o600)
-    except (APIError, NotFound, OSError, RuntimeError) as exc:
+    except (APIError, OSError, RuntimeError) as exc:
         return -1, str(exc).encode()
     try:
         return _run_sqlcmd_candidates(
@@ -553,7 +551,7 @@ def _exec_staged_sqlcmd(
             query_timeout=query_timeout,
         )
     finally:
-        with contextlib.suppress(APIError, NotFound):
+        with contextlib.suppress(APIError):
             container.exec_run(["rm", "-f", remote_path])
 
 
@@ -594,7 +592,7 @@ def _run_sqlcmd_candidates(
         ]
         try:
             result = container.exec_run(cmd, environment=env)
-        except (APIError, NotFound) as exc:
+        except APIError as exc:
             return -1, str(exc).encode()
         code = result.exit_code if result.exit_code is not None else -1
         out = exec_output_to_bytes(result.output)
@@ -697,16 +695,12 @@ def _prepare_database(
     online_check_sql = (
         f"SET NOCOUNT ON; SELECT 1 FROM sys.databases WHERE name = {quoted_db} AND state_desc = N'ONLINE';"
     )
-    container_id = getattr(container, "id", None)
-    lock_cm: contextlib.AbstractContextManager[object]
-    if isinstance(container_id, str) and container_id:
-        lock_path = Path(tempfile.gettempdir()) / f"pytest-databases-mssql-{container_id[:12]}.lock"
-        lock_cm = filelock.FileLock(str(lock_path), timeout=120)
-    else:
-        lock_cm = contextlib.nullcontext()
-
     last_output = b""
-    with lock_cm:
+    with container_file_lock(
+        container,
+        "pytest-databases-mssql-{container_id_short}.lock",
+        timeout=120,
+    ):
         for attempt in range(15):
             for sql in setup_sql:
                 exit_code, output = exec_sqlcmd(container, sql, password=admin_pw)
@@ -732,23 +726,17 @@ def _apply_mssql_init_sql(
     init_sql: str | Path | Sequence[str | Path] | None,
 ) -> None:
     """Execute ``init_sql`` scripts once per ``(container, db_name)`` as ``sa``."""
-    statements = read_init_scripts(init_sql)
-    if not statements:
-        return
-    fingerprint = simple_string_hash("\nGO\n".join(statements))
-
-    def _run() -> None:
-        for statement in statements:
-            code, output = exec_sqlcmd(
-                container,
-                statement,
-                database=db_name,
-                user=MSSQL_USER,
-                password=sa_password,
-            )
-            if code != 0:
-                detail = output.decode(errors="replace").strip()
-                msg = f"SQL Server init_sql failed on database {db_name!r} (exit {code}): {detail}"
-                raise RuntimeError(msg)
-
-    run_container_init_once(container, f"mssql:{db_name}", fingerprint, _run)
+    run_container_init_scripts(
+        container,
+        f"mssql:{db_name}",
+        init_sql,
+        lambda statement: exec_sqlcmd(
+            container,
+            statement,
+            database=db_name,
+            user=MSSQL_USER,
+            password=sa_password,
+        ),
+        error_prefix=f"SQL Server init_sql failed on database {db_name!r}",
+        separator="\nGO\n",
+    )

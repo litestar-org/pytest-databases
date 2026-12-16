@@ -105,10 +105,19 @@ class PostgresBinaries:
         """
         initdb = directory / "initdb"
         postgres = directory / "postgres"
-        if not (_is_executable(initdb) and _is_executable(postgres)):
+        if not (cls._is_executable(initdb) and cls._is_executable(postgres)):
             return None
         pg_ctl = directory / "pg_ctl"
-        return cls(initdb=initdb, postgres=postgres, pg_ctl=pg_ctl if _is_executable(pg_ctl) else None)
+        return cls(initdb=initdb, postgres=postgres, pg_ctl=pg_ctl if cls._is_executable(pg_ctl) else None)
+
+    @staticmethod
+    def _is_executable(path: Path) -> bool:
+        """Return whether ``path`` is an executable regular file.
+
+        Returns:
+            True when executable.
+        """
+        return path.is_file() and os.access(path, os.X_OK)
 
 
 @dataclasses.dataclass
@@ -162,6 +171,111 @@ class EmbeddedPostgresService(PostgresTemplateSupport):
             The exit code and output bytes.
         """
         return self.exec_sql(sql, database=database, tuples_only=tuples_only)
+
+
+class _SharedCluster:
+    """One cluster shared by xdist workers and stopped by the last worker to leave.
+
+    Each worker holds a marker file while it uses the cluster; the cluster state (port, PID, data directory) is a
+    JSON file next to the markers, guarded by a file lock. Every worker registers an ``atexit`` handler that removes
+    its marker and stops the cluster when no markers remain, so an aborted worker does not orphan the server.
+    """
+
+    def __init__(self, shared_dir: Path, *, worker_id: str, binaries: PostgresBinaries, user: str, port: int) -> None:
+        self._shared_dir = shared_dir
+        self._binaries = binaries
+        self._user = user
+        self._port = port
+        self._lock_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.lock"
+        self._state_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.json"
+        self._marker = shared_dir / f"{_SHARED_STATE_PREFIX}_worker_{worker_id}.active"
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def __enter__(self) -> EmbeddedPostgresService:
+        self._marker.touch()
+        atexit.register(self._release)
+        try:
+            with filelock.FileLock(str(self._lock_file), timeout=180.0):
+                state = self._read_live_state()
+                if state is None:
+                    state = self._provision()
+                    self._state_file.write_text(json.dumps(state), encoding="utf-8")
+        except BaseException:
+            atexit.unregister(self._release)
+            self._release()
+            raise
+        return EmbeddedPostgresService(
+            host=state["host"],
+            port=state["port"],
+            user=self._user,
+            database="postgres",
+            data_dir=Path(state["data_dir"]),
+            binaries=self._binaries,
+        )
+
+    def __exit__(self, *_exc_info: object) -> None:
+        atexit.unregister(self._release)
+        self._release()
+
+    def _provision(self) -> dict[str, Any]:
+        """Initialize and start the shared cluster.
+
+        Returns:
+            The cluster state written to the JSON file.
+        """
+        data_dir = self._shared_dir / f"{_SHARED_STATE_PREFIX}_data"
+        shutil.rmtree(data_dir, ignore_errors=True)
+        init_cluster(self._binaries, data_dir, user=self._user)
+        process, port = start_cluster(
+            self._binaries, data_dir, host="127.0.0.1", port=self._port, user=self._user, startup_timeout=30.0
+        )
+        self._process = process
+        return {"host": "127.0.0.1", "port": port, "data_dir": str(data_dir), "pid": process.pid}
+
+    def _read_live_state(self) -> dict[str, Any] | None:
+        """Return the recorded cluster state when its postmaster is alive and answers ``SELECT 1``.
+
+        Returns:
+            The state, or None when there is no usable cluster.
+        """
+        try:
+            state = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        pid, port, host = state.get("pid"), state.get("port"), state.get("host", "127.0.0.1")
+        if not isinstance(pid, int) or not isinstance(port, int):
+            return None
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError:
+            pass
+        probe = run_simple_query(host, port, user=self._user, database="postgres", sql="SELECT 1", timeout=2.0)
+        return state if probe == (0, b"1") else None
+
+    def _release(self) -> None:
+        """Remove this worker's marker and stop the cluster if no other worker holds one."""
+        with contextlib.suppress(FileNotFoundError):
+            self._marker.unlink()
+        with filelock.FileLock(str(self._lock_file), timeout=60.0):
+            if not any(self._shared_dir.glob(f"{_SHARED_STATE_PREFIX}_worker_*.active")):
+                self._stop_recorded_cluster()
+        if self._process is not None and self._process.poll() is not None:
+            self._process = None
+
+    def _stop_recorded_cluster(self) -> None:
+        """Stop the cluster named in the state file, delete its data directory, and remove the state file."""
+        try:
+            state = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        data_dir = state.get("data_dir")
+        if isinstance(data_dir, str):
+            stop_cluster(self._binaries, Path(data_dir), None)
+            shutil.rmtree(data_dir, ignore_errors=True)
+        with contextlib.suppress(FileNotFoundError):
+            self._state_file.unlink()
 
 
 def resolve_postgres_binaries(bin_dir: Path | str | None = None) -> PostgresBinaries:
@@ -385,6 +499,62 @@ def provide_embedded_postgres_service(
             shutil.rmtree(temporary_dir, ignore_errors=True)
 
 
+@contextmanager
+def provide_default_embedded_postgres_session(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[EmbeddedPostgresService, None, None]:
+    """Yield ``embedded_postgres_service`` if registered, else provision an xdist-safe embedded session cluster.
+
+    Yields:
+        Active :class:`EmbeddedPostgresService` pointed at the worker database.
+    """
+    if is_fixture_registered(request, "embedded_postgres_service"):
+        yield request.getfixturevalue("embedded_postgres_service")
+        return
+
+    bin_dir: Path | str | None = _fixture_or_default(request, "embedded_postgres_bin_dir", None)
+    binaries = resolve_postgres_binaries(bin_dir)
+    user: str = _fixture_or_default(
+        request,
+        "embedded_postgres_user",
+        _fixture_or_default(request, "postgres_user", "postgres"),
+    )
+    database: str = _fixture_or_default(
+        request,
+        "embedded_postgres_database",
+        _fixture_or_default(request, "postgres_database", "pytest_databases"),
+    )
+    port: int = _fixture_or_default(request, "embedded_postgres_port", 0)
+    default_isolation: PostgresXdistIsolationLevel = "template"
+    isolation: PostgresXdistIsolationLevel = _fixture_or_default(
+        request,
+        "xdist_embedded_postgres_isolation_level",
+        _fixture_or_default(request, "xdist_postgres_isolation_level", default_isolation),
+    )
+    template_name, template_setup, fingerprint_sources, lock_dir = _resolve_embedded_fallback_template(request)
+    worker_id = get_xdist_worker_id()
+    private_data_dir = (
+        tmp_path_factory.mktemp("embedded_postgres") if (worker_id is None or isolation == "server") else None
+    )
+    with _yield_session_embedded_service(
+        tmp_path_factory,
+        binaries=binaries,
+        user=user,
+        database=database,
+        port=port,
+        isolation=isolation,
+        template_name=template_name,
+        template_setup=template_setup,
+        fingerprint_sources=fingerprint_sources,
+        lock_dir=lock_dir,
+        private_data_dir=private_data_dir,
+        private_timeout=30.0,
+        fallback_shared_lock_dir=True,
+    ) as service:
+        yield service
+
+
 @pytest.fixture(scope="session")
 def embedded_postgres_user() -> str:
     """Return the superuser name (trust authentication, no password)."""
@@ -439,6 +609,68 @@ def embedded_postgres_template_fingerprint_sources() -> Sequence[str | bytes | P
 def embedded_postgres_template_lock_dir() -> Path | str | None:
     """Return the directory for template lock files (None means the system temp directory)."""
     return None
+
+
+@pytest.fixture(scope="session")
+def embedded_postgres_service(
+    tmp_path_factory: pytest.TempPathFactory,
+    embedded_postgres_user: str,
+    embedded_postgres_database: str,
+    embedded_postgres_port: int,
+    embedded_postgres_bin_dir: Path | str | None,
+    xdist_embedded_postgres_isolation_level: PostgresXdistIsolationLevel,
+    embedded_postgres_template_name: str | None,
+    embedded_postgres_template_setup: Callable[[EmbeddedPostgresService], object]
+    | str
+    | Path
+    | Sequence[str | Path]
+    | None,
+    embedded_postgres_template_fingerprint_sources: Sequence[str | bytes | Path],
+    embedded_postgres_template_lock_dir: Path | str | None,
+) -> Generator[EmbeddedPostgresService, None, None]:
+    """Provide an embedded PostgreSQL service.
+
+    Without xdist, or with ``"server"`` isolation, each process starts its own cluster. Under xdist with
+    ``"template"`` or ``"database"`` isolation, workers share one cluster and each gets its own database. With
+    ``"template"`` the database is cloned from a template built once from ``embedded_postgres_template_setup``.
+
+    Yields:
+        The service pointed at this process's database.
+    """
+    binaries = resolve_postgres_binaries(embedded_postgres_bin_dir)
+    with _yield_session_embedded_service(
+        tmp_path_factory,
+        binaries=binaries,
+        user=embedded_postgres_user,
+        database=embedded_postgres_database,
+        port=embedded_postgres_port,
+        isolation=xdist_embedded_postgres_isolation_level,
+        template_name=embedded_postgres_template_name or DEFAULT_TEMPLATE_NAME,
+        template_setup=embedded_postgres_template_setup,
+        fingerprint_sources=embedded_postgres_template_fingerprint_sources,
+        lock_dir=embedded_postgres_template_lock_dir,
+    ) as service:
+        yield service
+
+
+@pytest.fixture(autouse=False, scope="session")
+def postgres_any_service(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[PostgresServiceProtocol, None, None]:
+    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
+
+    Yields:
+        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
+    """
+    backend = resolve_postgres_backend(request.config)
+    if backend == "embedded":
+        with provide_default_embedded_postgres_session(request, tmp_path_factory) as service:
+            yield service
+        return
+    docker_pg_module = importlib.import_module("pytest_databases.docker.postgres")
+    with docker_pg_module.provide_default_postgres_session(request) as service:
+        yield service
 
 
 @contextmanager
@@ -498,48 +730,6 @@ def _yield_session_embedded_service(
                 admin.drop_database_force(db_name)
 
 
-@pytest.fixture(scope="session")
-def embedded_postgres_service(
-    tmp_path_factory: pytest.TempPathFactory,
-    embedded_postgres_user: str,
-    embedded_postgres_database: str,
-    embedded_postgres_port: int,
-    embedded_postgres_bin_dir: Path | str | None,
-    xdist_embedded_postgres_isolation_level: PostgresXdistIsolationLevel,
-    embedded_postgres_template_name: str | None,
-    embedded_postgres_template_setup: Callable[[EmbeddedPostgresService], object]
-    | str
-    | Path
-    | Sequence[str | Path]
-    | None,
-    embedded_postgres_template_fingerprint_sources: Sequence[str | bytes | Path],
-    embedded_postgres_template_lock_dir: Path | str | None,
-) -> Generator[EmbeddedPostgresService, None, None]:
-    """Provide an embedded PostgreSQL service.
-
-    Without xdist, or with ``"server"`` isolation, each process starts its own cluster. Under xdist with
-    ``"template"`` or ``"database"`` isolation, workers share one cluster and each gets its own database. With
-    ``"template"`` the database is cloned from a template built once from ``embedded_postgres_template_setup``.
-
-    Yields:
-        The service pointed at this process's database.
-    """
-    binaries = resolve_postgres_binaries(embedded_postgres_bin_dir)
-    with _yield_session_embedded_service(
-        tmp_path_factory,
-        binaries=binaries,
-        user=embedded_postgres_user,
-        database=embedded_postgres_database,
-        port=embedded_postgres_port,
-        isolation=xdist_embedded_postgres_isolation_level,
-        template_name=embedded_postgres_template_name or DEFAULT_TEMPLATE_NAME,
-        template_setup=embedded_postgres_template_setup,
-        fingerprint_sources=embedded_postgres_template_fingerprint_sources,
-        lock_dir=embedded_postgres_template_lock_dir,
-    ) as service:
-        yield service
-
-
 def _fixture_or_default(request: pytest.FixtureRequest, name: str, default: _T) -> _T:
     """Return registered fixture value for ``name`` or ``default`` when absent."""
     if is_fixture_registered(request, name):
@@ -580,187 +770,6 @@ def _resolve_embedded_fallback_template(
         _fixture_or_default(request, "postgres_template_lock_dir", getattr(docker_opts, "lock_dir", None)),
     )
     return name, setup, sources, lock_dir
-
-
-@contextmanager
-def provide_default_embedded_postgres_session(
-    request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Generator[EmbeddedPostgresService, None, None]:
-    """Yield ``embedded_postgres_service`` if registered, else provision an xdist-safe embedded session cluster.
-
-    Yields:
-        Active :class:`EmbeddedPostgresService` pointed at the worker database.
-    """
-    if is_fixture_registered(request, "embedded_postgres_service"):
-        yield request.getfixturevalue("embedded_postgres_service")
-        return
-
-    bin_dir: Path | str | None = _fixture_or_default(request, "embedded_postgres_bin_dir", None)
-    binaries = resolve_postgres_binaries(bin_dir)
-    user: str = _fixture_or_default(
-        request,
-        "embedded_postgres_user",
-        _fixture_or_default(request, "postgres_user", "postgres"),
-    )
-    database: str = _fixture_or_default(
-        request,
-        "embedded_postgres_database",
-        _fixture_or_default(request, "postgres_database", "pytest_databases"),
-    )
-    port: int = _fixture_or_default(request, "embedded_postgres_port", 0)
-    default_isolation: PostgresXdistIsolationLevel = "template"
-    isolation: PostgresXdistIsolationLevel = _fixture_or_default(
-        request,
-        "xdist_embedded_postgres_isolation_level",
-        _fixture_or_default(request, "xdist_postgres_isolation_level", default_isolation),
-    )
-    template_name, template_setup, fingerprint_sources, lock_dir = _resolve_embedded_fallback_template(request)
-    worker_id = get_xdist_worker_id()
-    private_data_dir = (
-        tmp_path_factory.mktemp("embedded_postgres") if (worker_id is None or isolation == "server") else None
-    )
-    with _yield_session_embedded_service(
-        tmp_path_factory,
-        binaries=binaries,
-        user=user,
-        database=database,
-        port=port,
-        isolation=isolation,
-        template_name=template_name,
-        template_setup=template_setup,
-        fingerprint_sources=fingerprint_sources,
-        lock_dir=lock_dir,
-        private_data_dir=private_data_dir,
-        private_timeout=30.0,
-        fallback_shared_lock_dir=True,
-    ) as service:
-        yield service
-
-
-@pytest.fixture(autouse=False, scope="session")
-def postgres_any_service(
-    request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Generator[PostgresServiceProtocol, None, None]:
-    """Provide a session-scoped Docker or embedded PostgreSQL service selected via ``--postgres-backend``.
-
-    Yields:
-        Active PostgreSQL service conforming to :class:`~pytest_databases.types.PostgresServiceProtocol`.
-    """
-    backend = resolve_postgres_backend(request.config)
-    if backend == "embedded":
-        with provide_default_embedded_postgres_session(request, tmp_path_factory) as service:
-            yield service
-        return
-    docker_pg_module = importlib.import_module("pytest_databases.docker.postgres")
-    with docker_pg_module.provide_default_postgres_session(request) as service:
-        yield service
-
-
-class _SharedCluster:
-    """One cluster shared by xdist workers and stopped by the last worker to leave.
-
-    Each worker holds a marker file while it uses the cluster; the cluster state (port, PID, data directory) is a
-    JSON file next to the markers, guarded by a file lock. Every worker registers an ``atexit`` handler that removes
-    its marker and stops the cluster when no markers remain, so an aborted worker does not orphan the server.
-    """
-
-    def __init__(self, shared_dir: Path, *, worker_id: str, binaries: PostgresBinaries, user: str, port: int) -> None:
-        self._shared_dir = shared_dir
-        self._binaries = binaries
-        self._user = user
-        self._port = port
-        self._lock_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.lock"
-        self._state_file = shared_dir / f"{_SHARED_STATE_PREFIX}_cluster.json"
-        self._marker = shared_dir / f"{_SHARED_STATE_PREFIX}_worker_{worker_id}.active"
-        self._process: subprocess.Popen[bytes] | None = None
-
-    def __enter__(self) -> EmbeddedPostgresService:
-        self._marker.touch()
-        atexit.register(self._release)
-        try:
-            with filelock.FileLock(str(self._lock_file), timeout=180.0):
-                state = self._read_live_state()
-                if state is None:
-                    state = self._provision()
-                    self._state_file.write_text(json.dumps(state), encoding="utf-8")
-        except BaseException:
-            atexit.unregister(self._release)
-            self._release()
-            raise
-        return EmbeddedPostgresService(
-            host=state["host"],
-            port=state["port"],
-            user=self._user,
-            database="postgres",
-            data_dir=Path(state["data_dir"]),
-            binaries=self._binaries,
-        )
-
-    def __exit__(self, *_exc_info: object) -> None:
-        atexit.unregister(self._release)
-        self._release()
-
-    def _provision(self) -> dict[str, Any]:
-        """Initialize and start the shared cluster.
-
-        Returns:
-            The cluster state written to the JSON file.
-        """
-        data_dir = self._shared_dir / f"{_SHARED_STATE_PREFIX}_data"
-        shutil.rmtree(data_dir, ignore_errors=True)
-        init_cluster(self._binaries, data_dir, user=self._user)
-        process, port = start_cluster(
-            self._binaries, data_dir, host="127.0.0.1", port=self._port, user=self._user, startup_timeout=30.0
-        )
-        self._process = process
-        return {"host": "127.0.0.1", "port": port, "data_dir": str(data_dir), "pid": process.pid}
-
-    def _read_live_state(self) -> dict[str, Any] | None:
-        """Return the recorded cluster state when its postmaster is alive and answers ``SELECT 1``.
-
-        Returns:
-            The state, or None when there is no usable cluster.
-        """
-        try:
-            state = json.loads(self._state_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        pid, port, host = state.get("pid"), state.get("port"), state.get("host", "127.0.0.1")
-        if not isinstance(pid, int) or not isinstance(port, int):
-            return None
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return None
-        except PermissionError:
-            pass
-        probe = run_simple_query(host, port, user=self._user, database="postgres", sql="SELECT 1", timeout=2.0)
-        return state if probe == (0, b"1") else None
-
-    def _release(self) -> None:
-        """Remove this worker's marker and stop the cluster if no other worker holds one."""
-        with contextlib.suppress(FileNotFoundError):
-            self._marker.unlink()
-        with filelock.FileLock(str(self._lock_file), timeout=60.0):
-            if not any(self._shared_dir.glob(f"{_SHARED_STATE_PREFIX}_worker_*.active")):
-                self._stop_recorded_cluster()
-        if self._process is not None and self._process.poll() is not None:
-            self._process = None
-
-    def _stop_recorded_cluster(self) -> None:
-        """Stop the cluster named in the state file, delete its data directory, and remove the state file."""
-        try:
-            state = json.loads(self._state_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        data_dir = state.get("data_dir")
-        if isinstance(data_dir, str):
-            stop_cluster(self._binaries, Path(data_dir), None)
-            shutil.rmtree(data_dir, ignore_errors=True)
-        with contextlib.suppress(FileNotFoundError):
-            self._state_file.unlink()
 
 
 def _prepare_database(
@@ -909,15 +918,6 @@ def _version_key(path: Path) -> list[int | str]:
         The key.
     """
     return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", str(path))]
-
-
-def _is_executable(path: Path) -> bool:
-    """Return whether ``path`` is an executable regular file.
-
-    Returns:
-        True when executable.
-    """
-    return path.is_file() and os.access(path, os.X_OK)
 
 
 def _find_free_port(host: str) -> int:

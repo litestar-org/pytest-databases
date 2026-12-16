@@ -7,11 +7,11 @@ import os
 import socket
 import struct
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
-from pytest_databases.helpers import build_service_url, env_port, make_connection_string, tcp_port_open
+from pytest_databases.helpers import PostgresConnectionSupport, env_port, tcp_port_open
 from pytest_databases.types import ServiceContainer
 
 if TYPE_CHECKING:
@@ -40,7 +40,7 @@ _PGBOUNCER_INTERNAL_PORT = 5432
 
 
 @dataclasses.dataclass
-class PgBouncerService(ServiceContainer):
+class PgBouncerService(ServiceContainer, PostgresConnectionSupport):
     """Connection metadata for a PgBouncer container fronting a PostgreSQL service."""
 
     pool_mode: str
@@ -48,67 +48,6 @@ class PgBouncerService(ServiceContainer):
     password: str
     database: str
     upstream: PostgresService
-
-    @property
-    def dsn(self) -> str:
-        """Libpq keyword/value connection string targeting this PgBouncer endpoint.
-
-        Returns:
-            Formatted libpq connection string.
-        """
-        return make_connection_string(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            password=self.password,
-            database=self.database,
-        )
-
-    @property
-    def connection_config(self) -> dict[str, Any]:
-        """Driver keyword arguments (``host``, ``port``, ``user``, ``database``, and optional ``password``).
-
-        Returns:
-            Dictionary of connection keyword arguments.
-        """
-        config: dict[str, Any] = {
-            "host": self.host,
-            "port": self.port,
-            "user": self.user,
-            "database": self.database,
-        }
-        if self.password:
-            config["password"] = self.password
-        return config
-
-    @property
-    def uri(self) -> str:
-        """Standard ``postgresql://`` connection URI targeting this PgBouncer endpoint.
-
-        Returns:
-            Formatted PostgreSQL connection URI.
-        """
-        return self.url()
-
-    def url(self, scheme: str = "postgresql", *, query: Mapping[str, str] | None = None) -> str:
-        """Format a connection URL with a customizable driver scheme and optional query parameters.
-
-        Args:
-            scheme: URL scheme (for example ``"postgresql"``, ``"postgresql+psycopg"``, or ``"postgresql+asyncpg"``).
-            query: Optional query string parameters appended to the URL.
-
-        Returns:
-            Formatted connection URL.
-        """
-        return build_service_url(
-            scheme,
-            self.host,
-            self.port,
-            user=self.user,
-            password=self.password or None,
-            path=self.database,
-            query=query,
-        )
 
 
 def is_pgbouncer_ready(host: str, port: int, *, timeout: float = 1.0) -> bool:

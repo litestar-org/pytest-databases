@@ -40,7 +40,7 @@ from pytest_databases.embedded.postgres import (
 from pytest_databases.embedded.postgres import (
     PostgresServiceProtocol as EmbeddedPostgresProtocolExport,
 )
-from tests.conftest import unwrap_fixture
+from tests.conftest import assert_plugin_imports_without, unwrap_fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -499,27 +499,12 @@ def test_shared_cluster_ignores_state_of_dead_postmaster(tmp_path: Path, monkeyp
 
 def test_plugin_imports_without_pgembed(pytester: pytest.Pytester) -> None:
     """Verify ``pytest_databases.embedded.postgres`` imports cleanly when ``pgembed`` and ``pgserver`` are absent."""
-    pytester.makepyfile("""
-import builtins
-
-def test_import() -> None:
-    original_import = builtins.__import__
-
-    def blocked_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if name in ("pgembed", "pgserver") or name.startswith(("pgembed.", "pgserver.")):
-            raise ModuleNotFoundError(name)
-        return original_import(name, globals, locals, fromlist, level)
-
-    builtins.__import__ = blocked_import
-    try:
-        import pytest_databases.embedded.postgres
-        assert hasattr(pytest_databases.embedded.postgres, "EmbeddedPostgresService")
-    finally:
-        builtins.__import__ = original_import
-""")
-
-    result = pytester.runpytest_subprocess("-p", "pytest_databases.embedded.postgres", "-vv")
-    result.assert_outcomes(passed=1)
+    assert_plugin_imports_without(
+        pytester,
+        "pytest_databases.embedded.postgres",
+        ("pgembed", "pgserver"),
+        expected_attrs=("EmbeddedPostgresService", "provide_embedded_postgres_service", "embedded_postgres_service"),
+    )
 
 
 EMBEDDED_ISOLATION_TESTS = """
