@@ -659,29 +659,26 @@ class ContainerService(AbstractContextManager):
         )
 
         service_name = f"pytest_databases_{name}"
-        container: Container | None = None
+        container, reused = self._start_or_reuse_container(
+            image,
+            command,
+            service_name,
+            container_port=container_port,
+            host_port=host_port,
+            extra_ports=extra_ports,
+            env=env,
+            ulimits=ulimits,
+            mem_limit=mem_limit,
+            platform=platform,
+            extra_run_kwargs=extra_run_kwargs,
+            network=normalized_network,
+            network_aliases=cleaned_aliases or None,
+        )
         try:
-            container, reused = self._start_or_reuse_container(
-                image,
-                command,
-                service_name,
-                container_port=container_port,
-                host_port=host_port,
-                extra_ports=extra_ports,
-                env=env,
-                ulimits=ulimits,
-                mem_limit=mem_limit,
-                platform=platform,
-                extra_run_kwargs=extra_run_kwargs,
-                network=normalized_network,
-                network_aliases=cleaned_aliases or None,
-            )
-
             host_port_val = _resolve_binding(container, container_port, protocol)
-            resolved_host = self.resolve_service_host(container_host)
             service = ServiceContainer(
                 container=container,
-                host=resolved_host,
+                host=self.resolve_service_host(container_host),
                 port=host_port_val,
                 container_port=container_port,
             )
@@ -699,7 +696,12 @@ class ContainerService(AbstractContextManager):
 
             if exec_after_start:
                 self._run_exec_after_start(container, service_name, exec_after_start, transient=transient)
+        except BaseException:
+            if not reused:
+                self._cleanup_failed_start(container)
+            raise
 
+        try:
             yield service
         finally:
             self._teardown_transient_container(container, transient=transient)
@@ -765,14 +767,17 @@ class ContainerService(AbstractContextManager):
                     network=network,
                     network_aliases=network_aliases,
                     detach=True,
-                    remove=True,
                     ports=ports_dict,
                     environment=env,
                     ulimits=ulimits,
                     mem_limit=mem_limit,
                     **extra_run_kwargs,
                 )
-                self._wait_for_port_bindings(container, service_name)
+                try:
+                    self._wait_for_port_bindings(container, service_name)
+                except BaseException:
+                    self._cleanup_failed_start(container)
+                    raise
             else:
                 container.reload()
         return container, reused
@@ -789,6 +794,11 @@ class ContainerService(AbstractContextManager):
             _check_container_alive(container, service_name)
             msg = f"Service {service_name!r} failed to create container"
             raise ValueError(msg)
+
+    def _cleanup_failed_start(self, container: Container) -> None:
+        """Discard a new container without masking the original startup failure."""
+        with contextlib.suppress(DockerException, OSError):
+            self._teardown_transient_container(container, transient=True)
 
     def _teardown_transient_container(self, container: Container | None, *, transient: bool) -> None:
         """Kill and remove a transient container immediately unless containers are kept."""
@@ -1568,8 +1578,10 @@ def _read_container_log_tail(container: Container, *, tail: int = _TIMEOUT_LOG_T
     """Read and decode the trailing log lines from ``container``."""
     try:
         text = container.logs(tail=tail).decode("utf-8", errors="replace").strip()
-    except (DockerException, OSError):
-        return "<no logs available>"
+    except NotFound:
+        return "<container removed>"
+    except (DockerException, OSError) as exc:
+        return f"<failed to read container logs: {exc}>"
     return text or "<no logs available>"
 
 
@@ -1581,17 +1593,23 @@ def _check_container_alive(container: Container, service_name: str) -> None:
         service_name: Name of the service for diagnostic error reporting.
 
     Raises:
-        RuntimeError: If the container has exited or is dead.
+        RuntimeError: If the container disappeared, exited, or is dead.
     """
     try:
         container.reload()
+    except NotFound as exc:
+        msg = f"Service {service_name!r} container disappeared during startup."
+        raise RuntimeError(msg) from exc
     except (DockerException, OSError):
         return
     status = container.status
     if status in {"exited", "dead"}:
+        state = (container.attrs or {}).get("State") or {}
+        details = ", ".join(f"{key}={state[key]}" for key in ("ExitCode", "OOMKilled") if key in state)
+        suffix = f" ({details})" if details else ""
         log_preview = _read_container_log_tail(container, tail=_TIMEOUT_LOG_TAIL)
         msg = (
-            f"Service {service_name!r} container exited prematurely with status {status!r}.\n"
+            f"Service {service_name!r} container exited prematurely with status {status!r}{suffix}.\n"
             f"Container logs (tail {_TIMEOUT_LOG_TAIL} lines):\n{log_preview}"
         )
         raise RuntimeError(msg)

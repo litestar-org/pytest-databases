@@ -224,6 +224,98 @@ def test_container_fast_fail_when_status_exited(tmp_path: Path) -> None:
         pass
 
 
+def test_disappeared_container_stops_readiness(tmp_path: Path) -> None:
+    """A 404 after port binding must abort before the first probe."""
+    client = MagicMock()
+    service = make_service(tmp_path, client)
+    container = client.containers.run.return_value
+    container.status = "running"
+    container.ports = {"5432/tcp": [{"HostPort": "32800"}]}
+    container.reload.side_effect = [None, NotFound("gone")]
+    container.remove.side_effect = NotFound("already gone")
+    check = MagicMock(return_value=False)
+
+    with (
+        pytest.raises(RuntimeError, match=r"pytest_databases_missing.*disappeared") as exc,
+        service.run("postgres", 5432, "missing", check=check, timeout=0),
+    ):
+        pytest.fail("Unexpected readiness")
+
+    assert isinstance(exc.value.__cause__, NotFound)
+    check.assert_not_called()
+    container.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(("status", "code", "oom"), [("exited", 1, False), ("dead", 137, True), ("exited", 0, False)])
+def test_exit_diagnostics_before_port_binding(tmp_path: Path, status: str, code: int, oom: bool) -> None:
+    """Preserve state and logs before cleaning up a container that never bound its port."""
+    client = MagicMock()
+    service = make_service(tmp_path, client)
+    container = client.containers.run.return_value
+    container.status = status
+    container.attrs = {"State": {"ExitCode": code, "OOMKilled": oom}}
+    container.logs.return_value = b"startup failed\n"
+
+    with (
+        pytest.raises(RuntimeError, match=f"status '{status}'") as exc,
+        service.run("postgres", 5432, "crash", check=lambda _: True),
+    ):
+        pytest.fail("Unexpected readiness")
+
+    assert f"ExitCode={code}" in str(exc.value)
+    assert f"OOMKilled={oom}" in str(exc.value)
+    assert "startup failed" in str(exc.value)
+    container.logs.assert_called_once_with(tail=50)
+    container.remove.assert_called_once_with(force=True)
+    container.kill.assert_not_called()
+
+
+def test_startup_log_tail_diagnostics() -> None:
+    """Distinguish empty output, removal, and transport failures."""
+    container = MagicMock()
+    container.logs.side_effect = [b"  \n", NotFound("gone"), OSError("broken pipe")]
+    assert service_mod._read_container_log_tail(container) == "<no logs available>"
+    assert "removed" in service_mod._read_container_log_tail(container)
+    assert "broken pipe" in service_mod._read_container_log_tail(container)
+
+
+@pytest.mark.parametrize(
+    ("reused", "keep", "transient"), [(False, False, False), (True, False, True), (False, True, True)]
+)
+def test_startup_cleanup_ownership(tmp_path: Path, reused: bool, keep: bool, transient: bool) -> None:
+    """Only clean up new, unretained containers when startup fails after binding."""
+    client = MagicMock()
+    service = make_service(tmp_path, client, keep_containers=keep)
+    container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "32800"}]})
+    client.containers.list.return_value = [container] if reused else []
+    client.containers.run.return_value = container
+    container.logs.return_value = b"still starting"
+
+    with (
+        pytest.raises(ServiceReadinessTimeoutError, match="still starting"),
+        service.run("postgres", 5432, "slow", check=lambda _: False, timeout=0, transient=transient),
+    ):
+        pytest.fail("Unexpected readiness")
+
+    if reused or keep:
+        container.kill.assert_not_called()
+        container.remove.assert_not_called()
+    else:
+        container.remove.assert_called_once_with(force=True)
+
+
+def test_successful_start_retains_container(tmp_path: Path) -> None:
+    """Leave the container available for reuse and session teardown."""
+    client = MagicMock()
+    service = make_service(tmp_path, client)
+    container = MagicMock(status="running", ports={"5432/tcp": [{"HostPort": "32800"}]})
+    client.containers.run.return_value = container
+    with service.run("postgres", 5432, "ready", check=lambda _: True) as handle:
+        assert handle.container is container
+    assert not client.containers.run.call_args.kwargs.get("remove")
+    container.remove.assert_not_called()
+
+
 def test_resolve_port_extracts_mapped_host_port() -> None:
     """Ensure ContainerService.resolve_port extracts port binding."""
     mock_container = MagicMock()
@@ -636,7 +728,7 @@ def test_service_helpers_and_readiness(
     _check_container_alive(dead_c, "svc")
     dead_c.reload.side_effect = None
     dead_c.logs.side_effect = DockerException("log err")
-    with pytest.raises(RuntimeError, match="<no logs available>"):
+    with pytest.raises(RuntimeError, match="log err"):
         _check_container_alive(dead_c, "svc")
 
     ready_c = MagicMock(status="running")
@@ -1797,7 +1889,7 @@ def test_readiness_timeout_raises_service_readiness_timeout_error_with_logs(
 
     assert isinstance(check_exc_info.value, TimeoutError)
     assert isinstance(check_exc_info.value, ValueError)
-    assert "<no logs available>" in str(check_exc_info.value)
+    assert "socket closed" in str(check_exc_info.value)
 
 
 def test_service_readiness_timeout_error_exports() -> None:
